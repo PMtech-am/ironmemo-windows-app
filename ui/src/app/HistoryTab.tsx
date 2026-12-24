@@ -1,0 +1,152 @@
+// "История" tab (docs/05 3.4): recordings with status pills, row actions and bookmarks.
+import { useEffect, useState } from 'react';
+import type { RecordingInfo } from '../contract/ipc';
+import { Banner, MoreIcon } from './components';
+import { hms, when } from './format';
+import { call, isEngineMissing } from './ipc';
+import { useModel } from './model';
+import { exportRecording, retryQueued, statusPill, uploadPercent, uploadRecording } from './RecordTab';
+
+function HistoryItem({ r }: { r: RecordingInfo }) {
+  const m = useModel();
+  const { t } = m;
+  const [menu, setMenu] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const pill = statusPill(t, r, uploadPercent(m, r.id));
+  const running = r.state === 'recording' || r.state === 'paused';
+  const canSend = r.state === 'savedLocal' || r.state === 'interrupted' || r.state === 'queued';
+
+  const send = async () => {
+    if (!m.account?.signedIn) {
+      m.notify(t.errors.authRequired, 4000);
+      return;
+    }
+    if (r.state === 'failed') m.notify(t.history.retrying);
+    if (await uploadRecording(m, r.id)) m.refreshRecordings();
+  };
+  const remove = async () => {
+    try {
+      await call('delete_local_recording', { id: r.id });
+      m.notify(t.history.deleted);
+      if (m.saved?.id === r.id) m.setSaved(null);
+      m.refreshRecordings();
+    } catch (err) {
+      m.fail(err);
+    } finally {
+      setConfirm(false);
+      setMenu(false);
+    }
+  };
+
+  return (
+    <li className="hitem" data-rec={r.id}>
+      <div className="top">
+        <span className="ttl">
+          <b>{r.title}</b>
+        </span>
+        <span className={`pill ${pill.cls}`}>{pill.text}</span>
+      </div>
+      <span className="muted">
+        {when(r.createdAtMs, t)} · {r.sourceLabel} · {hms(r.durationMs)}
+      </span>
+      {r.bookmarks.length > 0 && (
+        <span className="muted">
+          {t.history.bookmarks}: {r.bookmarks.map((b) => (b.label ? `${hms(b.atMs)} — ${b.label}` : hms(b.atMs))).join('; ')}
+        </span>
+      )}
+      {r.state === 'failed' && r.lastError && <span className="muted err-text">{r.lastError}</span>}
+      {confirm ? (
+        <Banner
+          kind="warn"
+          actions={[
+            { label: t.common.delete, onClick: () => void remove() },
+            { label: t.common.cancel, onClick: () => setConfirm(false) },
+          ]}
+        >
+          {r.state === 'uploaded' ? t.history.deleteConfirmUploaded : t.history.deleteConfirm}
+        </Banner>
+      ) : (
+        <div className="grid">
+          {r.state === 'failed' && (
+            <button type="button" className="btn primary" data-retry={r.id} onClick={() => void send()}>
+              {t.common.retry}
+            </button>
+          )}
+          {canSend && (
+            <button type="button" className="btn" data-send={r.id} onClick={() => void send()}>
+              {t.history.send}
+            </button>
+          )}
+          <button type="button" className="btn" data-exp={r.id} disabled={running} onClick={() => void exportRecording(m, r.id, 'opus')}>
+            {t.history.export}
+          </button>
+          <button
+            type="button"
+            className="btn icon"
+            aria-label={t.history.menu(r.title)}
+            aria-expanded={menu}
+            title={t.common.more}
+            onClick={() => setMenu((v) => !v)}
+          >
+            <MoreIcon />
+          </button>
+        </div>
+      )}
+      {menu && !confirm && (
+        <div className="menu" role="menu">
+          <button type="button" role="menuitem" onClick={() => void exportRecording(m, r.id, 'wav')} disabled={running}>
+            {t.saved.exportWav}
+          </button>
+          <button type="button" role="menuitem" onClick={() => void call('open_recordings_folder', { id: r.id }).catch(m.fail)}>
+            {t.saved.openFolder}
+          </button>
+          {r.remoteId && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => void call('open_link', { target: { kind: 'recording', remoteId: r.remoteId ?? '' } }).catch(m.fail)}
+            >
+              {t.saved.openInWeb}
+            </button>
+          )}
+          <button type="button" role="menuitem" className="danger-text" disabled={running} onClick={() => setConfirm(true)}>
+            {t.history.deleteLocal}
+          </button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+export function HistoryTab() {
+  const m = useModel();
+  const { t, recordings, recordingsError } = m;
+  const { refreshRecordings } = m;
+  useEffect(() => {
+    refreshRecordings();
+  }, [refreshRecordings]);
+  const offline = m.warnings.find((w) => w.code === 'offline' || w.code === 'uploadFailed') ?? null;
+  return (
+    <main className="content" id="view">
+      <p className="sec-title">{t.history.title}</p>
+      {offline && (
+        <Banner kind={offline.code === 'offline' ? 'info' : 'err'} actions={[{ label: t.warnings.retryNow, onClick: () => void retryQueued(m) }]}>
+          {offline.code === 'offline' ? t.warnings.offline : t.warnings.uploadFailed}
+        </Banner>
+      )}
+      {recordingsError ? (
+        <Banner kind="info">{isEngineMissing(recordingsError) ? t.engine.historyMissing : m.errorText(recordingsError)}</Banner>
+      ) : recordings === null ? (
+        <p className="muted">{t.common.loading}</p>
+      ) : recordings.length === 0 ? (
+        <p className="muted">{t.history.empty}</p>
+      ) : (
+        <ul className="hist">
+          {recordings.map((r) => (
+            <HistoryItem key={r.id} r={r} />
+          ))}
+        </ul>
+      )}
+    </main>
+  );
+}

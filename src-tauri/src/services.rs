@@ -1,0 +1,154 @@
+//! The engine boundary: everything the shell needs from the audio side, behind traits.
+//!
+//! Frozen traits from `audio-pipeline` ([`AudioPlatform`], [`Recorder`], [`AccountApi`]) plus small local
+//! traits for the concrete pieces the audio leaf writes in parallel: [`HistoryStore`] (outbox rows),
+//! [`UploadQueue`] (outbox queue + `UploaderHandle`), [`Exporter`] (`export_recording`) and
+//! [`RecorderFactory`] (`Engine::new`, so changed settings apply at the next start). The real implementations
+//! are in `wiring.rs` behind the `integrated` cargo feature; without it [`build_services`] reports
+//! "audio engine not linked in this build" and every engine-backed command returns that error.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use audio_pipeline::ipc::{ExportFormat, ExportResult, IpcError, Settings};
+use audio_pipeline::{
+    AccountApi, AudioPlatform, EngineConfig, EventSink, Recorder, RecordingInfo, Result as PipelineResult, TokenProvider,
+    OPUS_BITRATE_DEFAULT, MIN_KEEP_SECONDS, SILENCE_WATCHDOG_SECS,
+};
+
+use crate::paths::Paths;
+
+/// Stored recordings (the outbox rows).
+pub trait HistoryStore: Send + Sync {
+    /// All recordings, newest first.
+    fn list(&self) -> PipelineResult<Vec<RecordingInfo>>;
+    /// One recording.
+    fn get(&self, id: &str) -> PipelineResult<Option<RecordingInfo>>;
+    /// Change the title.
+    fn rename(&self, id: &str, title: &str) -> PipelineResult<()>;
+    /// Delete the rows and the segment files.
+    fn delete(&self, id: &str) -> PipelineResult<()>;
+    /// Folder holding the recording's segments.
+    fn recording_dir(&self, id: &str) -> PipelineResult<Option<PathBuf>>;
+    /// The consent notice was copied while this recording was running.
+    fn mark_notice_copied(&self, id: &str) -> PipelineResult<()>;
+}
+
+/// The upload queue and its worker.
+pub trait UploadQueue: Send + Sync {
+    /// Queue a recording for the IronMemo backend and wake the worker.
+    fn enqueue(&self, id: &str) -> PipelineResult<()>;
+    /// Cancel a queued or running upload.
+    fn cancel(&self, id: &str) -> PipelineResult<()>;
+    /// Retry due jobs now ("Повторить сейчас").
+    fn kick(&self);
+    /// Stop the worker (quit).
+    fn shutdown(&self);
+}
+
+/// Local export of a recording.
+pub trait Exporter: Send + Sync {
+    /// Write `.opus` or `.wav` into `dir`.
+    fn export(&self, id: &str, format: ExportFormat, dir: &Path) -> PipelineResult<ExportResult>;
+}
+
+/// Builds a recorder for a configuration (settings changed while idle).
+pub trait RecorderFactory: Send + Sync {
+    /// A new recorder; `recover` is not called (it ran once at startup).
+    fn build(&self, config: EngineConfig) -> PipelineResult<Box<dyn Recorder>>;
+}
+
+/// The engine-side services of a running app.
+pub struct Services {
+    /// Capture platform (enumeration, self-tests).
+    pub platform: Arc<dyn AudioPlatform>,
+    /// The recording engine.
+    pub recorder: Mutex<Box<dyn Recorder>>,
+    /// Configuration the current recorder was built with.
+    pub recorder_config: Mutex<EngineConfig>,
+    /// Rebuilds the recorder when the configuration changes.
+    pub factory: Box<dyn RecorderFactory>,
+    /// Stored recordings.
+    pub history: Box<dyn HistoryStore>,
+    /// Upload queue.
+    pub uploads: Box<dyn UploadQueue>,
+    /// Local export.
+    pub exporter: Box<dyn Exporter>,
+    /// Account queries (credits, profile).
+    pub account: Option<Arc<dyn AccountApi>>,
+}
+
+/// What the wiring needs to construct the services.
+pub struct ServiceContext<'a> {
+    /// App data folder.
+    pub paths: &'a Paths,
+    /// Settings at startup.
+    pub settings: &'a Settings,
+    /// Event sink for the UI and tray.
+    pub events: Arc<dyn EventSink>,
+    /// Credentials for the IronMemo API.
+    pub tokens: Arc<dyn TokenProvider>,
+}
+
+/// Engine configuration derived from the settings.
+pub fn engine_config(paths: &Paths, settings: &Settings) -> EngineConfig {
+    EngineConfig {
+        recordings_dir: PathBuf::from(&settings.recordings_dir),
+        database_path: paths.outbox_file(),
+        segment_seconds: settings.segment_seconds,
+        opus_bitrate: OPUS_BITRATE_DEFAULT,
+        max_duration_minutes: settings.max_duration_minutes,
+        silence_watchdog_secs: SILENCE_WATCHDOG_SECS,
+        min_keep_seconds: MIN_KEEP_SECONDS,
+        vad_enabled: true,
+    }
+}
+
+/// Construct the real services (feature `integrated`).
+#[cfg(feature = "integrated")]
+pub fn build_services(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
+    crate::wiring::build(ctx)
+}
+
+/// Without the `integrated` feature there is no audio engine in the build.
+#[cfg(not(feature = "integrated"))]
+pub fn build_services(_ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
+    Err(crate::error::engine_not_linked())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::default_settings;
+
+    #[test]
+    fn engine_config_follows_settings() {
+        let paths = Paths::new(PathBuf::from(r"D:\Data"));
+        let mut settings = default_settings(Path::new(r"D:\Rec"));
+        settings.segment_seconds = 45;
+        settings.max_duration_minutes = 90;
+        let config = engine_config(&paths, &settings);
+        assert_eq!(config.recordings_dir, PathBuf::from(r"D:\Rec"));
+        assert_eq!(config.database_path, paths.outbox_file());
+        assert_eq!(config.segment_seconds, 45);
+        assert_eq!(config.max_duration_minutes, 90);
+        assert!(config.vad_enabled, "the VAD speech map always runs; compaction only shapes the upload copy");
+    }
+
+    #[cfg(not(feature = "integrated"))]
+    #[test]
+    fn without_the_engine_the_services_report_it() {
+        use audio_pipeline::ipc::IpcErrorCode;
+        let paths = Paths::new(PathBuf::from(r"D:\Data"));
+        let settings = default_settings(Path::new(r"D:\Rec"));
+        let tokens: Arc<dyn TokenProvider> = Arc::new(crate::auth::token_store::TokenStore::new(
+            Box::new(crate::auth::token_store::MemoryBackend::default()),
+            None,
+        ));
+        let events: Arc<dyn EventSink> = Arc::new(crate::test_support::CollectingSink::default());
+        let ctx = ServiceContext { paths: &paths, settings: &settings, events, tokens };
+        let err = build_services(&ctx).err().expect("no engine in this build");
+        assert_eq!(err.code, IpcErrorCode::Unsupported);
+        assert_eq!(err.message, crate::error::ENGINE_NOT_LINKED);
+    }
+}

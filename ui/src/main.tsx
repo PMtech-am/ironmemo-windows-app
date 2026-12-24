@@ -1,14 +1,22 @@
-// Skeleton entry at the contract freeze; the ui-and-tray leaf replaces it with the real app (ui/src/app).
+// Entry of index.html (main window, label "main"). The dev mock is bundled only for `vite build --mode mock`.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
-import { IPC_VERSION } from './contract/ipc';
+import { App } from './app/App';
 
-const root = document.getElementById('root');
-if (root) {
-  createRoot(root).render(
-    <StrictMode>
-      <main className="p-4 text-sm">IronMemo Recorder · IPC v{IPC_VERSION}</main>
-    </StrictMode>,
-  );
+async function boot() {
+  if (import.meta.env.MODE === 'mock') {
+    const mock = await import('./dev/mock');
+    mock.install('main');
+  }
+  const root = document.getElementById('root');
+  if (root) {
+    createRoot(root).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  }
 }
+
+void boot();

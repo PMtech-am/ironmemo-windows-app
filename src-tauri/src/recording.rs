@@ -1,0 +1,321 @@
+//! Recorder operations shared by commands, tray menu and hotkeys.
+//!
+//! Consent is enforced here too, before anything else (California Penal Code 632 / 632.7 UX): a
+//! `StartRequest` without `consent_confirmed` is refused with `ConsentRequired` even in a build without the
+//! engine. Changed engine settings (folder, segment length, duration cap) apply at the next start by
+//! rebuilding the idle recorder.
+
+use audio_pipeline::ipc::{
+    AppEvent, Bookmark, IpcError, IpcErrorCode, Phase, RecorderStatus, RecordingInfo, RecordingState, SourceKind,
+    SourceSpec, StartRequest,
+};
+
+use crate::error::{invalid_argument, invalid_state};
+use crate::services::engine_config;
+use crate::state::{idle_status, AppState};
+use crate::util::lock;
+
+/// Longest title in characters.
+pub const MAX_TITLE_CHARS: usize = 200;
+/// Longest bookmark label in characters.
+pub const MAX_LABEL_CHARS: usize = 200;
+/// Longest recording id.
+const MAX_ID_LEN: usize = 128;
+
+/// `ConsentRequired` unless the user confirmed that every participant was informed and agreed.
+pub fn check_consent(request: &StartRequest) -> Result<(), IpcError> {
+    if request.consent_confirmed {
+        Ok(())
+    } else {
+        Err(IpcError::new(
+            IpcErrorCode::ConsentRequired,
+            "confirm that all participants were informed and agreed to the recording",
+        ))
+    }
+}
+
+/// Recording ids are UUIDs; accept letters, digits, `-` and `_` only.
+pub fn validate_id(id: &str) -> Result<(), IpcError> {
+    if !id.is_empty() && id.len() <= MAX_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        Ok(())
+    } else {
+        Err(invalid_argument("recording id is not valid"))
+    }
+}
+
+/// Trimmed title of 1..=200 characters without control characters.
+pub fn clean_title(title: &str) -> Result<String, IpcError> {
+    let title = title.trim();
+    let count = title.chars().count();
+    if count == 0 || count > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
+        return Err(invalid_argument("title must have 1 to 200 characters"));
+    }
+    Ok(title.to_string())
+}
+
+/// Trimmed bookmark label; empty becomes `None`.
+pub fn clean_label(label: Option<String>) -> Result<Option<String>, IpcError> {
+    let Some(label) = label else {
+        return Ok(None);
+    };
+    let label = label.trim();
+    if label.is_empty() {
+        return Ok(None);
+    }
+    if label.chars().count() > MAX_LABEL_CHARS || label.chars().any(char::is_control) {
+        return Err(invalid_argument("bookmark label must have at most 200 characters"));
+    }
+    Ok(Some(label.to_string()))
+}
+
+fn validate_remote_source(source: &SourceSpec) -> Result<(), IpcError> {
+    if source.kind() == SourceKind::Microphone {
+        return Err(invalid_argument("the remote side must be an application or the system output"));
+    }
+    let label = source.label().trim();
+    if label.is_empty() || label.chars().count() > MAX_TITLE_CHARS {
+        return Err(invalid_argument("source label is not valid"));
+    }
+    Ok(())
+}
+
+/// Current status (idle when the engine is not linked).
+pub fn status(state: &AppState) -> RecorderStatus {
+    match state.services() {
+        Ok(services) => lock(&services.recorder).status(),
+        Err(_) => idle_status(state.settings.get().max_duration_minutes),
+    }
+}
+
+/// Start a recording.
+pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, IpcError> {
+    check_consent(request)?;
+    let services = state.services()?;
+    validate_remote_source(&request.source)?;
+    let mut request = request.clone();
+    request.title = match request.title.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(title) => Some(clean_title(title)?),
+    };
+    let settings = state.settings.get();
+    let mut recorder = lock(&services.recorder);
+    if recorder.status().phase != Phase::Idle {
+        return Err(invalid_state("a recording is already in progress"));
+    }
+    let desired = engine_config(&state.paths, &settings);
+    {
+        let mut built_with = lock(&services.recorder_config);
+        if *built_with != desired {
+            *recorder = services.factory.build(desired.clone())?;
+            *built_with = desired;
+        }
+    }
+    std::fs::create_dir_all(&settings.recordings_dir)
+        .map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
+    let info = recorder.start(&request)?;
+    let status = recorder.status();
+    drop(recorder);
+    // The engine reports its own status too; this snapshot reaches the windows and the tray at once.
+    state.events.emit(AppEvent::Status(status));
+    Ok(info)
+}
+
+fn with_recorder<T>(
+    state: &AppState,
+    op: impl FnOnce(&mut dyn audio_pipeline::Recorder) -> audio_pipeline::Result<T>,
+) -> Result<(T, RecorderStatus), IpcError> {
+    let services = state.services()?;
+    let mut recorder = lock(&services.recorder);
+    let value = op(&mut **recorder)?;
+    let status = recorder.status();
+    drop(recorder);
+    state.events.emit(AppEvent::Status(status.clone()));
+    Ok((value, status))
+}
+
+/// Pause.
+pub fn pause(state: &AppState) -> Result<RecorderStatus, IpcError> {
+    with_recorder(state, |r| r.pause()).map(|(_, s)| s)
+}
+
+/// Resume.
+pub fn resume(state: &AppState) -> Result<RecorderStatus, IpcError> {
+    with_recorder(state, |r| r.resume()).map(|(_, s)| s)
+}
+
+/// Pause or resume, whichever applies (tray and hotkey).
+pub fn toggle_pause(state: &AppState) -> Result<RecorderStatus, IpcError> {
+    match status(state).phase {
+        Phase::Recording => pause(state),
+        Phase::Paused => resume(state),
+        _ => Err(invalid_state("nothing is being recorded")),
+    }
+}
+
+/// Mute or unmute the microphone channel.
+pub fn set_mic_muted(state: &AppState, muted: bool) -> Result<RecorderStatus, IpcError> {
+    with_recorder(state, |r| r.set_mic_muted(muted)).map(|(_, s)| s)
+}
+
+/// Replace the remote source while recording.
+pub fn switch_source(state: &AppState, source: &SourceSpec) -> Result<RecorderStatus, IpcError> {
+    validate_remote_source(source)?;
+    with_recorder(state, |r| r.switch_source(source)).map(|(s, _)| s)
+}
+
+/// Bookmark at the current position.
+pub fn bookmark(state: &AppState, label: Option<String>) -> Result<Bookmark, IpcError> {
+    let label = clean_label(label)?;
+    with_recorder(state, |r| r.add_bookmark(label)).map(|(b, _)| b)
+}
+
+/// Stop and seal; queues the upload when "upload automatically after Stop" is on and the user is signed in.
+pub fn stop(state: &AppState) -> Result<RecordingInfo, IpcError> {
+    let (info, _) = with_recorder(state, |r| r.stop())?;
+    state.credits.stop();
+    Ok(queue_auto_upload(state, &info.id).unwrap_or(info))
+}
+
+/// "Upload automatically after Stop": queue a recording that just ended, whoever ended it (Stop in the UI, tray,
+/// hotkey or indicator, quit, or the engine itself at the duration cap or on low disk). Only a recording still
+/// `savedLocal` is queued, under a lock, so `stop` and the end-of-recording watcher of the tray thread can both
+/// ask without queueing twice. Returns the queued recording.
+pub fn queue_auto_upload(state: &AppState, id: &str) -> Option<RecordingInfo> {
+    let settings = state.settings.get();
+    if !settings.auto_upload_after_stop || settings.local_mode || !state.tokens.is_signed_in() {
+        return None;
+    }
+    let services = state.services().ok()?;
+    let _serial = lock(&state.auto_upload);
+    match services.history.get(id) {
+        Ok(Some(info)) if info.state == RecordingState::SavedLocal => {}
+        Ok(_) => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, "the finished recording could not be read for the automatic upload");
+            return None;
+        }
+    }
+    match services.uploads.enqueue(id) {
+        Ok(()) => services.history.get(id).ok().flatten(),
+        Err(err) => {
+            tracing::warn!(error = %err, "automatic upload could not be queued");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{start_request, Harness};
+
+    #[test]
+    fn start_requires_consent() {
+        let mut request = start_request();
+        request.consent_confirmed = false;
+
+        let without_engine = Harness::without_engine();
+        let err = start(&without_engine.state, &request).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ConsentRequired, "consent is checked before anything else");
+
+        let harness = Harness::with_engine();
+        let err = start(&harness.state, &request).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ConsentRequired);
+        assert!(harness.calls().iter().all(|c| !c.starts_with("start")), "the engine was not asked to start");
+        assert_eq!(status(&harness.state).phase, Phase::Idle);
+
+        request.consent_confirmed = true;
+        let err = start(&without_engine.state, &request).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Unsupported);
+        assert_eq!(err.message, crate::error::ENGINE_NOT_LINKED);
+
+        let info = start(&harness.state, &request).unwrap();
+        assert!(info.consent_confirmed);
+        assert_eq!(status(&harness.state).phase, Phase::Recording);
+        assert!(harness.calls().contains(&"start".to_string()));
+    }
+
+    #[test]
+    fn start_validates_the_request_and_the_phase() {
+        let harness = Harness::with_engine();
+        let mut mic_as_remote = start_request();
+        mic_as_remote.source = SourceSpec::Microphone { device_id: None, label: "Mic".into() };
+        assert_eq!(start(&harness.state, &mic_as_remote).unwrap_err().code, IpcErrorCode::InvalidArgument);
+
+        let mut long_title = start_request();
+        long_title.title = Some("t".repeat(201));
+        assert_eq!(start(&harness.state, &long_title).unwrap_err().code, IpcErrorCode::InvalidArgument);
+
+        start(&harness.state, &start_request()).unwrap();
+        assert_eq!(start(&harness.state, &start_request()).unwrap_err().code, IpcErrorCode::InvalidState);
+        assert_eq!(toggle_pause(&harness.state).unwrap().phase, Phase::Paused);
+        assert_eq!(toggle_pause(&harness.state).unwrap().phase, Phase::Recording);
+        assert_eq!(bookmark(&harness.state, Some("  budget ".into())).unwrap().label.as_deref(), Some("budget"));
+        assert!(bookmark(&harness.state, Some("x".repeat(201))).is_err());
+        let stopped = stop(&harness.state).unwrap();
+        assert_eq!(stopped.state, RecordingState::SavedLocal);
+        assert_eq!(status(&harness.state).phase, Phase::Idle);
+        assert!(toggle_pause(&harness.state).is_err());
+    }
+
+    #[test]
+    fn changed_engine_settings_rebuild_the_idle_recorder() {
+        let harness = Harness::with_engine();
+        start(&harness.state, &start_request()).unwrap();
+        stop(&harness.state).unwrap();
+        assert_eq!(harness.builds(), 0, "same settings: the recorder is reused");
+        harness.state.settings.update(|s| s.segment_seconds = 45).unwrap();
+        start(&harness.state, &start_request()).unwrap();
+        assert_eq!(harness.builds(), 1);
+        assert_eq!(lock(&harness.state.services().unwrap().recorder_config).segment_seconds, 45);
+    }
+
+    #[test]
+    fn automatic_upload_needs_the_setting_and_a_sign_in() {
+        let harness = Harness::with_engine();
+        harness.state.settings.update(|s| s.auto_upload_after_stop = true).unwrap();
+        start(&harness.state, &start_request()).unwrap();
+        stop(&harness.state).unwrap();
+        assert!(harness.calls().iter().all(|c| !c.starts_with("enqueue")), "signed out: nothing is uploaded");
+
+        harness.state.tokens.save_refresh_token("refresh-value").unwrap();
+        start(&harness.state, &start_request()).unwrap();
+        let info = stop(&harness.state).unwrap();
+        assert!(harness.calls().contains(&format!("enqueue {}", info.id)));
+        assert_eq!(info.state, RecordingState::Queued);
+        assert_eq!(queue_auto_upload(&harness.state, &info.id), None, "the watcher does not queue it again");
+        assert_eq!(harness.calls().iter().filter(|c| c.starts_with("enqueue")).count(), 1);
+    }
+
+    #[test]
+    fn a_recording_the_engine_ended_is_uploaded_automatically_once() {
+        let harness = Harness::with_engine();
+        harness.state.settings.update(|s| s.auto_upload_after_stop = true).unwrap();
+        harness.state.tokens.save_refresh_token("refresh-value").unwrap();
+        start(&harness.state, &start_request()).unwrap();
+        // The engine stops by itself (duration cap, low disk): the shell's `stop` is not involved.
+        let ended = lock(&harness.state.services().unwrap().recorder).stop().unwrap();
+        let queued = queue_auto_upload(&harness.state, &ended.id).expect("queued");
+        assert_eq!(queued.state, RecordingState::Queued);
+        assert_eq!(queue_auto_upload(&harness.state, &ended.id), None);
+        assert_eq!(harness.calls().iter().filter(|c| c.starts_with("enqueue")).count(), 1);
+
+        harness.state.settings.update(|s| s.local_mode = true).unwrap();
+        start(&harness.state, &start_request()).unwrap();
+        let local = lock(&harness.state.services().unwrap().recorder).stop().unwrap();
+        assert_eq!(queue_auto_upload(&harness.state, &local.id), None, "local mode never uploads");
+    }
+
+    #[test]
+    fn ids_titles_and_labels_are_validated() {
+        assert!(validate_id("3f2b9c1e-0d4a-4c5e-9f00-1234567890ab").is_ok());
+        for bad in ["", "../x", "a b", "a/b", &"x".repeat(129)] {
+            assert!(validate_id(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(clean_title("  Weekly sync ").unwrap(), "Weekly sync");
+        assert!(clean_title("   ").is_err());
+        assert!(clean_title("line\nbreak").is_err());
+        assert_eq!(clean_label(Some("   ".into())).unwrap(), None);
+        assert_eq!(clean_label(None).unwrap(), None);
+    }
+}

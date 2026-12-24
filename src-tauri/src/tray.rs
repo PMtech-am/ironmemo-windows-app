@@ -1,0 +1,349 @@
+//! Tray icon, menu and tooltip (docs/05 section 2) plus the thread that keeps them, and the floating
+//! indicator, in step with the recorder.
+//!
+//! The thread ("tray-reactor") folds status, warning and upload events into a [`TrayTracker`]; on a change
+//! it swaps icon, menu and tooltip, emits `AppEvent::Tray`, and opens or closes the indicator when a
+//! recording starts or ends. While recording it animates the red dot (8 frames per 1.2 s) unless Windows
+//! animations are off. Menus per state follow docs/05; deviations: Offline and Error also offer Open/Quit or
+//! Stop so the user is never stuck, and "Quit" while uploading is a submenu whose single item confirms.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use audio_pipeline::ipc::{AppEvent, Phase, TrayState, View, EVENT_APP};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, Wry};
+
+use crate::i18n::{self, Lang};
+use crate::state::AppState;
+use crate::tray_icons::{self, ICON_SIZE, PULSE_FRAMES, PULSE_FRAME_MS};
+use crate::tray_state::{EndWatcher, ReactorMsg, TrayTracker, TrayView};
+
+/// Tray icon id.
+pub const TRAY_ID: &str = "ironmemo";
+
+/// Menu item ids.
+mod ids {
+    pub const START: &str = "start";
+    pub const OPEN: &str = "open";
+    pub const HISTORY: &str = "history";
+    pub const SETTINGS: &str = "settings";
+    pub const QUIT: &str = "quit";
+    pub const QUIT_CONFIRM: &str = "quit-confirm";
+    pub const PAUSE: &str = "pause";
+    pub const RESUME: &str = "resume";
+    pub const BOOKMARK: &str = "bookmark";
+    pub const STOP: &str = "stop";
+    pub const RETRY: &str = "retry";
+}
+
+/// Which menu a view needs (rebuilt only when this changes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MenuKey {
+    state: TrayState,
+    recording: bool,
+    lang: Lang,
+}
+
+fn menu_key(view: &TrayView, lang: Lang) -> MenuKey {
+    MenuKey { state: view.state, recording: view.phase != Phase::Idle, lang }
+}
+
+fn build_menu(app: &AppHandle, key: MenuKey) -> tauri::Result<Menu<Wry>> {
+    let t = i18n::menu(key.lang);
+    let menu = Menu::new(app)?;
+    let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
+    let separator = || PredefinedMenuItem::separator(app);
+    match (key.state, key.recording) {
+        (TrayState::Idle, _) => {
+            menu.append(&item(ids::START, t.start)?)?;
+            menu.append(&item(ids::OPEN, t.open)?)?;
+            menu.append(&item(ids::HISTORY, t.history)?)?;
+            menu.append(&item(ids::SETTINGS, t.settings)?)?;
+            menu.append(&separator()?)?;
+            menu.append(&item(ids::QUIT, t.quit)?)?;
+        }
+        (TrayState::Recording, _) => {
+            menu.append(&item(ids::PAUSE, t.pause)?)?;
+            menu.append(&item(ids::BOOKMARK, t.bookmark)?)?;
+            menu.append(&item(ids::STOP, t.stop)?)?;
+            menu.append(&separator()?)?;
+            menu.append(&item(ids::OPEN, t.open)?)?;
+        }
+        (TrayState::Paused, _) => {
+            menu.append(&item(ids::RESUME, t.resume)?)?;
+            menu.append(&item(ids::STOP, t.stop)?)?;
+            menu.append(&separator()?)?;
+            menu.append(&item(ids::OPEN, t.open)?)?;
+        }
+        (TrayState::Uploading, _) => {
+            menu.append(&item(ids::OPEN, t.open)?)?;
+            menu.append(&item(ids::HISTORY, t.history)?)?;
+            menu.append(&separator()?)?;
+            let quit = Submenu::with_id(app, ids::QUIT, t.quit, true)?;
+            quit.append(&item(ids::QUIT_CONFIRM, t.quit_confirm)?)?;
+            menu.append(&quit)?;
+        }
+        (TrayState::Offline, _) => {
+            menu.append(&item(ids::RETRY, t.retry)?)?;
+            menu.append(&item(ids::HISTORY, t.history)?)?;
+            menu.append(&separator()?)?;
+            menu.append(&item(ids::OPEN, t.open)?)?;
+            menu.append(&item(ids::QUIT, t.quit)?)?;
+        }
+        (TrayState::Error, true) => {
+            menu.append(&item(ids::OPEN, t.open)?)?;
+            menu.append(&item(ids::STOP, t.stop)?)?;
+        }
+        (TrayState::Error, false) => {
+            menu.append(&item(ids::OPEN, t.open)?)?;
+            menu.append(&item(ids::HISTORY, t.history)?)?;
+            menu.append(&separator()?)?;
+            menu.append(&item(ids::QUIT, t.quit)?)?;
+        }
+    }
+    Ok(menu)
+}
+
+fn icon(view: &TrayView, frame: Option<usize>) -> Image<'static> {
+    Image::new_owned(tray_icons::render(view, frame), ICON_SIZE, ICON_SIZE)
+}
+
+/// Create the tray icon in its idle state.
+pub fn create(app: &AppHandle, lang: Lang) -> tauri::Result<TrayIcon> {
+    let view = TrayTracker::new().view();
+    let menu = build_menu(app, menu_key(&view, lang))?;
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon(&view, None))
+        .tooltip(i18n::tooltip(lang, &view))
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| on_menu_event(app, event.id().as_ref()))
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                on_menu_event(tray.app_handle(), ids::OPEN);
+            }
+        })
+        .build(app)
+}
+
+/// Menu handler (main thread): run the action on a worker.
+fn on_menu_event(app: &AppHandle, id: &str) {
+    let app = app.clone();
+    let id = id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
+            return;
+        };
+        if let Err(err) = menu_action(&app, &state, &id) {
+            tracing::warn!(error = %err, item = %id, "tray action failed");
+        }
+    });
+}
+
+fn menu_action(app: &AppHandle, state: &AppState, id: &str) -> Result<(), audio_pipeline::ipc::IpcError> {
+    use crate::main_window::show;
+    match id {
+        ids::START => show(app, state, Some(View::Home)),
+        ids::OPEN => {
+            let idle = crate::recording::status(state).phase == Phase::Idle;
+            let view = (idle && has_failed_upload(state)).then_some(View::History);
+            show(app, state, view)
+        }
+        ids::HISTORY => show(app, state, Some(View::History)),
+        ids::SETTINGS => show(app, state, Some(View::Settings)),
+        ids::PAUSE | ids::RESUME => crate::recording::toggle_pause(state).map(drop),
+        ids::BOOKMARK => crate::recording::bookmark(state, None).map(drop),
+        ids::STOP => crate::recording::stop(state).map(drop),
+        ids::RETRY => {
+            state.services()?.uploads.kick();
+            Ok(())
+        }
+        ids::QUIT | ids::QUIT_CONFIRM => {
+            crate::shell::quit(app, state);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn has_failed_upload(state: &AppState) -> bool {
+    state
+        .services()
+        .ok()
+        .and_then(|s| s.history.list().ok())
+        .is_some_and(|list| list.iter().any(|r| r.state == audio_pipeline::RecordingState::Failed))
+}
+
+/// Start the tray thread.
+pub fn spawn_reactor(app: AppHandle, state: Arc<AppState>, lang: Lang, rx: Receiver<ReactorMsg>) {
+    let spawned = std::thread::Builder::new().name("tray-reactor".to_string()).spawn(move || {
+        let mut reactor = Reactor::new(app, state, lang);
+        reactor.run(&rx);
+    });
+    if let Err(err) = spawned {
+        tracing::error!(error = %err, "tray thread could not start");
+    }
+}
+
+struct Reactor {
+    app: AppHandle,
+    state: Arc<AppState>,
+    tracker: TrayTracker,
+    lang: Lang,
+    shown: TrayView,
+    menu: Option<MenuKey>,
+    tooltip: String,
+    icon_key: Option<(TrayState, u8, usize)>,
+    frame: usize,
+    animate: bool,
+    indicator_open: bool,
+    ended: EndWatcher,
+}
+
+impl Reactor {
+    fn new(app: AppHandle, state: Arc<AppState>, lang: Lang) -> Self {
+        let tracker = TrayTracker::new();
+        let shown = tracker.view();
+        Self {
+            app,
+            state,
+            tracker,
+            lang,
+            shown,
+            menu: None,
+            tooltip: String::new(),
+            icon_key: None,
+            frame: 0,
+            animate: crate::os::animations_enabled(),
+            indicator_open: false,
+            ended: EndWatcher::default(),
+        }
+    }
+
+    fn pulsing(&self) -> bool {
+        self.animate && self.shown.state == TrayState::Recording && self.shown.phase == Phase::Recording
+    }
+
+    fn run(&mut self, rx: &Receiver<ReactorMsg>) {
+        self.refresh();
+        loop {
+            let timeout =
+                if self.pulsing() { Duration::from_millis(PULSE_FRAME_MS) } else { Duration::from_secs(3600) };
+            match rx.recv_timeout(timeout) {
+                Ok(ReactorMsg::Event(event)) => {
+                    if let Some(id) = self.ended.observe(&event) {
+                        self.recording_ended(id);
+                    }
+                    if self.tracker.apply(&event) {
+                        self.refresh();
+                    }
+                }
+                Ok(ReactorMsg::LanguageChanged) => {
+                    self.lang = i18n::resolve(self.state.settings.get().language);
+                    self.menu = None;
+                    self.tooltip.clear();
+                    self.refresh();
+                }
+                Ok(ReactorMsg::Forget(id)) => {
+                    self.tracker.forget_recording(&id);
+                    self.refresh();
+                }
+                Ok(ReactorMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.pulsing() {
+                        self.frame = (self.frame + 1) % PULSE_FRAMES;
+                        self.set_icon(true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn tray(&self) -> Option<TrayIcon> {
+        self.app.tray_by_id(TRAY_ID)
+    }
+
+    /// "Upload automatically after Stop" also for recordings the engine ended itself (duration cap, low disk);
+    /// Stop from the UI, tray, hotkey or quit already queued it, and the second request is a no-op. The outbox
+    /// work runs on a short-lived worker so the tray never waits for it.
+    fn recording_ended(&self, id: String) {
+        if self.state.is_quitting() {
+            return;
+        }
+        let state = self.state.clone();
+        let spawned = std::thread::Builder::new().name("auto-upload".to_string()).spawn(move || {
+            crate::recording::queue_auto_upload(&state, &id);
+        });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "automatic upload thread could not start");
+        }
+    }
+
+    fn set_icon(&mut self, force: bool) {
+        let view = &self.shown;
+        let key = (view.state, view.upload_percent.unwrap_or(0) / 5, view.queued.min(10));
+        if !force && self.icon_key == Some(key) {
+            return;
+        }
+        self.icon_key = Some(key);
+        let frame = self.pulsing().then_some(self.frame);
+        if let Some(tray) = self.tray() {
+            if let Err(err) = tray.set_icon(Some(icon(view, frame))) {
+                tracing::debug!(error = %err, "tray icon could not be updated");
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        let view = self.tracker.view();
+        let active = view.phase != Phase::Idle;
+        if active != self.indicator_open && !self.state.is_quitting() {
+            self.indicator_open = active;
+            if active {
+                if let Err(err) = crate::indicator::open(&self.app, &self.state) {
+                    tracing::warn!(error = %err, "recording indicator could not be opened");
+                }
+            } else {
+                crate::indicator::close(&self.app, &self.state);
+            }
+        }
+        let state_changed = view.state != self.shown.state || self.icon_key.is_none();
+        let phase_changed = view.phase != self.shown.phase;
+        self.shown = view;
+        if state_changed || phase_changed {
+            self.animate = crate::os::animations_enabled();
+            self.frame = 0;
+            if let Err(err) = self.app.emit(EVENT_APP, AppEvent::Tray(self.shown.state)) {
+                tracing::debug!(error = %err, "tray state event not delivered");
+            }
+        }
+        self.set_icon(state_changed || phase_changed);
+        let key = menu_key(&self.shown, self.lang);
+        if self.menu != Some(key) {
+            match build_menu(&self.app, key) {
+                Ok(menu) => {
+                    if let Some(tray) = self.tray() {
+                        if let Err(err) = tray.set_menu(Some(menu)) {
+                            tracing::debug!(error = %err, "tray menu could not be updated");
+                        }
+                    }
+                    self.menu = Some(key);
+                }
+                Err(err) => tracing::warn!(error = %err, "tray menu could not be built"),
+            }
+        }
+        let tooltip = i18n::tooltip(self.lang, &self.shown);
+        if tooltip != self.tooltip {
+            if let Some(tray) = self.tray() {
+                if let Err(err) = tray.set_tooltip(Some(tooltip.as_str())) {
+                    tracing::debug!(error = %err, "tray tooltip could not be updated");
+                }
+            }
+            self.tooltip = tooltip;
+        }
+    }
+}
