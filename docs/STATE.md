@@ -1,6 +1,6 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 03:06 local (UTC-05:00).
+Updated: 2026-12-24 03:12 local (UTC-05:00).
 
 ## Last finished stage
 Stage 7 complete on the driver's side. Root ledger 6/7 in three runs (01:56-02:18, 02:22-02:40, 02:41-03:05 on
@@ -25,7 +25,7 @@ the app runs, and fails on a non-zero Un.exe exit code.
 main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-checks) -> 58c858a (D21) -> c4dd80c
 (docs/07) -> a90213a (docs/08) -> e69edbb (silent-install test, D22) -> 72d9cbf (D22 docs, IT note, data folder per
 D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> df1aaed (launch tests remove the empty default
-data folder) -> final docs commit. After the third root run the folder was absent: the gates leave no trace in
+data folder) -> f6cf695 (final docs) -> founder steps: how to record F1-F3 for R6 (this commit). After the third root run the folder was absent: the gates leave no trace in
 the profile. No remote, not
 pushed. The four wave-3 worktrees were removed on 2026-12-24 (branches leaf/1.3.1..1.3.4 kept, all merged into main);
 their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-unlazy\.
@@ -40,7 +40,10 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 
 ## Next action
 1. Founder: the hands-on steps of docs/FINAL-REPORT.md section 6 (steps 1-3 = node-1.5 F1-F3; F2 was refused to the
-   driver by the permission classifier, never retry it as the driver).
+   driver by the permission classifier, never retry it as the driver). Only gate-check runs on node-1.5 write the
+   evidence R6 reads: a normal shell with the speakers on (F1 + F2; F3 aborts there without changes), then an
+   elevated shell with the same command (a run without --reverify skips met gates, so only F3 runs); section 6
+   "Как записать результат шагов 1-3".
 2. Then (any session): `node C:/Users/user/.claude/skills/unlazy/scripts/gate-check.mjs --root . --status
    .unlazy/ironmemo-win/gates/node-1.5.md`; if ALL MET, re-run the root ledger with the same PATH (cargo bin first):
    `gate-check --cwd . --timeout 14400 --approve --reverify .unlazy/ironmemo-win/GATES.md` and expect ALL MET 7/7;
