@@ -497,6 +497,24 @@ fn device_loopback_captures_tone() {
     assert_tone("device loopback", &captured);
 }
 
+#[test]
+#[ignore = "opens the default output loopback for three seconds (nothing is played or kept); run with --ignored --test-threads=1"]
+fn system_output_loopback_keeps_time_without_sound() {
+    let platform = platform();
+    let mut source = platform.open(&system_output_spec()).expect("open system output loopback");
+    source.start().expect("start");
+    let captured = capture_for(&platform, source.as_mut(), Duration::from_secs(3));
+    let health = source.health();
+    source.stop().expect("stop");
+    println!("system output loopback without a player: {}; rms={:.6}", captured.summary(), rms(&captured.mono()));
+    assert_eq!(health, SourceHealth::Ok);
+    // A silent endpoint delivers no packets at all; the stream hands out silence instead, so a recording's
+    // timeline never stands still (this holds whether or not something else plays right now).
+    assert!(captured.seconds() > 2.5, "only {:.2} s in 3 s", captured.seconds());
+    let (lo, hi) = captured.delivery_ms.expect("blocks were received");
+    assert!(lo > -50.0 && hi < 1_000.0, "block times are not on the now_ns clock: delivery {lo:.1}..{hi:.1} ms");
+}
+
 /// Mute state of the default output endpoint (read only), `None` if it cannot be read.
 fn default_output_muted() -> Option<bool> {
     std::thread::spawn(|| {

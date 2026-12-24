@@ -93,12 +93,14 @@ function StepSound({ next }: { next: () => void }) {
       clearInterval(timer.current);
     }
   };
+  // Below build 19041 there is no single-app capture: the clip checks "All PC audio" and says so.
+  const pcOnly = m.caps?.processCapture === 'unavailable';
   const runClip = async () => {
     setClip({ phase: 'running', left: 0 });
-    const kind: SelfTestKind = m.caps?.processCapture === 'unavailable' ? 'systemLoopback' : 'processLoopback';
+    const kind: SelfTestKind = pcOnly ? 'systemLoopback' : 'processLoopback';
     try {
       const result = await call('run_self_test', { kind, deviceId: null });
-      setClip(result.ok ? { phase: 'ok' } : { phase: 'fail', text: t.onboarding.clipFail });
+      setClip(result.ok ? { phase: 'ok' } : { phase: 'fail', text: pcOnly ? t.onboarding.clipFailPc : t.onboarding.clipFail });
       // On experimental builds the shell stores the outcome (it unlocks single-app capture).
       m.reloadSettings();
     } catch (err) {
@@ -109,7 +111,17 @@ function StepSound({ next }: { next: () => void }) {
   const micLine =
     mic.phase === 'running' ? t.onboarding.speakNow(mic.left) : mic.phase === 'ok' ? t.onboarding.micOk : mic.phase === 'fail' ? mic.text : t.onboarding.micUntested;
   const clipLine =
-    clip.phase === 'running' ? t.onboarding.clipPlaying : clip.phase === 'ok' ? t.onboarding.clipOk : clip.phase === 'fail' ? clip.text : t.onboarding.clipUntested;
+    clip.phase === 'running'
+      ? t.onboarding.clipPlaying
+      : clip.phase === 'ok'
+        ? pcOnly
+          ? t.onboarding.clipOkPc
+          : t.onboarding.clipOk
+        : clip.phase === 'fail'
+          ? clip.text
+          : pcOnly
+            ? t.onboarding.clipUntestedPc
+            : t.onboarding.clipUntested;
   return (
     <>
       <h2>{t.onboarding.step2Title}</h2>
@@ -125,7 +137,7 @@ function StepSound({ next }: { next: () => void }) {
         {mic.phase === 'fail' ? t.onboarding.tryAgain : t.onboarding.micTest}
       </button>
       <button type="button" className="btn" id="onbClip" disabled={busy} onClick={() => void runClip()}>
-        {clip.phase === 'fail' ? t.onboarding.tryAgain : t.onboarding.clipTest}
+        {clip.phase === 'fail' ? t.onboarding.tryAgain : pcOnly ? t.onboarding.clipTestPc : t.onboarding.clipTest}
       </button>
       <button type="button" className="btn" id="onbNext2" disabled={busy} onClick={next}>
         {t.common.next}

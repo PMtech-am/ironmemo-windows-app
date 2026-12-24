@@ -13,6 +13,12 @@
 //! resume cut the paused range out of the recording, mute zeroes L, stop ends the recording once every
 //! source has delivered up to the stop position (or after a 2 s grace). Positions, levels and watchdogs
 //! count recorded samples.
+//!
+//! A device that is being retried after a loss ([`MixerMsg::Retrying`], or a microphone that was missing
+//! at the start) does not hold the frontier; its channel is silence and its warning (`microphoneLost`, or
+//! `sourceExited` for the remote side) stays active until it delivers again ([`MixerMsg::Reopened`]).
+//! Blocks stamped far in the future of the platform clock (a broken device clock) are placed where the
+//! source's previous block ended instead, so one bad timestamp cannot push a channel out of the timeline.
 
 use std::collections::{HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -70,12 +76,17 @@ const MAX_GAP: i64 = 120 * RATE;
 const DEVICE_CHANGED_HOLD: u64 = 5 * RATE_U;
 /// Wait at most this long for the capture threads to end after Stop.
 const END_WAIT: Duration = Duration::from_secs(3);
+/// A block whose timestamp lies more than this ahead of the platform clock has a broken timestamp. Real
+/// blocks are stamped in the past; unpaced synthetic sources run at most 0.5 s ahead of the slowest one.
+const FUTURE_SLACK: i64 = 2 * RATE;
 
 /// Initial parameters of one track.
 pub(crate) struct TrackInit {
     pub gen: u32,
     pub label: String,
     pub rate: u32,
+    /// The device could not be opened; its thread keeps trying ([`super::source::spawn_waiting`]).
+    pub lost: bool,
 }
 
 /// Everything the mixer thread owns.
@@ -268,6 +279,12 @@ impl Feed {
         }
     }
 
+    /// Where the next block continues the current alignment (`None` before the first block or after a
+    /// flush).
+    fn continuation(&self) -> Option<i64> {
+        self.aligned.then(|| self.anchor + self.expected.round() as i64)
+    }
+
     fn push(&mut self, block: &AudioBlock, pos: i64, buf: &mut TrackBuf, lower: i64, upper: Option<i64>) -> Result<()> {
         let frames = block.frames();
         if frames == 0 || block.sample_rate == 0 {
@@ -275,11 +292,14 @@ impl Feed {
         }
         let ch = usize::from(block.channels);
         self.mono.clear();
+        // A NaN or infinity from a broken driver would poison the resampler and the encoder state for the
+        // rest of the recording: such samples become silence.
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         if ch == 1 {
-            self.mono.extend_from_slice(&block.samples[..frames]);
+            self.mono.extend(block.samples[..frames].iter().copied().map(finite));
         } else {
             let scale = 1.0 / ch as f32;
-            self.mono.extend(block.samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() * scale));
+            self.mono.extend(block.samples.chunks_exact(ch).map(|f| f.iter().copied().map(finite).sum::<f32>() * scale));
         }
         let ratio = f64::from(PIPELINE_SAMPLE_RATE) / f64::from(block.sample_rate);
         let deviation = pos - (self.anchor + self.expected.round() as i64);
@@ -358,7 +378,8 @@ enum TrackState {
     Waiting,
     /// Delivering.
     Live,
-    /// Silent for too long while the other source runs ahead; does not hold the frontier.
+    /// Silent for too long while the other source runs ahead, or its device is being retried; does not
+    /// hold the frontier.
     Stalled,
     /// Gone (lost or stopped).
     Ended,
@@ -375,6 +396,10 @@ struct Track {
     last_msg: Instant,
     /// The source reported that it delivers nothing.
     idle: bool,
+    /// The device is gone and its thread keeps trying to reopen it.
+    lost: bool,
+    /// A block with a broken (far-future) timestamp was already logged.
+    bad_clock_logged: bool,
     os_rate: u32,
     min_pos: i64,
     max_pos: Option<i64>,
@@ -391,34 +416,67 @@ impl Track {
             state: TrackState::Waiting,
             last_msg: Instant::now(),
             idle: false,
+            lost: false,
+            bad_clock_logged: false,
             os_rate: rate,
             min_pos: start,
             max_pos: None,
         }
     }
 
+    fn from_init(role: Role, init: TrackInit, start: i64) -> Self {
+        let mut track = Self::new(role, init.gen, init.label, init.rate, start);
+        if init.lost {
+            track.lost = true;
+            track.state = TrackState::Stalled;
+        }
+        track
+    }
+
     fn blocking(&self) -> bool {
         matches!(self.state, TrackState::Waiting | TrackState::Live)
     }
 
-    fn on_block(&mut self, block: &AudioBlock, start_ns: u64, emitted: i64) {
+    /// `clock` is the capture position of the platform clock when the block arrived.
+    fn on_block(&mut self, block: &AudioBlock, start_ns: u64, emitted: i64, clock: i64) {
         if self.state == TrackState::Ended {
+            return;
+        }
+        self.last_msg = Instant::now();
+        if block.frames() == 0 || block.sample_rate == 0 {
+            // Carries no audio: neither proof of life nor a position.
             return;
         }
         if self.state == TrackState::Stalled {
             tracing::info!(role = ?self.role, source = %self.label, "capture source delivers again");
         }
-        self.last_msg = Instant::now();
         self.idle = false;
+        self.lost = false;
         self.state = TrackState::Live;
-        if block.sample_rate > 0 {
-            self.os_rate = block.sample_rate;
+        self.os_rate = block.sample_rate;
+        let mut pos = position_of(block.timestamp_ns, start_ns);
+        if pos > clock.saturating_add(FUTURE_SLACK) {
+            if !self.bad_clock_logged {
+                self.bad_clock_logged = true;
+                tracing::warn!(role = ?self.role, ahead_ms = (pos - clock) * 1_000 / RATE, "capture block stamped in the future; placed after the previous block");
+            }
+            pos = self.feed.continuation().unwrap_or(clock);
         }
-        let pos = position_of(block.timestamp_ns, start_ns);
         let lower = self.min_pos.max(emitted);
         if let Err(e) = self.feed.push(block, pos, &mut self.buf, lower, self.max_pos) {
             tracing::warn!(role = ?self.role, error = %e, "could not place a capture block");
         }
+    }
+
+    /// The device is gone and being retried: the channel stops holding the frontier until it delivers.
+    fn mark_lost(&mut self, emitted: i64) {
+        if self.state == TrackState::Ended {
+            return;
+        }
+        self.flush_feed(emitted);
+        self.lost = true;
+        self.idle = false;
+        self.state = TrackState::Stalled;
     }
 
     fn flush_feed(&mut self, emitted: i64) {
@@ -540,12 +598,20 @@ fn role_key(role: Role) -> u8 {
     }
 }
 
+/// Warning shown while the device of `role` is gone.
+fn lost_warning(role: Role) -> WarningCode {
+    match role {
+        Role::Mic => WarningCode::MicrophoneLost,
+        Role::Remote => WarningCode::SourceExited,
+    }
+}
+
 impl Mixer {
     fn new(s: Setup) -> Self {
         let max_samples = u64::from(s.config.max_duration_minutes) * 60 * RATE_U;
         Self {
-            mic: s.mic.map(|m| Track::new(Role::Mic, m.gen, m.label, m.rate, 0)),
-            remote: Track::new(Role::Remote, s.remote.gen, s.remote.label, s.remote.rate, 0),
+            mic: s.mic.map(|m| Track::from_init(Role::Mic, m, 0)),
+            remote: Track::from_init(Role::Remote, s.remote, 0),
             platform: s.platform,
             outbox: s.outbox,
             reporter: s.reporter,
@@ -650,8 +716,9 @@ impl Mixer {
         match msg {
             MixerMsg::Block { role, gen, block } => {
                 let (start_ns, emitted) = (self.start_ns, self.f);
+                let clock = position_of(self.platform.now_ns(), start_ns);
                 if let Some(track) = self.track_mut(role, gen) {
-                    track.on_block(&block, start_ns, emitted);
+                    track.on_block(&block, start_ns, emitted, clock);
                 }
             }
             MixerMsg::Health { role, gen, health, at_ns } => {
@@ -667,13 +734,35 @@ impl Mixer {
                 }
             }
             MixerMsg::Reopened { role, gen, at_ns } => {
+                let mut was_lost = false;
                 if let Some(track) = self.track_mut(role, gen) {
                     track.last_msg = Instant::now();
+                    was_lost = track.lost;
                 }
                 if self.is_current(role, gen) {
                     let at = self.recorded_at_ns(at_ns);
+                    if was_lost {
+                        tracing::info!(role = ?role, "capture device is back");
+                        self.reporter.clear(lost_warning(role), samples_to_ms(at));
+                    }
                     self.reporter.raise(WarningCode::DeviceChanged, "An audio device changed; capture was reopened.", samples_to_ms(at));
                     self.device_changed_until = Some(at.max(self.recorded) + DEVICE_CHANGED_HOLD);
+                }
+            }
+            MixerMsg::Retrying { role, gen, reason, at_ns } => {
+                let emitted = self.f;
+                if let Some(track) = self.track_mut(role, gen) {
+                    track.last_msg = Instant::now();
+                    track.mark_lost(emitted);
+                }
+                tracing::warn!(role = ?role, reason = %reason, "capture device lost; retrying until it is back");
+                if self.is_current(role, gen) {
+                    let at = samples_to_ms(self.recorded_at_ns(at_ns));
+                    let message = match role {
+                        Role::Mic => "The microphone disappeared; the remote side keeps recording until it is back.",
+                        Role::Remote => "The output device disappeared; the microphone keeps recording until it is back.",
+                    };
+                    self.reporter.raise(lost_warning(role), message, at);
                 }
             }
             MixerMsg::Lost { role, gen, reason, at_ns } => {
@@ -1025,7 +1114,8 @@ impl Mixer {
         let pcm = Arc::new(std::mem::replace(&mut self.frame, Vec::with_capacity(FRAME_LEN)));
         let mic_rate = self.mic.as_ref().map_or(0, |m| m.os_rate);
         let remote_rate = self.remote.os_rate;
-        let mic_live = self.mic.as_ref().is_some_and(|m| m.state != TrackState::Ended) && !self.muted;
+        // A lost microphone already has its own warning; "microphone silent" would only repeat it.
+        let mic_live = self.mic.as_ref().is_some_and(|m| m.state != TrackState::Ended && !m.lost) && !self.muted;
         if let Some(enc) = &self.encoder {
             enc.tx
                 .send(EncMsg::Frame { pcm: Arc::clone(&pcm), samples, mic_rate, remote_rate })
@@ -1129,14 +1219,16 @@ impl Mixer {
         outcome
     }
 
-    /// Stop every capture thread and wait until they ended (draining their messages meanwhile).
+    /// Stop every capture thread and wait until they ended (draining their messages meanwhile). A thread
+    /// still running after [`END_WAIT`] is stuck in a driver call: it is detached, so a hung audio driver
+    /// cannot keep the recording from being saved (or the app from answering).
     fn stop_sources(&mut self) {
         for h in &self.sources {
             h.request_stop();
         }
         let deadline = Instant::now() + END_WAIT;
         loop {
-            let pending = self.sources.iter().any(|h| !self.ended.contains(&(role_key(h.role), h.gen)));
+            let pending = self.sources.iter().any(|h| !self.ended.contains(&(role_key(h.role), h.gen)) && !h.finished());
             if !pending || Instant::now() >= deadline {
                 break;
             }
@@ -1152,8 +1244,17 @@ impl Mixer {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        // A thread that sent `Ended` returns right after; give it a moment before deciding it is stuck.
+        let settle = Instant::now() + Duration::from_millis(500);
+        while self.sources.iter().any(|h| !h.finished()) && Instant::now() < settle {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for h in &mut self.sources {
-            h.join();
+            if h.finished() {
+                h.join();
+            } else {
+                h.detach();
+            }
         }
     }
 
@@ -1243,6 +1344,56 @@ mod tests {
         feed.push(&block(120), 5_760, &mut buf, 0, None).expect("push");
         assert_eq!(buf.end, 6_240);
         assert_eq!(buf.first_data_from(960), Some(5_760));
+    }
+
+    fn mono_block(ts_ns: u64, value: f32) -> AudioBlock {
+        AudioBlock { samples: vec![value; 480], channels: 1, sample_rate: 48_000, timestamp_ns: ts_ns, flags: Default::default() }
+    }
+
+    #[test]
+    fn a_block_stamped_far_in_the_future_continues_after_the_previous_one() {
+        const START: u64 = 1_000_000_000;
+        let mut track = Track::new(Role::Mic, 0, "mic".into(), 48_000, 0);
+        track.on_block(&mono_block(START, 0.5), START, 0, 480);
+        assert_eq!(track.buf.end, 480);
+        // One hour ahead of the clock: a broken device timestamp, not a real gap.
+        track.on_block(&mono_block(START + 3_600_000_000_000, 0.5), START, 0, 960);
+        assert_eq!(track.buf.end, 960, "placed right after the first block");
+        assert_eq!(track.buf.first_data_from(0), Some(0));
+        // Within the slack a block keeps its own position (a real 1 s gap).
+        track.on_block(&mono_block(START + 2_000_000_000, 0.5), START, 0, 96_000);
+        assert_eq!(track.buf.first_data_from(960), Some(96_000));
+    }
+
+    #[test]
+    fn empty_blocks_do_not_wake_a_track_and_non_finite_samples_become_silence() {
+        const START: u64 = 1_000_000_000;
+        let mut track = Track::new(Role::Remote, 0, "app".into(), 48_000, 0);
+        let empty = AudioBlock { samples: Vec::new(), channels: 2, sample_rate: 48_000, timestamp_ns: START, flags: Default::default() };
+        track.on_block(&empty, START, 0, 0);
+        assert_eq!(track.state, TrackState::Waiting, "no audio, no proof of life");
+        let mut poisoned = mono_block(START, 0.25);
+        poisoned.samples[10] = f32::NAN;
+        poisoned.samples[20] = f32::INFINITY;
+        track.on_block(&poisoned, START, 0, 480);
+        assert_eq!(track.state, TrackState::Live);
+        track.flush_feed(0);
+        let mut out = vec![0.0; track.buf.end as usize];
+        track.buf.read(0, &mut out);
+        assert!(out.iter().all(|v| v.is_finite()), "no NaN or infinity reaches the encoder");
+    }
+
+    #[test]
+    fn a_lost_track_stops_holding_the_frontier_until_it_delivers() {
+        const START: u64 = 1_000_000_000;
+        let init = TrackInit { gen: 0, label: "mic".into(), rate: 0, lost: true };
+        let mut track = Track::from_init(Role::Mic, init, 0);
+        assert!(!track.blocking(), "a missing microphone does not hold the timeline");
+        assert!(track.lost);
+        track.on_block(&mono_block(START, 0.5), START, 0, 480);
+        assert!(track.blocking() && !track.lost && track.os_rate == 48_000);
+        track.mark_lost(0);
+        assert!(!track.blocking() && track.lost);
     }
 
     #[test]

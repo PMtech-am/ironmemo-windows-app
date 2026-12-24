@@ -4,8 +4,13 @@
 //! - Process tree: per-process loopback with include-tree, float32 / 48 kHz / stereo requested with
 //!   autoconvert (PCM16 as fallback). The worker also samples the session meters of the target tree and
 //!   runs the "plays but capture is silent" detector.
-//! - System output: loopback of a render endpoint in its shared-mode mix format.
-//! - Microphone: a capture endpoint in its shared-mode mix format (no autoconvert, never exclusive).
+//! - System output: loopback of a render endpoint in its shared-mode mix format; a surround layout is
+//!   folded into stereo by its channel mask. Without an endpoint id the worker records the output that
+//!   carries the call (see [`crate::output`]) and moves when the call audio moves.
+//! - Microphone: a capture endpoint in its shared-mode mix format (no autoconvert, never exclusive). A
+//!   microphone that stops delivering packets without an error is reported as lost, so it is reopened.
+//!
+//! Capture threads register with MMCSS ("Audio") so a busy PC does not starve them.
 //!
 //! Failures are explicit: exclusive use of the endpoint, an invalidated device, a changed default
 //! device (for `device_id: None`) and any other HRESULT end the stream with an error from `read` and the
@@ -21,8 +26,11 @@ use std::time::{Duration, Instant};
 use audio_pipeline::{AudioBlock, BlockFlags, CaptureSource, PipelineError, Result, SourceHealth, SourceSpec, StreamFormat};
 use wasapi::{
     AudioCaptureClient, AudioClient, BufferInfo, Device, DeviceEnumerator, Direction, DisconnectReason, EventCallbacks,
-    EventRegistration, Handle, SampleType, StreamMode, WasapiError, WaveFormat,
+    EventRegistration, Handle, Role, SampleType, StreamMode, WasapiError, WaveFormat,
 };
+use windows::core::w;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
 
 use super::clock::qpc_now_ns;
 use super::com::MtaGuard;
@@ -30,9 +38,10 @@ use super::devices::{endpoint_muted, resolve_endpoint, wasapi_error, wasapi_fail
 use super::process::{process_snapshot, ProcessHandle};
 use super::sessions::{render_sessions, Session};
 use crate::apps::ProcessTable;
-use crate::convert::{append_f32, PcmLayout};
+use crate::convert::{append_f32, downmix_to_stereo, stereo_downmix_gains, PcmLayout};
 use crate::detect::SilentCaptureDetector;
 use crate::hresult::{AudioFailure, DisconnectCause};
+use crate::output::{activity_of_owner, choose_output, should_move, OutputActivity, OutputCandidate};
 
 /// Blocks buffered between the worker and `read` (one WASAPI packet each, ~10 ms): about 2.5 s.
 const BLOCK_QUEUE: usize = 256;
@@ -41,8 +50,34 @@ const BUFFER_HNS: i64 = 2_000_000;
 /// Longest wait for a buffer event before the worker checks commands and timers again. Loopback of a
 /// silent endpoint delivers no packets at all, so a timeout is normal, not an error.
 const EVENT_WAIT_MS: u32 = 20;
-/// A jump of the packet timestamp beyond the expected position by more than this marks a discontinuity.
-const GAP_NS: u64 = 20_000_000;
+/// A jump of the packet timestamp beyond the expected position by more than this marks a discontinuity
+/// (AUDIO-POLICY §3: silence is inserted only for a real gap over 40 ms, never for callback jitter).
+const GAP_NS: u64 = 40_000_000;
+/// A packet without a valid QPC position gets an estimated timestamp (right after the previous block).
+/// When that estimate lags the clock by more than this (e.g. the first packet after loopback silence),
+/// it is re-anchored to the clock and marked as a discontinuity.
+const ESTIMATE_LAG_NS: u64 = 200_000_000;
+/// A started microphone that delivered nothing for this long is treated as lost (shared-mode capture
+/// endpoints deliver packets continuously, silence included), so the engine reopens it.
+const MIC_STALL_AFTER_PACKETS: Duration = Duration::from_secs(4);
+/// The same limit before the first packet: a Bluetooth headset needs a moment to switch to hands-free.
+const MIC_STALL_BEFORE_FIRST_PACKET: Duration = Duration::from_secs(10);
+/// A loopback without a packet for this long past its expected position is silent: silence is handed
+/// out from then on (packets normally arrive every 10 ms).
+const FILL_AFTER_NS: u64 = 100_000_000;
+/// Silence is handed out only up to this far behind the moment the queue was found empty, so a packet
+/// that becomes available later (stamped at most one period earlier) never overlaps it.
+const FILL_LAG_NS: u64 = 50_000_000;
+/// A longer stretch means the thread did not run at all (system sleep or hibernation): it is not filled,
+/// the next block starts a new alignment and the engine decides about the gap (long gaps are cut).
+const FILL_MAX_NS: u64 = 5_000_000_000;
+/// Longest wait for the worker thread when the source is stopped: a driver call that never returns must
+/// not hang the recording; the thread is then left to end on its own.
+const STOP_JOIN_WAIT: Duration = Duration::from_secs(2);
+/// How often a system-output loopback opened without an endpoint id checks which output carries the call.
+const OUTPUT_CHECK: Duration = Duration::from_millis(1_500);
+/// Consecutive checks that must agree before that loopback moves to another output.
+const OUTPUT_MOVE_CONFIRMATIONS: u8 = 2;
 /// How often a source opened on the default device checks whether the default changed.
 const DEFAULT_DEVICE_CHECK: Duration = Duration::from_millis(500);
 /// Session meter sampling interval (process sources).
@@ -297,7 +332,17 @@ impl CaptureSource for WasapiSource {
             let _ = commands.send(Command::Stop);
         }
         if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
+            let deadline = Instant::now() + STOP_JOIN_WAIT;
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !worker.is_finished() {
+                tracing::error!(
+                    "{:?}: the capture thread did not stop within {} s (stuck in the audio driver); left to end on its own",
+                    self.spec.kind(),
+                    STOP_JOIN_WAIT.as_secs()
+                );
+            } else if worker.join().is_err() {
                 tracing::error!("{:?}: the capture thread panicked", self.spec.kind());
             }
         }
@@ -345,8 +390,39 @@ fn worker_main(
             return;
         }
     };
+    let _mmcss = MmcssGuard::enter(plan.context());
     // Every COM object lives inside `run_worker`, so all are released before `_com` leaves the MTA.
     run_worker(&plan, &ready, &commands, &blocks, &shared);
+}
+
+/// Registration of the current thread with the Multimedia Class Scheduler ("Audio" task) for as long as
+/// the guard lives: the capture thread keeps its time slices when the PC is busy. Without MMCSS (service
+/// disabled, some Server editions) the thread simply runs at normal priority.
+struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    fn enter(context: &str) -> Self {
+        let mut task_index = 0u32;
+        // SAFETY: registers the calling thread; the handle is reverted on the same thread in `drop`.
+        match unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_index) } {
+            Ok(handle) => Self(Some(handle)),
+            Err(error) => {
+                tracing::debug!("{context}: MMCSS registration unavailable: {error}");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: the handle came from AvSetMmThreadCharacteristicsW on this thread.
+            if let Err(error) = unsafe { AvRevertMmThreadCharacteristics(handle) } {
+                tracing::debug!("MMCSS revert failed: {error}");
+            }
+        }
+    }
 }
 
 fn run_worker(
@@ -401,6 +477,20 @@ struct Stream {
     layout: PcmLayout,
     monitor: Monitor,
     raw: Vec<u8>,
+    /// (left, right) gains that fold a surround output into stereo (system-output loopback with more
+    /// than two channels); `None` keeps the channels as delivered.
+    downmix: Option<Vec<(f32, f32)>>,
+    /// The stall watchdog applies (microphones).
+    stall_watch: bool,
+    /// Stretches without packets are handed out as silence (loopback: a silent endpoint or application
+    /// delivers no packets at all, and without blocks the recording's timeline would stand still).
+    fill_silence: bool,
+    /// The last block handed out was such silence.
+    filling: bool,
+    /// The next real packet starts a new alignment (after silence or a skipped suspend).
+    resume_discontinuity: bool,
+    /// When the last packet arrived.
+    last_packet: Option<Instant>,
     last_start_ns: Option<u64>,
     next_expected_ns: Option<u64>,
     pending_discontinuity: bool,
@@ -441,6 +531,14 @@ impl Stream {
             Plan::SystemOutput { device_id } => open_endpoint_client(Direction::Render, device_id.as_deref(), context)?,
             Plan::Microphone { device_id } => open_endpoint_client(Direction::Capture, device_id.as_deref(), context)?,
         };
+        let downmix = match (plan, &monitor) {
+            (Plan::SystemOutput { .. }, Monitor::Endpoint(endpoint)) if layout.channels > 2 => {
+                let mask = endpoint.mix.get_dwchannelmask();
+                tracing::info!("{context}: {}-channel output (mask {mask:#x}) folded into stereo", layout.channels);
+                Some(stereo_downmix_gains(layout.channels, mask))
+            }
+            _ => None,
+        };
         let event = client.set_get_eventhandle().map_err(|e| wasapi_error(context, &e))?;
         let capture = client.get_audiocaptureclient().map_err(|e| wasapi_error(context, &e))?;
         Ok(Self {
@@ -451,6 +549,12 @@ impl Stream {
             layout,
             monitor,
             raw: Vec::new(),
+            downmix,
+            stall_watch: matches!(plan, Plan::Microphone { .. }),
+            fill_silence: !matches!(plan, Plan::Microphone { .. }),
+            filling: false,
+            resume_discontinuity: false,
+            last_packet: None,
             last_start_ns: None,
             next_expected_ns: None,
             pending_discontinuity: false,
@@ -458,8 +562,17 @@ impl Stream {
         })
     }
 
+    /// Channels of the blocks this stream hands out (2 after a surround fold).
+    fn out_channels(&self) -> u16 {
+        if self.downmix.is_some() {
+            2
+        } else {
+            self.layout.channels
+        }
+    }
+
     fn format(&self) -> StreamFormat {
-        StreamFormat { sample_rate: self.layout.sample_rate, channels: self.layout.channels }
+        StreamFormat { sample_rate: self.layout.sample_rate, channels: self.out_channels() }
     }
 
     fn resolve(&self, failure: AudioFailure) -> AudioFailure {
@@ -474,6 +587,8 @@ impl Stream {
     }
 
     fn capture_loop(&mut self, commands: &Receiver<Command>, blocks: &SyncSender<Message>, shared: &Shared) -> std::result::Result<(), Fatal> {
+        let started = Instant::now();
+        let started_ns = qpc_now_ns();
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
@@ -484,12 +599,65 @@ impl Stream {
             }
             // A timeout only means "no packet yet".
             let _ = self.event.wait_for_event(EVENT_WAIT_MS);
+            // Taken before the queue is emptied: whatever becomes available later is stamped after it.
+            let drained_at_ns = qpc_now_ns();
             if !self.drain(blocks)? {
                 return Ok(());
+            }
+            if self.fill_silence && !self.fill(blocks, started_ns, drained_at_ns) {
+                return Ok(());
+            }
+            if self.stall_watch {
+                self.check_stall(started, Instant::now())?;
             }
             match &mut self.monitor {
                 Monitor::Endpoint(monitor) => monitor.check()?,
                 Monitor::Process(monitor) => monitor.tick(shared),
+            }
+        }
+    }
+
+    fn check_stall(&self, started: Instant, now: Instant) -> std::result::Result<(), Fatal> {
+        stall_verdict(self.context, self.last_packet, started, now)
+    }
+
+    /// Hand out the silent stretch of a loopback without packets (see [`fill_plan`]). `false` when the
+    /// receiving side is gone.
+    fn fill(&mut self, blocks: &SyncSender<Message>, started_ns: u64, drained_at_ns: u64) -> bool {
+        match fill_plan(self.next_expected_ns, started_ns, drained_at_ns, self.filling) {
+            Fill::Wait => true,
+            Fill::Skip { to } => {
+                tracing::info!("{}: no capture for {} s (system sleep?); the gap is left to the engine", self.context, (to - self.next_expected_ns.unwrap_or(started_ns)) / 1_000_000_000);
+                self.next_expected_ns = Some(to);
+                self.filling = false;
+                self.pending_discontinuity = true;
+                self.resume_discontinuity = true;
+                true
+            }
+            Fill::Silence { from, until } => {
+                let rate = u64::from(self.layout.sample_rate);
+                let frames = usize::try_from((until - from) * rate / 1_000_000_000).unwrap_or(0);
+                if frames == 0 {
+                    return true;
+                }
+                let duration_ns = frames as u64 * 1_000_000_000 / rate;
+                let block = AudioBlock {
+                    samples: vec![0.0; frames * usize::from(self.out_channels())],
+                    channels: self.out_channels(),
+                    sample_rate: self.layout.sample_rate,
+                    timestamp_ns: from,
+                    flags: BlockFlags { discontinuity: self.pending_discontinuity, silent: true, timestamp_error: false },
+                };
+                match blocks.try_send(Message::Block(block)) {
+                    Ok(()) => self.pending_discontinuity = false,
+                    Err(TrySendError::Full(_)) => self.pending_discontinuity = true,
+                    Err(TrySendError::Disconnected(_)) => return false,
+                }
+                self.last_start_ns = Some(from);
+                self.next_expected_ns = Some(from + duration_ns);
+                self.filling = true;
+                self.resume_discontinuity = true;
+                true
             }
         }
     }
@@ -515,6 +683,8 @@ impl Stream {
             if got == 0 {
                 return Ok(true);
             }
+            self.last_packet = Some(Instant::now());
+            self.filling = false;
             let block = self.make_block(got as usize, &info);
             if let Monitor::Process(monitor) = &mut self.monitor {
                 monitor.observe(&block);
@@ -535,26 +705,32 @@ impl Stream {
     }
 
     fn make_block(&mut self, frames: usize, info: &BufferInfo) -> AudioBlock {
-        let channels = self.layout.channels;
+        let channels = self.out_channels();
         let sample_rate = self.layout.sample_rate;
         let mut samples = Vec::with_capacity(frames * usize::from(channels));
         if info.flags.silent {
             // WASAPI says to ignore the data of a silent packet; zeros (not raw 0x00 bytes, which would be
             // -1.0 for unsigned 8-bit PCM) are written instead.
             samples.resize(frames * usize::from(channels), 0.0);
+        } else if let Some(gains) = &self.downmix {
+            let mut interleaved = Vec::with_capacity(frames * usize::from(self.layout.channels));
+            append_f32(&self.layout, &self.raw[..frames * self.layout.block_align], &mut interleaved);
+            downmix_to_stereo(&interleaved, gains, &mut samples);
         } else {
             append_f32(&self.layout, &self.raw[..frames * self.layout.block_align], &mut samples);
         }
         let duration_ns = frames as u64 * 1_000_000_000 / u64::from(sample_rate);
         let qpc_valid = !info.flags.timestamp_error && info.timestamp != 0;
         let mut timestamp_error = !qpc_valid;
+        let mut discontinuity =
+            info.flags.data_discontinuity || self.pending_discontinuity || std::mem::take(&mut self.resume_discontinuity);
         let mut timestamp_ns = if qpc_valid {
             info.timestamp.saturating_mul(100)
         } else {
-            // Estimate: right after the previous block, or (first block) one block length before now.
-            self.next_expected_ns.unwrap_or_else(|| qpc_now_ns().saturating_sub(duration_ns))
+            let (estimate, reanchored) = estimate_timestamp(self.next_expected_ns, qpc_now_ns().saturating_sub(duration_ns));
+            discontinuity |= reanchored;
+            estimate
         };
-        let mut discontinuity = info.flags.data_discontinuity || self.pending_discontinuity;
         if let (true, Some(expected)) = (qpc_valid, self.next_expected_ns) {
             if timestamp_ns > expected.saturating_add(GAP_NS) {
                 discontinuity = true;
@@ -575,6 +751,60 @@ impl Stream {
             timestamp_ns,
             flags: BlockFlags { discontinuity, silent: info.flags.silent, timestamp_error },
         }
+    }
+}
+
+/// Microphone watchdog: a capture endpoint that stops delivering packets without any error (a wedged
+/// USB, Bluetooth or virtual driver) ends the stream as a lost device, so the engine reopens it.
+fn stall_verdict(context: &str, last_packet: Option<Instant>, started: Instant, now: Instant) -> std::result::Result<(), Fatal> {
+    let (since, limit) = match last_packet {
+        Some(at) => (at, MIC_STALL_AFTER_PACKETS),
+        None => (started, MIC_STALL_BEFORE_FIRST_PACKET),
+    };
+    if now.saturating_duration_since(since) >= limit {
+        return Err(Fatal::DeviceLost(format!("{context}: no audio packets for {} s", limit.as_secs())));
+    }
+    Ok(())
+}
+
+/// What a loopback without packets does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// Nothing yet (packets may still come).
+    Wait,
+    /// Hand out `[from, until)` as silence.
+    Silence { from: u64, until: u64 },
+    /// The thread did not run for longer than [`FILL_MAX_NS`]: continue from `to` without filling.
+    Skip { to: u64 },
+}
+
+/// Silence for a loopback whose queue was found empty at `drained_at_ns`: from where the stream is
+/// expected to continue (`next_expected_ns`, or the stream start) up to [`FILL_LAG_NS`] before that moment,
+/// once nothing came for [`FILL_AFTER_NS`] (while `filling` already, as soon as there is anything to fill).
+fn fill_plan(next_expected_ns: Option<u64>, started_ns: u64, drained_at_ns: u64, filling: bool) -> Fill {
+    let from = next_expected_ns.unwrap_or(started_ns);
+    let threshold = if filling { FILL_LAG_NS } else { FILL_AFTER_NS };
+    if drained_at_ns < from.saturating_add(threshold) {
+        return Fill::Wait;
+    }
+    let until = drained_at_ns - FILL_LAG_NS;
+    if until <= from {
+        return Fill::Wait;
+    }
+    if until - from > FILL_MAX_NS {
+        return Fill::Skip { to: until };
+    }
+    Fill::Silence { from, until }
+}
+
+/// Timestamp of a packet without a valid QPC position: right after the previous block, or `clock` (now
+/// minus the block length) for the first block. An estimate that lags `clock` by more than
+/// [`ESTIMATE_LAG_NS`] (packets resumed after silence) is re-anchored to `clock`; the flag says so.
+fn estimate_timestamp(next_expected_ns: Option<u64>, clock_ns: u64) -> (u64, bool) {
+    match next_expected_ns {
+        Some(expected) if clock_ns > expected.saturating_add(ESTIMATE_LAG_NS) => (clock_ns, true),
+        Some(expected) => (expected, false),
+        None => (clock_ns, false),
     }
 }
 
@@ -618,7 +848,15 @@ fn disconnect_cause(reason: DisconnectReason) -> DisconnectCause {
 /// capture endpoint.
 fn open_endpoint_client(flow: Direction, device_id: Option<&str>, context: &'static str) -> Result<(AudioClient, PcmLayout, Monitor)> {
     let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error(context, &e))?;
-    let device = resolve_endpoint(&enumerator, flow, device_id)?;
+    let follow = match (flow, device_id) {
+        (_, Some(_)) => Follow::Fixed,
+        (Direction::Render, None) => Follow::CallOutput { agreeing_checks: 0 },
+        (Direction::Capture, None) => Follow::DefaultDevice,
+    };
+    let device = match follow {
+        Follow::CallOutput { .. } => pick_call_output(&enumerator, context)?,
+        _ => resolve_endpoint(&enumerator, flow, device_id)?,
+    };
     if flow == Direction::Render && endpoint_muted(&device) == Some(true) {
         // Not an error (the user may unmute at any time), but the recording stays silent until then.
         tracing::warn!("{context}: the output device is muted, its loopback is digital silence until it is unmuted");
@@ -634,7 +872,7 @@ fn open_endpoint_client(flow: Direction, device_id: Option<&str>, context: &'sta
         device,
         device_id: opened_id,
         flow,
-        follow_default: device_id.is_none(),
+        follow,
         mix,
         disconnect,
         events: None,
@@ -666,6 +904,20 @@ fn register_disconnect(client: &AudioClient, slot: &Arc<AtomicU8>) -> Option<Eve
     }
 }
 
+/// Which endpoint an endpoint source keeps following while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// The endpoint named by id; never moves.
+    Fixed,
+    /// The default device of the flow (microphone without id): reopen when the default changes.
+    DefaultDevice,
+    /// The output that carries the call (system output without id, see [`crate::output`]).
+    CallOutput {
+        /// Consecutive checks that found a better output.
+        agreeing_checks: u8,
+    },
+}
+
 /// Endpoint state kept by the worker of a system-output or microphone source.
 struct EndpointMonitor {
     context: &'static str,
@@ -673,11 +925,68 @@ struct EndpointMonitor {
     device: Device,
     device_id: String,
     flow: Direction,
-    follow_default: bool,
+    follow: Follow,
     mix: WaveFormat,
     disconnect: Arc<AtomicU8>,
     events: Option<EventRegistration>,
     last_default_check: Instant,
+}
+
+/// Every active render endpoint with its default roles and the most call-like active session on it.
+fn output_candidates(enumerator: &DeviceEnumerator) -> Vec<OutputCandidate> {
+    let default_id = |role| enumerator.get_default_device_for_role(Direction::Render, role).ok().and_then(|d| d.get_id().ok());
+    let console = default_id(Role::Console);
+    let communications = default_id(Role::Communications);
+    let own_pid = std::process::id();
+    let sessions: Vec<Session> =
+        render_sessions(enumerator, false).into_iter().filter(|s| s.active && s.pid != 0 && s.pid != own_pid).collect();
+    // The owners' executables are needed only when something plays.
+    let table = if sessions.is_empty() { None } else { process_snapshot(false).ok().map(ProcessTable::new) };
+    let owner_activity = |pid: u32| -> OutputActivity {
+        let Some(table) = table.as_ref() else { return OutputActivity::Other };
+        let root = table.find_root(pid);
+        match table.get(root).or_else(|| table.get(pid)) {
+            Some(entry) => activity_of_owner(&entry.exe_name, entry.package_family.as_deref()),
+            None => OutputActivity::Other,
+        }
+    };
+    let Ok(collection) = enumerator.get_device_collection(Direction::Render) else { return Vec::new() };
+    let mut out = Vec::new();
+    for device in (&collection).into_iter().flatten() {
+        let Ok(id) = device.get_id() else { continue };
+        let activity = sessions
+            .iter()
+            .filter(|s| s.endpoint_id.as_deref() == Some(id.as_str()))
+            .map(|s| owner_activity(s.pid))
+            .max()
+            .unwrap_or(OutputActivity::Silent);
+        out.push(OutputCandidate {
+            is_console_default: console.as_deref() == Some(id.as_str()),
+            is_communications_default: communications.as_deref() == Some(id.as_str()),
+            activity,
+            id,
+        });
+    }
+    out
+}
+
+/// The render endpoint "Весь звук ПК" records when no id is given: the one that carries the call
+/// ([`choose_output`]); the console default when the list cannot be read.
+fn pick_call_output(enumerator: &DeviceEnumerator, context: &str) -> Result<Device> {
+    let candidates = output_candidates(enumerator);
+    if let Some(chosen) = choose_output(&candidates).map(|i| &candidates[i]) {
+        if !chosen.is_console_default {
+            tracing::info!(
+                "{context}: recording the output that carries the call ({:?}, communications default: {})",
+                chosen.activity,
+                chosen.is_communications_default
+            );
+        }
+        if let Ok(device) = resolve_endpoint(enumerator, Direction::Render, Some(&chosen.id)) {
+            return Ok(device);
+        }
+    }
+    resolve_endpoint(enumerator, Direction::Render, None)
 }
 
 impl EndpointMonitor {
@@ -722,14 +1031,42 @@ impl EndpointMonitor {
             let failure = AudioFailure::DeviceLost.refined_by(Some(cause));
             return Err(Fatal::from_failure(failure, self.context));
         }
-        if self.follow_default && self.last_default_check.elapsed() >= DEFAULT_DEVICE_CHECK {
-            self.last_default_check = Instant::now();
-            let current = self.enumerator.get_default_device(self.flow).ok().and_then(|d| d.get_id().ok());
-            if current.as_deref() != Some(self.device_id.as_str()) {
-                return Err(Fatal::DeviceLost(format!("{}: the default device changed", self.context)));
+        match self.follow {
+            Follow::Fixed => {}
+            Follow::DefaultDevice => {
+                if self.last_default_check.elapsed() >= DEFAULT_DEVICE_CHECK {
+                    self.last_default_check = Instant::now();
+                    let current = self.enumerator.get_default_device(self.flow).ok().and_then(|d| d.get_id().ok());
+                    if current.as_deref() != Some(self.device_id.as_str()) {
+                        return Err(Fatal::DeviceLost(format!("{}: the default device changed", self.context)));
+                    }
+                }
+            }
+            Follow::CallOutput { agreeing_checks } => {
+                if self.last_default_check.elapsed() >= OUTPUT_CHECK {
+                    self.last_default_check = Instant::now();
+                    let agreeing = if self.better_output_exists() { agreeing_checks.saturating_add(1) } else { 0 };
+                    if agreeing >= OUTPUT_MOVE_CONFIRMATIONS {
+                        return Err(Fatal::DeviceLost(format!("{}: the call audio moved to another output", self.context)));
+                    }
+                    self.follow = Follow::CallOutput { agreeing_checks: agreeing };
+                }
             }
         }
         Ok(())
+    }
+
+    /// Another output now carries the call better than the one being recorded ([`should_move`]).
+    fn better_output_exists(&self) -> bool {
+        let candidates = output_candidates(&self.enumerator);
+        let Some(best) = choose_output(&candidates).map(|i| &candidates[i]) else { return false };
+        let current = candidates.iter().find(|c| c.id == self.device_id).cloned().unwrap_or(OutputCandidate {
+            id: self.device_id.clone(),
+            is_console_default: false,
+            is_communications_default: false,
+            activity: OutputActivity::Silent,
+        });
+        should_move(&current, best)
     }
 }
 
@@ -826,6 +1163,51 @@ mod tests {
             }
             unexpected => panic!("unexpected {unexpected:?}"),
         }
+    }
+
+    #[test]
+    fn a_microphone_without_packets_is_reported_lost() {
+        let t0 = Instant::now();
+        // Before the first packet the limit is 10 s (Bluetooth hands-free switch), then 4 s.
+        assert!(stall_verdict("microphone", None, t0, t0 + Duration::from_millis(9_900)).is_ok());
+        match stall_verdict("microphone", None, t0, t0 + Duration::from_secs(10)) {
+            Err(Fatal::DeviceLost(message)) => assert!(message.contains("no audio packets for 10 s"), "{message}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let last = t0 + Duration::from_secs(5);
+        assert!(stall_verdict("microphone", Some(last), t0, last + Duration::from_millis(3_900)).is_ok());
+        assert!(matches!(stall_verdict("microphone", Some(last), t0, last + Duration::from_secs(4)), Err(Fatal::DeviceLost(_))));
+    }
+
+    #[test]
+    fn estimated_timestamps_follow_the_previous_block_until_they_lag_the_clock() {
+        // First block: the clock.
+        assert_eq!(estimate_timestamp(None, 5_000_000_000), (5_000_000_000, false));
+        // Continuous packets: right after the previous block, even if the clock is a little ahead.
+        assert_eq!(estimate_timestamp(Some(4_990_000_000), 5_000_000_000), (4_990_000_000, false));
+        assert_eq!(estimate_timestamp(Some(4_800_000_000), 5_000_000_000), (4_800_000_000, false));
+        // Packets resumed after 3 s of loopback silence: re-anchored to the clock, flagged.
+        assert_eq!(estimate_timestamp(Some(2_000_000_000), 5_000_000_000), (5_000_000_000, true));
+    }
+
+    #[test]
+    fn a_silent_loopback_is_filled_behind_the_clock_and_a_suspend_is_skipped() {
+        const MS: u64 = 1_000_000;
+        let start = 10_000 * MS;
+        // Packets are 10 ms apart: an empty queue 60 ms after the expected position is normal.
+        assert_eq!(fill_plan(Some(start), 0, start + 60 * MS, false), Fill::Wait);
+        // Nothing for 100 ms: silence up to 50 ms before the moment the queue was found empty.
+        assert_eq!(fill_plan(Some(start), 0, start + 100 * MS, false), Fill::Silence { from: start, until: start + 50 * MS });
+        // Already filling: continue as soon as there is anything to fill.
+        let next = start + 50 * MS;
+        assert_eq!(fill_plan(Some(next), 0, next + 50 * MS, true), Fill::Wait);
+        assert_eq!(fill_plan(Some(next), 0, next + 70 * MS, true), Fill::Silence { from: next, until: next + 20 * MS });
+        // Nothing playing since the stream started: the stretch counts from the start.
+        assert_eq!(fill_plan(None, start, start + 150 * MS, false), Fill::Silence { from: start, until: start + 100 * MS });
+        // The thread did not run for a minute (sleep): no minute of zeros, the engine decides about the gap.
+        assert_eq!(fill_plan(Some(start), 0, start + 60_000 * MS, true), Fill::Skip { to: start + 59_950 * MS });
+        // Up to 5 s is still filled (a busy PC).
+        assert!(matches!(fill_plan(Some(start), 0, start + 5_000 * MS, true), Fill::Silence { .. }));
     }
 
     #[test]

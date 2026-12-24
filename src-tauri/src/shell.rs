@@ -170,6 +170,18 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
         // Closing the last window keeps the app in the tray; only `quit` (exit code set) ends it.
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => {
+            // The event loop also ends without `quit`: Windows shuts down or logs off, or Restart Manager (an
+            // installer update) closes the app — tao reports `WM_ENDSESSION` here and calls
+            // `process::exit` right after. Seal a running recording while there is still time; whatever is
+            // cut short is repaired as "interrupted" at the next start.
+            if let Some(state) = shared_state(app) {
+                if !state.quitting.swap(true, Ordering::SeqCst) && recording::status(&state).phase != Phase::Idle {
+                    tracing::info!("the app is being closed by Windows; sealing the recording");
+                    if let Err(err) = recording::stop(&state) {
+                        tracing::warn!(error = %err, "the recording could not be sealed at exit");
+                    }
+                }
+            }
             if let Some(guard) = app.try_state::<LogGuard>() {
                 lock(&guard.0).take();
             }

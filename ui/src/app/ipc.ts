@@ -48,6 +48,8 @@ declare global {
   interface Window {
     /** Set by the shell's initialization script when it creates the main window. */
     __IRONMEMO_INITIAL_VIEW__?: View;
+    /** UI language resolved by the shell, set when it creates the indicator (which may not read settings). */
+    __IRONMEMO_LANG__?: string;
   }
 }
 

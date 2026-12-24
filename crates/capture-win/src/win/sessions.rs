@@ -11,6 +11,8 @@ use windows::Win32::System::Com::CLSCTX_ALL;
 
 /// One non-system audio session.
 pub(crate) struct Session {
+    /// Render endpoint the session plays on (`None` if its id could not be read).
+    pub(crate) endpoint_id: Option<String>,
     /// Process that owns the session (for a multi-process session: the creator).
     pub(crate) pid: u32,
     /// A stream of the session is running.
@@ -40,6 +42,7 @@ pub(crate) fn render_sessions(enumerator: &DeviceEnumerator, with_meters: bool) 
         }
     };
     for device in (&collection).into_iter().flatten() {
+        let endpoint_id = device.get_id().ok();
         let immdevice = device.as_immdevice();
         // SAFETY: COM calls on objects created on this thread's apartment; nothing outlives the loop body
         // except the session data pushed to `out`, which stays on this thread.
@@ -59,7 +62,7 @@ pub(crate) fn render_sessions(enumerator: &DeviceEnumerator, with_meters: bool) 
                 }
                 let Ok(pid) = control2.GetProcessId() else { continue };
                 let meter = if with_meters { control.cast::<IAudioMeterInformation>().ok() } else { None };
-                out.push(Session { pid, active: state == AudioSessionStateActive, meter });
+                out.push(Session { endpoint_id: endpoint_id.clone(), pid, active: state == AudioSessionStateActive, meter });
             }
         }
     }

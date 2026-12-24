@@ -142,8 +142,9 @@ export interface Model {
   errorText(err: unknown): string;
   updateSettings(patch: SettingsPatch): Promise<Settings | null>;
   reloadSettings(): void;
-  refreshSources(): void;
-  refreshMicrophones(): void;
+  /** `quiet`: a background refresh that only logs a failure instead of showing it. */
+  refreshSources(quiet?: boolean): void;
+  refreshMicrophones(quiet?: boolean): void;
   refreshRecordings(): void;
   refreshAccount(refresh: boolean): void;
   applyStatus(status: RecorderStatus): void;
@@ -238,29 +239,37 @@ export function ModelProvider({ children }: { children: ReactNode }) {
     void loop();
   }, []);
 
-  const refreshSources = useCallback(() => {
-    coalesce('sources', async () => {
-      try {
-        setSources(await call('list_sources'));
-      } catch (err) {
-        const e = toIpcError(err);
-        if (isEngineMissing(e)) setEngineMissing(true);
-        else fail(e);
-      }
-    });
-  }, [coalesce, fail]);
+  const refreshSources = useCallback(
+    (quiet = false) => {
+      coalesce('sources', async () => {
+        try {
+          setSources(await call('list_sources'));
+        } catch (err) {
+          const e = toIpcError(err);
+          if (isEngineMissing(e)) setEngineMissing(true);
+          else if (quiet) console.warn('list_sources failed', e);
+          else fail(e);
+        }
+      });
+    },
+    [coalesce, fail],
+  );
 
-  const refreshMicrophones = useCallback(() => {
-    coalesce('microphones', async () => {
-      try {
-        setMicrophones(await call('list_microphones'));
-      } catch (err) {
-        const e = toIpcError(err);
-        if (isEngineMissing(e)) setEngineMissing(true);
-        else fail(e);
-      }
-    });
-  }, [coalesce, fail]);
+  const refreshMicrophones = useCallback(
+    (quiet = false) => {
+      coalesce('microphones', async () => {
+        try {
+          setMicrophones(await call('list_microphones'));
+        } catch (err) {
+          const e = toIpcError(err);
+          if (isEngineMissing(e)) setEngineMissing(true);
+          else if (quiet) console.warn('list_microphones failed', e);
+          else fail(e);
+        }
+      });
+    },
+    [coalesce, fail],
+  );
 
   const savedRef = useRef<RecordingInfo | null>(null);
   const setSaved = useCallback((info: RecordingInfo | null) => {
@@ -489,6 +498,27 @@ export function ModelProvider({ children }: { children: ReactNode }) {
     };
     // Runs once on mount: every callback it uses is stable (state setters and memoised helpers).
   }, []);
+
+  // ---- the app and microphone lists stay current ----
+  // The window lives for hours next to the tray and nothing pushes list changes, so an app started later
+  // (or a headset plugged in later) appears when the window comes back into view and every 10 s while
+  // it is visible.
+  useEffect(() => {
+    if (!ready || engineMissing) return;
+    const refresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      refreshSources(true);
+      refreshMicrophones(true);
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    const timer = setInterval(refresh, 10_000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      clearInterval(timer);
+    };
+  }, [ready, engineMissing, refreshSources, refreshMicrophones]);
 
   const warnings = useMemo(
     () =>

@@ -38,8 +38,14 @@ pub fn open(app: &AppHandle, state: &Arc<AppState>) -> Result<(), IpcError> {
     }
     state.indicator.dot.store(false, Ordering::SeqCst);
     let title_state = state.clone();
+    // The page may not read settings (capability `indicator`), so it gets the UI language from the shell.
+    let lang = match crate::i18n::resolve(state.settings.get().language) {
+        crate::i18n::Lang::Ru => "ru",
+        crate::i18n::Lang::En => "en",
+    };
     let window = WebviewWindowBuilder::new(app, INDICATOR_WINDOW, WebviewUrl::App("indicator.html".into()))
         .additional_browser_args(crate::main_window::WEBVIEW2_BROWSER_ARGS)
+        .initialization_script(format!("window.__IRONMEMO_LANG__ = '{lang}';"))
         .title(FULL_TITLE)
         .inner_size(FULL_SIZE.0, FULL_SIZE.1)
         .resizable(false)

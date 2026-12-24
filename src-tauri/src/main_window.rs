@@ -8,7 +8,7 @@
 //! blocking workers, tray and hotkey handlers dispatch to a worker first.
 
 use audio_pipeline::ipc::{AppEvent, IpcError, View, EVENT_APP};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder};
 
 use crate::error::{internal, runtime};
 use crate::state::AppState;
@@ -59,6 +59,7 @@ pub fn show(app: &AppHandle, state: &AppState, view: Option<View>) -> Result<(),
         .initialization_script(format!("window.__IRONMEMO_INITIAL_VIEW__ = {view_json};"))
         .build()
         .map_err(|e| runtime("the main window could not be created", &e))?;
+    fit_to_work_area(app, &window);
     place_bottom_right(app, &window);
     window.show().map_err(|e| runtime("the main window could not be shown", &e))?;
     if let Err(err) = window.set_focus() {
@@ -75,6 +76,33 @@ pub fn hide(app: &AppHandle) -> Result<(), IpcError> {
     Ok(())
 }
 
+/// Inner height (physical pixels) that lets a window of `outer` × `inner` height fit a work area of
+/// `area` height with `margin` above and below; `None` when it fits already. The content area scrolls, so
+/// a shorter window keeps every control reachable.
+fn fitted_inner_height(outer: u32, inner: u32, area: u32, margin: u32) -> Option<u32> {
+    let room = area.saturating_sub(2 * margin);
+    if outer <= room {
+        return None;
+    }
+    let chrome = outer.saturating_sub(inner);
+    Some(room.saturating_sub(chrome).max(inner / 2))
+}
+
+/// A small screen with large scaling (1280×720 at 125 %, a tablet) would cut off the fixed 360×520 window
+/// at the bottom: it is made shorter to fit the work area of the primary monitor.
+fn fit_to_work_area(app: &AppHandle, window: &WebviewWindow) {
+    let (Ok(Some(monitor)), Ok(outer), Ok(inner)) = (app.primary_monitor(), window.outer_size(), window.inner_size()) else {
+        return;
+    };
+    let margin = EDGE_MARGIN.unsigned_abs();
+    if let Some(height) = fitted_inner_height(outer.height, inner.height, monitor.work_area().size.height, margin) {
+        tracing::info!(height, "main window shortened to fit the screen");
+        if let Err(err) = window.set_size(PhysicalSize::new(inner.width, height)) {
+            tracing::debug!(error = %err, "main window could not be resized to fit");
+        }
+    }
+}
+
 fn place_bottom_right(app: &AppHandle, window: &WebviewWindow) {
     let (Ok(Some(monitor)), Ok(size)) = (app.primary_monitor(), window.outer_size()) else {
         return;
@@ -89,7 +117,17 @@ fn place_bottom_right(app: &AppHandle, window: &WebviewWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::WEBVIEW2_BROWSER_ARGS;
+    use super::{fitted_inner_height, WEBVIEW2_BROWSER_ARGS};
+
+    #[test]
+    fn the_window_is_shortened_only_when_the_screen_is_too_small() {
+        // 100 %: 520 + 32 px of frame on a 1032 px work area fits.
+        assert_eq!(fitted_inner_height(552, 520, 1_032, 12), None);
+        // 1280x720 at 125 %: 650 + 40 px of frame on a 660 px work area -> 660 - 24 - 40.
+        assert_eq!(fitted_inner_height(690, 650, 660, 12), Some(596));
+        // Never below half of the designed height.
+        assert_eq!(fitted_inner_height(690, 650, 200, 12), Some(325));
+    }
 
     #[test]
     fn webview2_switches_keep_the_wry_defaults_and_stop_background_traffic() {

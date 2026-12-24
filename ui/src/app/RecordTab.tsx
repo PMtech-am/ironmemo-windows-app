@@ -8,6 +8,7 @@ import type {
   PlatformCapabilities,
   RecordingInfo,
   Settings,
+  SourceKind,
   SourceSpec,
   StartRequest,
   Warning,
@@ -416,7 +417,7 @@ export function ConsentFooter({ source, mic }: { source: SourceRow; mic: string 
 // Warnings during the recording (docs/05 3.2 and 7)
 // ---------------------------------------------------------------------------------------------
 
-function warningText(t: Dict, w: Warning, app: string): string {
+function warningText(t: Dict, w: Warning, app: string, kind: SourceKind | null): string {
   const x = t.warnings;
   switch (w.code) {
     case 'silenceFromSource':
@@ -424,7 +425,8 @@ function warningText(t: Dict, w: Warning, app: string): string {
     case 'sourceSilentWhilePlaying':
       return x.sourceSilentWhilePlaying(app);
     case 'sourceExited':
-      return x.sourceExited(app);
+      // For "All PC audio" the engine raises it while the output device is gone and being retried.
+      return kind === 'systemOutput' ? x.outputLost : x.sourceExited(app);
     case 'deviceChanged':
       return x.deviceChanged;
     case 'microphoneLost':
@@ -476,7 +478,7 @@ function WarningBanner({ warning, actions }: { warning: Warning; actions: Banner
   const app = m.status.sourceLabel ?? m.t.sources.wholePc;
   return (
     <Banner kind={warningKind(warning)} actions={actions}>
-      {warningText(m.t, warning, app)}
+      {warningText(m.t, warning, app, m.status.sourceKind)}
     </Banner>
   );
 }
@@ -528,10 +530,16 @@ function recordingActions(m: Model, w: Warning): BannerAction[] {
     case 'sourceSilentWhilePlaying':
       return [{ label: t.warnings.switchToWholePc, onClick: () => void switchToWholePc(m) }, hide];
     case 'sourceExited':
+      if (m.status.sourceKind === 'systemOutput') {
+        return [{ label: t.recording.stop, onClick: () => void stopRecording(m) }, hide];
+      }
       return [
         { label: t.common.yes, onClick: () => void continueWithNewWindow(m) },
         { label: t.recording.stop, onClick: () => void stopRecording(m) },
       ];
+    case 'microphoneLost':
+    case 'microphoneSilent':
+      return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.microphoneHelp, 12000) }, hide];
     case 'exclusiveMode':
       return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.exclusiveHelp, 9000) }, hide];
     case 'lowCredits':

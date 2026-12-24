@@ -53,6 +53,26 @@ pub fn clean_title(title: &str) -> Result<String, IpcError> {
     Ok(title.to_string())
 }
 
+/// Default title of a recording: the source label and the local date and time of the start
+/// ("Zoom 2026-12-24 15:40"), as the start contract describes (the engine alone only knows UTC). The label
+/// is shortened so the title stays within [`MAX_TITLE_CHARS`].
+pub fn default_title(label: &str, (year, month, day, hour, minute): (u16, u16, u16, u16, u16)) -> String {
+    let stamp = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}");
+    let room = MAX_TITLE_CHARS - stamp.chars().count() - 1;
+    let label: String = label.trim().chars().take(room).collect();
+    format!("{} {stamp}", label.trim_end())
+}
+
+#[cfg(windows)]
+fn local_default_title(source: &SourceSpec) -> Option<String> {
+    Some(default_title(source.label(), capture_win::os::local_now()))
+}
+
+#[cfg(not(windows))]
+fn local_default_title(_source: &SourceSpec) -> Option<String> {
+    None
+}
+
 /// Trimmed bookmark label; empty becomes `None`.
 pub fn clean_label(label: Option<String>) -> Result<Option<String>, IpcError> {
     let Some(label) = label else {
@@ -94,7 +114,7 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
     validate_remote_source(&request.source)?;
     let mut request = request.clone();
     request.title = match request.title.as_deref().map(str::trim) {
-        None | Some("") => None,
+        None | Some("") => local_default_title(&request.source),
         Some(title) => Some(clean_title(title)?),
     };
     let settings = state.settings.get();
@@ -313,6 +333,10 @@ mod tests {
             assert!(validate_id(bad).is_err(), "{bad:?}");
         }
         assert_eq!(clean_title("  Weekly sync ").unwrap(), "Weekly sync");
+        assert_eq!(default_title(" Zoom ", (2026, 12, 4, 9, 5)), "Zoom 2026-12-04 09:05");
+        let long = default_title(&"x".repeat(MAX_TITLE_CHARS), (2026, 12, 24, 15, 40));
+        assert_eq!(long.chars().count(), MAX_TITLE_CHARS);
+        assert!(clean_title(&long).is_ok() && long.ends_with(" 2026-12-24 15:40"));
         assert!(clean_title("   ").is_err());
         assert!(clean_title("line\nbreak").is_err());
         assert_eq!(clean_label(Some("   ".into())).unwrap(), None);

@@ -68,6 +68,9 @@ pub(crate) enum MixerMsg {
     Reopened { role: Role, gen: u32, at_ns: u64 },
     /// The device was lost and could not be reopened; the source thread has ended.
     Lost { role: Role, gen: u32, reason: String, at_ns: u64 },
+    /// The device was lost and the quick reopen failed; the thread keeps retrying (microphone, system
+    /// output) and sends `Reopened` once audio flows again.
+    Retrying { role: Role, gen: u32, reason: String, at_ns: u64 },
     /// The source has delivered nothing for a while although it is being read (silent device).
     Idle { role: Role, gen: u32 },
     /// The source thread stopped on request.
@@ -255,7 +258,9 @@ pub struct Engine {
     session: Option<Session>,
 }
 
-/// Clamp and validate a configuration; makes `recordings_dir` absolute and creates it.
+/// Clamp and validate a configuration; makes `recordings_dir` absolute. The folder itself is created at
+/// each start: a folder that is missing right now (an unplugged drive, an offline network share) must not
+/// keep the engine — and with it history, uploads and export — from being built.
 fn normalize_config(mut config: EngineConfig) -> Result<EngineConfig> {
     if config.segment_seconds == 0 {
         config.segment_seconds = SEGMENT_SECONDS_DEFAULT;
@@ -276,7 +281,6 @@ fn normalize_config(mut config: EngineConfig) -> Result<EngineConfig> {
         return Err(PipelineError::InvalidArgument("recordings folder is empty".into()));
     }
     config.recordings_dir = std::path::absolute(&config.recordings_dir)?;
-    std::fs::create_dir_all(&config.recordings_dir)?;
     Ok(config)
 }
 
@@ -332,6 +336,9 @@ impl Engine {
     }
 
     fn start_inner(&mut self, request: &StartRequest) -> Result<RecordingInfo> {
+        std::fs::create_dir_all(&self.config.recordings_dir).map_err(|e| {
+            PipelineError::Storage(format!("the recordings folder {} cannot be created: {e}", self.config.recordings_dir.display()))
+        })?;
         let free = self.platform.free_disk_bytes(&self.config.recordings_dir)?;
         if free < LOW_DISK_STOP_BYTES {
             return Err(PipelineError::Storage(format!(
@@ -345,13 +352,21 @@ impl Engine {
         let mut remote = self.platform.open(&request.source)?;
         let remote_rate = remote.format().sample_rate;
         let (mic_name, mic_bluetooth) = self.microphone_label(request.microphone_id.as_deref());
-        let mut mic = if request.record_microphone {
-            let spec = SourceSpec::Microphone { device_id: request.microphone_id.clone(), label: mic_name.clone() };
-            Some(self.platform.open(&spec)?)
-        } else {
-            None
-        };
-        let mic_rate = mic.as_ref().map_or(0, |m| m.format().sample_rate);
+        let mic_spec = SourceSpec::Microphone { device_id: request.microphone_id.clone(), label: mic_name.clone() };
+        // A missing or failing microphone does not stop the recording (a desktop PC without a microphone,
+        // a headset that is not plugged in yet, access denied): the remote side is recorded, the warning
+        // `microphoneLost` stays up, and the microphone joins as soon as it can be opened.
+        let mut mic_problem: Option<String> = None;
+        let mut mic = None;
+        if request.record_microphone {
+            match self.platform.open(&mic_spec) {
+                Ok(m) => mic = Some(m),
+                Err(e) => {
+                    tracing::warn!(error = %e, "microphone unavailable at start; recording the remote side");
+                    mic_problem = Some(e.to_string());
+                }
+            }
+        }
 
         let id = uuid::Uuid::new_v4().to_string();
         let created_at_ms = unix_ms();
@@ -388,8 +403,7 @@ impl Engine {
         lock(&self.outbox).create_recording(&new)?;
 
         let start_ns = self.platform.now_ns();
-        let started = remote.start().and_then(|()| mic.as_mut().map_or(Ok(()), |m| m.start()));
-        if let Err(e) = started {
+        if let Err(e) = remote.start() {
             let _ = remote.stop();
             if let Some(m) = mic.as_mut() {
                 let _ = m.stop();
@@ -397,6 +411,34 @@ impl Engine {
             let _ = lock(&self.outbox).delete_recording(&id);
             return Err(e);
         }
+        if let Some(mut m) = mic.take() {
+            match m.start() {
+                Ok(()) => mic = Some(m),
+                Err(e) => {
+                    tracing::warn!(error = %e, "microphone did not start; recording the remote side");
+                    let _ = m.stop();
+                    mic_problem = Some(e.to_string());
+                }
+            }
+        }
+        let mic_rate = mic.as_ref().map_or(0, |m| m.format().sample_rate);
+        let mic_lost = request.record_microphone && mic.is_none();
+
+        // The status goes to "recording" before the threads run, so an early warning from them is never
+        // overwritten by this reset.
+        let max_ms = u64::from(self.config.max_duration_minutes) * 60_000;
+        let kind = request.source.kind();
+        let microphone_name = request.record_microphone.then(|| mic_name.clone());
+        self.reporter.update(|s| {
+            *s = idle_status(max_ms);
+            s.phase = Phase::Recording;
+            s.recording_id = Some(id.clone());
+            s.title = Some(title.clone());
+            s.source_label = Some(label.clone());
+            s.source_kind = Some(kind);
+            s.microphone_name = microphone_name;
+            s.started_at_ms = Some(created_at_ms);
+        });
 
         let shared = Arc::new(SessionShared {
             recording_id: id.clone(),
@@ -410,6 +452,8 @@ impl Engine {
             spawned.push(source::spawn(Arc::clone(&self.platform), remote, Role::Remote, 0, tx.clone())?);
             if let Some(m) = mic {
                 spawned.push(source::spawn(Arc::clone(&self.platform), m, Role::Mic, 0, tx.clone())?);
+            } else if mic_lost {
+                spawned.push(source::spawn_waiting(Arc::clone(&self.platform), mic_spec.clone(), Role::Mic, 0, tx.clone())?);
             }
             let enc = encoder::spawn(encoder::EncoderSetup {
                 outbox: Arc::clone(&self.outbox),
@@ -436,8 +480,10 @@ impl Engine {
                 dir: dir.clone(),
                 start_ns,
                 sources: std::mem::take(&mut spawned),
-                mic: request.record_microphone.then(|| mixer::TrackInit { gen: 0, label: mic_name.clone(), rate: mic_rate }),
-                remote: mixer::TrackInit { gen: 0, label: label.clone(), rate: remote_rate },
+                mic: request
+                    .record_microphone
+                    .then(|| mixer::TrackInit { gen: 0, label: mic_name.clone(), rate: mic_rate, lost: mic_lost }),
+                remote: mixer::TrackInit { gen: 0, label: label.clone(), rate: remote_rate, lost: false },
                 encoder: enc,
                 analysis: ana,
             };
@@ -458,23 +504,15 @@ impl Engine {
         }
         self.session = Some(Session { shared, tx, mixer: Some(mixer), start_ns, pauses: Vec::new(), paused: false, remote_gen: 0 });
 
-        let max_ms = u64::from(self.config.max_duration_minutes) * 60_000;
-        let kind = request.source.kind();
-        let microphone_name = request.record_microphone.then(|| mic_name.clone());
-        self.reporter.update(|s| {
-            *s = idle_status(max_ms);
-            s.phase = Phase::Recording;
-            s.recording_id = Some(id.clone());
-            s.title = Some(title.clone());
-            s.source_label = Some(label.clone());
-            s.source_kind = Some(kind);
-            s.microphone_name = microphone_name;
-            s.started_at_ms = Some(created_at_ms);
-        });
         if free < LOW_DISK_WARN_BYTES {
             self.reporter.raise(WarningCode::LowDisk, "Free disk space is low.", 0);
         }
-        if request.record_microphone && mic_bluetooth {
+        if let Some(problem) = &mic_problem {
+            let message = format!(
+                "The microphone could not be opened ({problem}); the remote side is recorded and the microphone joins when it is available."
+            );
+            self.reporter.raise(WarningCode::MicrophoneLost, &message, 0);
+        } else if request.record_microphone && mic_bluetooth {
             self.reporter.raise(WarningCode::BluetoothMic, "A Bluetooth headset microphone is in use (narrowband audio).", 0);
         }
         self.reporter.emit(AppEvent::RecordingsChanged);

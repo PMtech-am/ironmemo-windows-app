@@ -12,7 +12,9 @@ export const FULL_TITLE = 'IronMemo indicator';
 export const DOT_TITLE = 'IronMemo indicator dot';
 const DRAG_THRESHOLD_PX = 3;
 
-const t = dictionary(resolveLang('auto'));
+// The shell passes the language the user chose (the page may not read settings); `auto` otherwise.
+const shellLang = typeof window !== 'undefined' ? window.__IRONMEMO_LANG__ : undefined;
+const t = dictionary(resolveLang(shellLang === 'ru' || shellLang === 'en' ? shellLang : 'auto'));
 
 function isControl(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest('button') !== null;

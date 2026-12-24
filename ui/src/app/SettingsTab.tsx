@@ -4,7 +4,7 @@ import type { Language, LinkTarget } from '../contract/ipc';
 import { Switch } from './components';
 import { fileName } from './format';
 import { call } from './ipc';
-import { useModel } from './model';
+import { isActive, useModel } from './model';
 import { micLabel } from './RecordTab';
 
 const DURATION_HOURS = [1, 2, 3, 4, 6, 8];
@@ -157,6 +157,15 @@ export function SettingsTab() {
             {t.settings.hkStartStop}: <kbd>{settings.hotkeys.startStop}</kbd> · {t.settings.hkBookmark}: <kbd>{settings.hotkeys.bookmark}</kbd> ·{' '}
             {t.settings.hkPause}: <kbd>{settings.hotkeys.pauseResume}</kbd>
           </span>
+        </div>
+        <div className="set">
+          <span>
+            {t.settings.soundCheck}
+            <small className="muted block">{t.settings.soundCheckHint}</small>
+          </span>
+          <button type="button" className="btn small" disabled={isActive(m.status.phase)} onClick={() => m.showOnboarding()}>
+            {t.settings.soundCheckButton}
+          </button>
         </div>
         <div className="set">
           <span>

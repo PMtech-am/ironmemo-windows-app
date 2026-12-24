@@ -11,7 +11,7 @@ A small tray recorder for calls. It records two things into one stereo Opus file
 | Channel | How Windows gives it the audio |
 |---|---|
 | Left: the user's microphone | WASAPI shared-mode capture of the selected microphone (a Bluetooth headset mic is never picked automatically) |
-| Right: one meeting app the user picks (Zoom, Google Meet in Chrome/Edge, Slack, Discord, Telegram, WhatsApp) | WASAPI **process loopback**: `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, including the app's process tree. Needs Windows 11 or Windows 10 build 20348+ |
+| Right: one meeting app the user picks (Zoom, Google Meet in Chrome/Edge, Slack, Discord, Telegram, WhatsApp) | WASAPI **process loopback**: `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, including the app's process tree. Documented for Windows 11 and Windows Server 2022 (build 20348+); on Windows 10 2004–22H2 (builds 19041–19045) it is used only after the app's own self-test passes, otherwise the user records "Whole PC sound" |
 | Right, "Whole PC sound" option (used for Microsoft Teams) | WASAPI device loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) of the default output device |
 
 Recording starts only after the user ticks a consent box and presses Record; a red always-on-top indicator with a

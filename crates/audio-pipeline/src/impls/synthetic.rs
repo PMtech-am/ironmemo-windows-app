@@ -3,7 +3,8 @@
 //! Every source is a script: a signal (silence, sine, noise, speech from a WAV fixture, or a sequence of
 //! those), a sample rate and channel count, plus optional events at virtual times: "the captured process
 //! exited", "the device was lost" (with a gap before the reopened device delivers again), arbitrary health
-//! reports, a failing `open`. Free disk space follows a schedule.
+//! reports, a failing `open` (always, or until a virtual time: a device that is not there yet), a `stop`
+//! that hangs like a stuck driver call. Free disk space follows a schedule.
 //!
 //! Time is virtual. All sources share one clock; block timestamps are `EPOCH_NS + t`. Two pacings:
 //! * [`Pacing::RealTime`] — blocks of 10 ms are delivered when the wall clock reaches their end (the
@@ -189,6 +190,11 @@ pub struct SourceScript {
     pub health_events: Vec<(Duration, SourceHealth)>,
     /// `open` fails with [`PipelineError::SourceUnavailable`] and this text.
     pub open_error: Option<String>,
+    /// `open` fails with [`PipelineError::SourceUnavailable`] while the virtual clock is in `[from, until)`
+    /// (a device that is not plugged in yet, or not back yet after a loss).
+    pub unavailable: Option<(Duration, Duration)>,
+    /// `stop` blocks this long (wall time) before returning: a driver call that hangs.
+    pub hang_on_stop: Option<Duration>,
 }
 
 impl SourceScript {
@@ -203,6 +209,8 @@ impl SourceScript {
             reopen_gap: Duration::ZERO,
             health_events: Vec::new(),
             open_error: None,
+            unavailable: None,
+            hang_on_stop: None,
         }
     }
 
@@ -229,6 +237,18 @@ impl SourceScript {
     /// `open` fails with `message`.
     pub fn open_error(mut self, message: impl Into<String>) -> Self {
         self.open_error = Some(message.into());
+        self
+    }
+
+    /// `open` fails while the virtual clock is in `[from, until)`.
+    pub fn unavailable_between(mut self, from: Duration, until: Duration) -> Self {
+        self.unavailable = Some((from, until));
+        self
+    }
+
+    /// `stop` hangs for `d` of wall time.
+    pub fn hang_on_stop(mut self, d: Duration) -> Self {
+        self.hang_on_stop = Some(d);
         self
     }
 }
@@ -508,6 +528,10 @@ impl AudioPlatform for SyntheticPlatform {
         if let Some(message) = &script.open_error {
             return Err(PipelineError::SourceUnavailable(message.clone()));
         }
+        let now = self.inner.now_virtual(&st);
+        if script.unavailable.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
+            return Err(PipelineError::SourceUnavailable(format!("scripted {kind:?} device is not available yet")));
+        }
         if script.sample_rate == 0 || script.channels == 0 {
             return Err(PipelineError::Format("scripted source has no format".into()));
         }
@@ -722,6 +746,9 @@ impl CaptureSource for SyntheticSource {
             self.stopped = true;
             if self.started && !self.dead {
                 self.unregister();
+            }
+            if let Some(hang) = self.script.hang_on_stop {
+                std::thread::sleep(hang);
             }
         }
         Ok(())

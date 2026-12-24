@@ -5,14 +5,16 @@
 //!   read from device properties, session meters for the "plays but capture is silent" detector, explicit
 //!   exclusive-mode and device-lost errors, keep-awake, free disk space and a test tone.
 //! - Pure, OS-independent logic (unit-tested without audio hardware): [`apps`] (root-process grouping),
-//!   [`classify`] (microphone classes), [`convert`] (sample formats), [`detect`] (silent-capture
-//!   detector), [`hresult`] (HRESULT to error mapping).
+//!   [`classify`] (microphone classes), [`convert`] (sample formats, surround-to-stereo fold), [`detect`]
+//!   (silent-capture detector), [`hresult`] (HRESULT to error mapping), [`output`] (which output
+//!   endpoint "Весь звук ПК" records).
 
 pub mod apps;
 pub mod classify;
 pub mod convert;
 pub mod detect;
 pub mod hresult;
+pub mod output;
 #[cfg(windows)]
 mod win;
 
@@ -62,6 +64,14 @@ pub mod os {
     pub fn build() -> u32 {
         version().map(|v| v.2).unwrap_or(0)
     }
+
+    /// Local wall-clock time of this PC as `(year, month, day, hour, minute)` (`GetLocalTime`: the time
+    /// zone and daylight saving the user set in Windows).
+    pub fn local_now() -> (u16, u16, u16, u16, u16) {
+        // SAFETY: no arguments; the SYSTEMTIME is returned by value.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        (t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+    }
 }
 
 #[cfg(test)]
@@ -76,6 +86,14 @@ mod tests {
         assert_eq!(process_capture_support(19_045), ProcessCaptureSupport::Experimental);
         assert_eq!(process_capture_support(19_041), ProcessCaptureSupport::Experimental);
         assert_eq!(process_capture_support(19_040), ProcessCaptureSupport::Unavailable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_time_is_a_plausible_calendar_time() {
+        let (year, month, day, hour, minute) = os::local_now();
+        assert!((2024..=2100).contains(&year), "year {year}");
+        assert!((1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && minute < 60);
     }
 
     #[cfg(windows)]

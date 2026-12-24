@@ -1,9 +1,22 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 12:51 local (UTC-05:00).
+Updated: 2026-12-24 15:33 local (UTC-05:00).
 
 ## Last finished stage
-Stage 7 complete. Root ledger ALL MET 7/7 on 2026-12-24 12:27:56-12:48:39 (on ca789a7; log
+Audio + different-PC review round, 2026-12-24 14:00-15:30 (the founder asked: does recording work and how is its
+logic built, is the app adaptive to different PCs, debug and fix, then push). Decisions D24-D35 and open questions
+8-12 in QUESTIONS.md, report docs/09-audio-review.md (Russian). Verified on the final code (logs in
+D:\CLAUDE PROJECT\Temp\ironmemo-win\*-claude.log): workspace 197 passed / 0 failed / 14 ignored over 22 targets
+(15:30, workspace-tests-final-claude.log; require-tests 15:26 TESTS VERIFIED 197); WASAPI hardware 11/11 (15:24,
+audio-check-hw-final-claude.log; device loopback tone SKIPPED while the output is muted, passed at 15:01 with sound:
+rms 0.05106, peak 1000.01 Hz); E2E real capture 3/3 (15:20); clippy clean (15:27); UI CLICKTHROUGH OK (15:23, 20
+shots); FREEZE VERIFIED, IPC 31 commands / 31 handlers, OS-AGNOSTIC, NO KILL BY NAME, NO PLACEHOLDERS, NO TOKEN LOGGING,
+NO TRACKERS, NO SECRETS FOUND (15:20, static-checks-audio-round-claude.log). Installers rebuilt 15:17 (docs/08 table,
+artifacts/ refreshed by scripts/collect-artifacts.ps1, R7 oracle ARTIFACT HASHES VERIFIED 5 files); NSIS silent
+install and MSI image re-checked on that build at 15:19. The founder's F2/F3 ran on the 10:13 build and were not
+repeated on the 15:17 build. Root ledger re-run: pending (next action 1).
+
+Before the round: stage 7 complete. Root ledger ALL MET 7/7 on 2026-12-24 12:27:56-12:48:39 (on ca789a7; log
 D:\CLAUDE PROJECT\Temp\ironmemo-win\root-run-5.log): R1 layout, R2 secrets, R3 FINAL-REPORT, R4 this file, R5 nested
 reverify of nodes 1.1-1.4 (all 13 leaves ALL MET, with the D23 hook), R6 node-1.5 read with --status, R7 artifacts/
 byte for byte vs docs/08. node-1.5 = the founder's hands-on checks, run by the founder: F1 + F2 at 10:40 (normal
@@ -36,7 +49,8 @@ main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-check
 D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> df1aaed (launch tests remove the empty default
 data folder) -> f6cf695 (final docs) -> ae69d37 (founder steps: how to record F1-F3 for R6) -> c6bb4b2 (GitHub origin noted) -> 255c031 (D23 NSIS
 installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca789a7
-(elevated MSI test helpers fix) -> root 7/7 in STATE and FINAL-REPORT (this commit). After the third root run the folder was absent: the gates leave no trace in
+(elevated MSI test helpers fix) -> e2a1484 (root 7/7 in STATE and FINAL-REPORT) -> audio round D24-D35 (the commit
+after e2a1484). After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (private, account PMtech-am), created
 2026-12-24 at the founder's request; all five branches were pushed. After each commit on main,
 push it and compare `git rev-parse main` with `git ls-remote origin refs/heads/main`. The global
@@ -55,13 +69,17 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 | GATES.md (root) | ALL MET 7/7 (2026-12-24 12:27-12:48; R6 reads node-1.5 with --status only) |
 
 ## Next action
-No driver work is pending: every gate is met.
-1. Founder decisions in QUESTIONS.md (open questions 1-7; 7: the local hook is done (D23); still open: a report to
-   the Tauri project, outward-facing, needs the founder's OK).
-2. Founder steps 4-8 of docs/FINAL-REPORT.md section 6: publisher name, Partner Center and code signing, the GitHub
+1. Driver: commit the round on main, run the root ledger through
+   D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (R5 rebuilds and reverifies all 13 leaves, R7 checks
+   artifacts/ against docs/08), record the result here and in FINAL-REPORT, push main with the gh helper and make
+   main the default branch on GitHub.
+2. Founder decisions in QUESTIONS.md (open questions 1-12; 7: the local hook is done (D23), the report to the Tauri
+   project is outward-facing and needs the founder's OK; 8: the GitLab project link; 9: Kaspersky flagged cargo.exe;
+   10: microphone-settings button needs a frozen-contract change; 11: resampler at 96/192 kHz; 12: both devices lost).
+3. Founder steps 4-9 of docs/FINAL-REPORT.md section 6 (9: the GitLab link): publisher name, Partner Center and code signing, the GitHub
    environment release-windows with the signing secrets, the backend's public OAuth client (Viktor), five minutes of
    live calls (docs/manual-test-checklist.md).
-3. After any later change to code or installers: re-run the affected leaf, then the root ledger through
+4. After any later change to code or installers: re-run the affected leaf, then the root ledger through
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a mismatch).
 
 ## Decisions taken under autopilot since the freeze
@@ -69,7 +87,8 @@ D16 MSIX MinVersion 10.0.22000.0; D17 data dir app_local_data_dir; D18 speakers 
 founder); D19 64 kbit/s; D20 MSI checked by administrative image + payload launch, packaged MSIX launch and elevated
 MSI install -> founder; D21 WebView2 switches on every window; D22 silent-install test waits for a free exe and
 judges Un.exe; D23 NSIS installer hook waits up to 10 s for other-account readers of the exe before the stock Tauri
-check (QUESTIONS.md; open question 7 keeps the upstream report).
+check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio round (QUESTIONS.md,
+docs/09-audio-review.md).
 
 ## Key facts
 - ureq 3.6: TlsProvider::NativeTls + RootCerts::PlatformVerifier (Rustls not compiled in).
@@ -94,8 +113,18 @@ check (QUESTIONS.md; open question 7 keeps the upstream report).
 - Every app start creates an empty %LOCALAPPDATA%\com.ironmemo.recorder even with IRONMEMO_DATA_DIR and
   WEBVIEW2_USER_DATA_FOLDER set (0 files, isolation holds); the launch tests remove it if it was absent before.
 - Thresholds: AUDIO-POLICY.md "Пороги и эвристики".
+- Line endings: most repo files are LF; QUESTIONS.md and crates/audio-pipeline/src/impls/engine/mod.rs are CRLF.
+  Python write_text on Windows writes CRLF: edit with read_bytes/write_bytes, or run
+  D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\restore-lf.py before committing.
+- On this PC WASAPI loopback delivers packets even in silence (282 blocks in 3.01 s, rms 0), so the D29 silence fill
+  is covered by a unit test only. The device-loopback tone test needs the output unmuted (else SKIPPED).
+- Kaspersky flagged C:\Users\user\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe
+  (PDM:Trojan.Win32.Generic.nblk, behaviour-based) on 2026-12-24; nothing was pressed (open question 9).
+- In Git Bash verify-doc with a "/compact" token needs MSYS_NO_PATHCONV=1 (else the token becomes a path).
 
 ## Open bugs
-none known on main (workspace 175 tests green, clippy clean). Residual risk after D23 (open question 7): a reader of
+none known on main (workspace 197 tests green, clippy clean). Not changed in the audio round (open questions
+11-12): the resampler has no anti-aliasing filter for 96/192 kHz outputs; if microphone and output vanish together
+and neither returns, the timeline waits (gaps over 120 s are cut). Residual risk after D23 (open question 7): a reader of
 the exe that holds it longer than 10 s, or appears in the milliseconds between the hook's last check and the stock
 check, still aborts a silent uninstall (Un.exe exit 2, nothing removed) or an update over the copy.

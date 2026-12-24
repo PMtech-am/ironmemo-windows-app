@@ -141,6 +141,77 @@ fn clamp_unit(v: f32) -> f32 {
     }
 }
 
+/// -3 dB.
+const MINUS_3_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// -6 dB.
+const MINUS_6_DB: f32 = 0.5;
+
+/// (left, right) gain of one speaker position bit of `WAVEFORMATEXTENSIBLE.dwChannelMask` (ksmedia.h):
+/// front left/right at full level on their side, the other side-located speakers at -3 dB on their side,
+/// the front centre at -3 dB on both sides, the other centre speakers at -6 dB on both sides, LFE dropped.
+/// A bit this table does not know goes to both sides at -6 dB.
+fn speaker_gains(bit: u32) -> (f32, f32) {
+    match bit {
+        // front left / front right
+        0x1 => (1.0, 0.0),
+        0x2 => (0.0, 1.0),
+        // front centre
+        0x4 => (MINUS_3_DB, MINUS_3_DB),
+        // low frequency effects
+        0x8 => (0.0, 0.0),
+        // back, front-left-of-centre, side, top-front and top-back left
+        0x10 | 0x40 | 0x200 | 0x1000 | 0x8000 => (MINUS_3_DB, 0.0),
+        // the same on the right
+        0x20 | 0x80 | 0x400 | 0x4000 | 0x20000 => (0.0, MINUS_3_DB),
+        // back, top, top-front and top-back centre; unknown bits
+        _ => (MINUS_6_DB, MINUS_6_DB),
+    }
+}
+
+/// Per-channel (left, right) gains that fold a multichannel speaker layout into stereo (see
+/// [`speaker_gains`]). Channels take the set bits of `mask` in ascending order, as Windows lays them out;
+/// channels beyond the mask go to both sides at -6 dB. `mask == 0` (no positions given) means the
+/// default order FL FR FC LFE BL BR FLC FRC BC SL SR ... . Stereo content on a 5.1 / 7.1 output therefore
+/// keeps the level it has on a stereo output, where averaging all channels would lose 9.5-12 dB.
+pub fn stereo_downmix_gains(channels: u16, mask: u32) -> Vec<(f32, f32)> {
+    let mask = match (mask, channels) {
+        (0, c) if c >= 32 => u32::MAX,
+        (0, c) => (1u32 << c) - 1,
+        (m, _) => m,
+    };
+    let mut gains = Vec::with_capacity(usize::from(channels));
+    let mut remaining = mask;
+    for _ in 0..channels {
+        if remaining == 0 {
+            gains.push((MINUS_6_DB, MINUS_6_DB));
+            continue;
+        }
+        let bit = remaining & remaining.wrapping_neg();
+        remaining &= !bit;
+        gains.push(speaker_gains(bit));
+    }
+    gains
+}
+
+/// Fold interleaved frames of `gains.len()` channels into interleaved stereo with `gains` and append the
+/// result to `out`. Trailing samples that do not form a whole frame are ignored.
+pub fn downmix_to_stereo(samples: &[f32], gains: &[(f32, f32)], out: &mut Vec<f32>) {
+    let channels = gains.len();
+    if channels == 0 {
+        return;
+    }
+    out.reserve(samples.len() / channels * 2);
+    for frame in samples.chunks_exact(channels) {
+        let (mut left, mut right) = (0.0f32, 0.0f32);
+        for (&sample, &(gl, gr)) in frame.iter().zip(gains) {
+            left += sample * gl;
+            right += sample * gr;
+        }
+        out.push(left);
+        out.push(right);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +299,45 @@ mod tests {
         append_f32(&l, &[0, 0x40, 0, 0xC0, 1, 2, 3], &mut out);
         assert_eq!(out, [0.5, -0.5]);
         assert_eq!(l.frames_in(7), 1);
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn surround_layouts_fold_into_stereo_without_losing_the_front_pair() {
+        // 5.1 (KSAUDIO_SPEAKER_5POINT1 = FL FR FC LFE BL BR), a frame with only FL and FR playing.
+        let gains = stereo_downmix_gains(6, 0x3F);
+        let mut out = Vec::new();
+        downmix_to_stereo(&[0.5, -0.25, 0.0, 0.0, 0.0, 0.0], &gains, &mut out);
+        assert_eq!(out, [0.5, -0.25], "front pair keeps its level");
+        // Centre only: -3 dB on both sides; LFE only: dropped.
+        out.clear();
+        downmix_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], &gains, &mut out);
+        assert!(close(out[0], std::f32::consts::FRAC_1_SQRT_2) && close(out[1], std::f32::consts::FRAC_1_SQRT_2));
+        assert_eq!(out[2..], [0.0, 0.0]);
+        // Back left goes to the left only.
+        out.clear();
+        downmix_to_stereo(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0], &gains, &mut out);
+        assert!(close(out[0], std::f32::consts::FRAC_1_SQRT_2) && out[1] == 0.0);
+    }
+
+    #[test]
+    fn seven_one_sides_and_default_masks() {
+        // 7.1 surround (0x63F = FL FR FC LFE BL BR SL SR): side right is the 8th channel.
+        let gains = stereo_downmix_gains(8, 0x63F);
+        assert_eq!(gains.len(), 8);
+        assert_eq!(gains[7], (0.0, std::f32::consts::FRAC_1_SQRT_2));
+        assert_eq!(gains[3], (0.0, 0.0), "LFE dropped");
+        // No mask: the default order, so 6 channels read as 5.1.
+        assert_eq!(stereo_downmix_gains(6, 0), stereo_downmix_gains(6, 0x3F));
+        // More channels than mask bits: the extra ones go to both sides at -6 dB.
+        let extra = stereo_downmix_gains(4, 0x3);
+        assert_eq!(extra, [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.5, 0.5)]);
+        // Partial trailing frames are ignored.
+        let mut out = Vec::new();
+        downmix_to_stereo(&[1.0, 1.0, 1.0, 1.0, 9.0], &extra, &mut out);
+        assert_eq!(out, [2.0, 2.0]);
     }
 }

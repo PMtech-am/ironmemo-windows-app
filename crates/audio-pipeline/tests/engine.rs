@@ -229,6 +229,109 @@ fn engine_device_loss_reopens_with_discontinuity() {
 }
 
 #[test]
+fn engine_lost_microphone_is_retried_until_it_returns() {
+    // Lost at 2 s and not back before 5 s: longer than the quick reopen (about 3 s), so the engine keeps
+    // retrying instead of giving the microphone up for the rest of the recording.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(
+            SourceScript::new(sine(440.0), 16_000, 1).device_lost_at(secs(2.0), secs(3.0)).unavailable_between(secs(2.0), secs(5.0)),
+        )
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "mic-retry");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(4.0));
+    let lost = rig.events.raised(WarningCode::MicrophoneLost);
+    assert_eq!(lost.len(), 1, "one outage, one warning");
+    assert!((1_900..=2_100).contains(&lost[0].at_ms), "raised at {} ms", lost[0].at_ms);
+    assert!(rig.engine.status().warnings.iter().any(|w| w.code == WarningCode::MicrophoneLost), "active while gone");
+    assert_eq!(rig.engine.status().phase, Phase::Recording, "the remote side keeps the recording going");
+    rig.run_to(secs(6.0));
+    assert!(wait_until(Duration::from_secs(10), || rig.platform.running_sources() == 2), "the microphone came back");
+    rig.run_to(secs(9.0));
+    let status = rig.engine.status();
+    assert!(!status.warnings.iter().any(|w| w.code == WarningCode::MicrophoneLost), "cleared when it is back: {:?}", status.warnings);
+    assert_eq!(rig.events.raised(WarningCode::MicrophoneLost).len(), 1);
+    assert_eq!(rig.events.raised(WarningCode::DeviceChanged).len(), 1, "the return is reported once");
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 9_000);
+    let pcm = decode_recording(&rig.outbox(), &info.id).expect("decode");
+    let (l, r) = (channel(&pcm, 0), channel(&pcm, 1));
+    assert!(tone(window(&l, 0.5, 1.9), 440.0, 48_000.0) > 0.3, "before the loss");
+    assert!(tone(window(&l, 2.1, 4.9), 440.0, 48_000.0) < 0.02, "the outage is silence");
+    assert!(tone(window(&l, 7.0, 8.9), 440.0, 48_000.0) > 0.3, "recorded again after the return");
+    assert!(tone(window(&r, 0.5, 8.9), 1_000.0, 48_000.0) > 0.3, "the remote side never stopped");
+}
+
+#[test]
+fn engine_starts_without_a_microphone_and_adds_it_when_it_appears() {
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).unavailable_between(Duration::ZERO, secs(3.0)))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "no-mic-yet");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start without a microphone");
+    let lost = rig.events.raised(WarningCode::MicrophoneLost);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].at_ms, 0);
+    assert_eq!(rig.engine.status().phase, Phase::Recording);
+    rig.run_to(secs(2.0));
+    rig.run_to(secs(4.0));
+    assert!(wait_until(Duration::from_secs(10), || rig.platform.running_sources() == 2), "the microphone joined");
+    rig.run_to(secs(7.0));
+    assert!(!rig.engine.status().warnings.iter().any(|w| w.code == WarningCode::MicrophoneLost), "cleared");
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 7_000);
+    let pcm = decode_recording(&rig.outbox(), &info.id).expect("decode");
+    let (l, r) = (channel(&pcm, 0), channel(&pcm, 1));
+    assert!(tone(window(&r, 0.5, 6.9), 1_000.0, 48_000.0) > 0.3, "the remote side from the start");
+    assert!(tone(window(&l, 0.5, 1.9), 440.0, 48_000.0) < 0.02, "no microphone yet");
+    assert!(tone(window(&l, 5.0, 6.9), 440.0, 48_000.0) > 0.3, "the microphone after it appeared");
+}
+
+#[test]
+fn engine_records_the_remote_side_on_a_pc_without_a_microphone() {
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).open_error("no capture endpoint"))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "no-mic");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    assert_eq!(rig.events.raised(WarningCode::MicrophoneLost).len(), 1);
+    rig.run_to(secs(6.0));
+    let started = std::time::Instant::now();
+    let done = rig.engine.stop().expect("stop");
+    assert!(started.elapsed() < Duration::from_secs(3), "the waiting microphone thread stops at once");
+    assert_eq!(done.duration_ms, 6_000);
+    assert_eq!(done.state, RecordingState::SavedLocal);
+    let pcm = decode_recording(&rig.outbox(), &info.id).expect("decode");
+    assert!(tone(window(&channel(&pcm, 1), 0.5, 5.9), 1_000.0, 48_000.0) > 0.3);
+    assert!(rms(window(&channel(&pcm, 0), 0.5, 5.9)) < 1e-3, "the microphone channel is silence");
+}
+
+#[test]
+fn engine_stop_does_not_wait_for_a_hung_capture_driver() {
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).hang_on_stop(Duration::from_secs(30)))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "hung-stop");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(6.0));
+    let started = std::time::Instant::now();
+    let done = rig.engine.stop().expect("stop");
+    assert!(started.elapsed() < Duration::from_secs(8), "stopped after {:?}", started.elapsed());
+    assert_eq!(done.id, info.id);
+    assert_eq!(done.state, RecordingState::SavedLocal);
+    assert_eq!(done.duration_ms, 6_000);
+    assert_eq!(rig.engine.status().phase, Phase::Idle);
+}
+
+#[test]
 fn engine_low_disk_stops_cleanly() {
     let mib = 1024 * 1024;
     let builder = default_platform().free_disk_schedule(vec![
@@ -314,6 +417,23 @@ fn engine_requires_consent() {
     mic_as_remote.consent_confirmed = true;
     assert!(matches!(rig.engine.start(&mic_as_remote), Err(PipelineError::InvalidArgument(_))));
     assert!(matches!(rig.engine.pause(), Err(PipelineError::InvalidState(_))));
+}
+
+#[test]
+fn engine_opens_with_an_unreachable_recordings_folder_and_fails_only_at_start() {
+    // A recordings folder on an unplugged drive or an offline share (D32): the engine still opens, so history,
+    // uploads and export keep working, and only a start reports the storage error.
+    let mut rig = Rig::with_config(default_platform(), "unreachable", |cfg| {
+        let blocker = cfg.database_path.parent().expect("temp dir").join("not-a-folder");
+        std::fs::write(&blocker, b"a file where the folder should be").expect("blocker file");
+        cfg.recordings_dir = blocker.join("recordings");
+    });
+    assert!(rig.outbox().list_recordings().expect("history opens").is_empty());
+    let result = rig.engine.start(&request(SyntheticPlatform::app_spec()));
+    assert!(matches!(result, Err(PipelineError::Storage(_))), "{:?}", result.err());
+    assert!(rig.platform.opens().is_empty(), "no source opened");
+    assert!(rig.outbox().list_recordings().expect("list").is_empty(), "no recording created");
+    assert_eq!(rig.engine.status().phase, Phase::Idle);
 }
 
 #[test]
