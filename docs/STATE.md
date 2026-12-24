@@ -1,6 +1,6 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 15:33 local (UTC-05:00).
+Updated: 2026-12-24 15:56 local (UTC-05:00).
 
 ## Last finished stage
 Audio + different-PC review round, 2026-12-24 14:00-15:30 (the founder asked: does recording work and how is its
@@ -14,7 +14,9 @@ shots); FREEZE VERIFIED, IPC 31 commands / 31 handlers, OS-AGNOSTIC, NO KILL BY 
 NO TRACKERS, NO SECRETS FOUND (15:20, static-checks-audio-round-claude.log). Installers rebuilt 15:17 (docs/08 table,
 artifacts/ refreshed by scripts/collect-artifacts.ps1, R7 oracle ARTIFACT HASHES VERIFIED 5 files); NSIS silent
 install and MSI image re-checked on that build at 15:19. The founder's F2/F3 ran on the 10:13 build and were not
-repeated on the 15:17 build. Root ledger re-run: pending (next action 1).
+repeated on the 15:17 build. Root ledger re-run ALL MET 7/7 on 2026-12-24 15:34:35-15:54:03 (on 295ff03; log
+D:\CLAUDE PROJECT\Temp\ironmemo-win\root-run-6.log; reran 7, previously met reverified 7): R5 reverified nodes
+1.1-1.4 with all 13 leaves on the audio-round code, R6 read node-1.5 with --status, R7 matched artifacts/ (15:17).
 
 Before the round: stage 7 complete. Root ledger ALL MET 7/7 on 2026-12-24 12:27:56-12:48:39 (on ca789a7; log
 D:\CLAUDE PROJECT\Temp\ironmemo-win\root-run-5.log): R1 layout, R2 secrets, R3 FINAL-REPORT, R4 this file, R5 nested
@@ -49,11 +51,13 @@ main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-check
 D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> df1aaed (launch tests remove the empty default
 data folder) -> f6cf695 (final docs) -> ae69d37 (founder steps: how to record F1-F3 for R6) -> c6bb4b2 (GitHub origin noted) -> 255c031 (D23 NSIS
 installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca789a7
-(elevated MSI test helpers fix) -> e2a1484 (root 7/7 in STATE and FINAL-REPORT) -> audio round D24-D35 (the commit
-after e2a1484). After the third root run the folder was absent: the gates leave no trace in
+(elevated MSI test helpers fix) -> e2a1484 (root 7/7 in STATE and FINAL-REPORT) -> 295ff03 (audio round D24-D35)
+-> root 7/7 of the audio round in STATE and FINAL-REPORT (this commit). After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (private, account PMtech-am), created
 2026-12-24 at the founder's request; all five branches were pushed. After each commit on main,
-push it and compare `git rev-parse main` with `git ls-remote origin refs/heads/main`. The global
+push it and compare `git rev-parse main` with `git ls-remote origin refs/heads/main`. The GitHub default branch was
+leaf/1.3.1-capture-win (the first branch pushed); set to main on 2026-12-24 after the audio round
+(gh repo edit PMtech-am/ironmemo-windows-app --default-branch main). The global
 git config routes github.com to a helper whose token has no scopes, so push with the gh helper on the command line
 only (gh 2.108.0 in C:\Users\user\Tools\gh, scopes repo + workflow; never change the global git config):
 git -c credential.https://github.com.helper= -c "credential.https://github.com.helper=!'C:/Users/user/Tools/gh/bin/gh.exe' auth git-credential" push origin main
@@ -63,16 +67,14 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 ## Ledgers (.unlazy/ironmemo-win/, PLAN rev 4)
 | Ledger | State |
 |---|---|
-| leaves 1.1.1-1.4.2 (13) | ALL MET (reverified inside root R5, 2026-12-24 12:27-12:48, with the D23 hook) |
+| leaves 1.1.1-1.4.2 (13) | ALL MET (reverified inside root R5, 2026-12-24 15:34-15:54, on the audio-round code 295ff03) |
 | node-1.1, node-1.2, node-1.3, node-1.4 | ALL MET 2/2, 2/2, 7/7, 3/3 |
-| node-1.5 | ALL MET 3/3, run by the founder: F1 device loopback + F2 MSIX packaged launch at 10:40 (normal shell), F3 elevated MSI install at 12:22 (elevated shell); never executed by the driver |
-| GATES.md (root) | ALL MET 7/7 (2026-12-24 12:27-12:48; R6 reads node-1.5 with --status only) |
+| node-1.5 | ALL MET 3/3, run by the founder: F1 device loopback + F2 MSIX packaged launch at 10:40 (normal shell), F3 elevated MSI install at 12:22 (elevated shell), on the 10:13 build; never executed by the driver |
+| GATES.md (root) | ALL MET 7/7 (2026-12-24 15:34-15:54 on 295ff03; before: 12:27-12:48 on ca789a7; R6 reads node-1.5 with --status only) |
 
 ## Next action
-1. Driver: commit the round on main, run the root ledger through
-   D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (R5 rebuilds and reverifies all 13 leaves, R7 checks
-   artifacts/ against docs/08), record the result here and in FINAL-REPORT, push main with the gh helper and make
-   main the default branch on GitHub.
+1. No driver work is pending: every gate is met (root 7/7, 2026-12-24 15:54, on 295ff03). main is pushed after
+   each commit (Git section).
 2. Founder decisions in QUESTIONS.md (open questions 1-12; 7: the local hook is done (D23), the report to the Tauri
    project is outward-facing and needs the founder's OK; 8: the GitLab project link; 9: Kaspersky flagged cargo.exe;
    10: microphone-settings button needs a frozen-contract change; 11: resampler at 96/192 kHz; 12: both devices lost).
