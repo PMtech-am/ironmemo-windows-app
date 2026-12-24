@@ -17,9 +17,13 @@
   5. Stops the app with TerminateProcess on the saved process handle (never by image name), waits until its
      WebView2 children have left the job; only if they linger, terminates that job (it contains only processes
      this test started).
-  6. Runs "<InstallLocation>\uninstall.exe /S" in a Job Object (the NSIS uninstaller re-launches a copy of itself;
-     the job follows that copy) and verifies that the install folder, the uninstall key, the scheme key and the
-     shortcuts are gone.
+  6. Closes its own handles to the app and waits until the Restart Manager reports no process using the installed exe
+     for ten checks in a row, 5 s (the Tauri uninstaller runs the same query and, in silent mode, aborts without removing
+     anything when it cannot close such a process); logs who used the exe. Then runs
+     "<InstallLocation>\uninstall.exe /S" in a Job Object (the NSIS uninstaller re-launches a copy of itself from TEMP
+     and exits at once; the job follows that copy), logs the exit code of every process of the job (the copy's code is
+     the real result: NSIS 0 done, 2 aborted by the script) and verifies that the install folder, the uninstall key,
+     the scheme key and the shortcuts are gone.
   7. Removes only what this test created and the uninstaller keeps by design (HKCU\Software\<publisher>\<productName>
      with the remembered install folder, %LOCALAPPDATA%\<identifier> if the app created it, the data and work folders).
   Prints SILENT INSTALL OK and exits 0 only when every step passed; otherwise prints SILENT INSTALL FAILED / ABORTED
@@ -58,6 +62,7 @@ try {
 
 $jobSource = @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -136,7 +141,17 @@ namespace IronMemoPackagingTests
         private static extern bool TerminateProcess(IntPtr process, uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "QueryInformationJobObject")]
+        private static extern bool QueryJobProcessIdList(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returnLength);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder name, ref int size);
 
+        private const int JobObjectBasicProcessIdList = 3;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const uint SYNCHRONIZE = 0x00100000;
+        private const uint STILL_ACTIVE = 259;
         private const uint CREATE_SUSPENDED = 0x00000004;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         private const int JobObjectBasicAccountingInformation = 1;
@@ -237,6 +252,73 @@ namespace IronMemoPackagingTests
             return true;
         }
 
+        /// Process ids currently inside the job.
+        private int[] ProcessIds()
+        {
+            int size = 8 + IntPtr.Size * 256;
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (!QueryJobProcessIdList(job, JobObjectBasicProcessIdList, buffer, size, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "QueryInformationJobObject(JobObjectBasicProcessIdList) failed");
+                int count = Marshal.ReadInt32(buffer, 4);
+                int[] ids = new int[count];
+                for (int i = 0; i < count; i++) ids[i] = (int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64();
+                return ids;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        /// Like WaitForJobEmpty, but opens every process that enters the job while it runs and, once the job is empty,
+        /// adds "image PID n exit code c" for each of them to the report. The NSIS uninstaller re-launches a copy of
+        /// itself from TEMP and exits with 0 at once, so only the copy's exit code tells whether it did its work
+        /// (NSIS: 0 = done, 1 = cancelled, 2 = aborted by the script).
+        public bool WaitForJobEmptyTracking(int milliseconds, List<string> report)
+        {
+            Dictionary<int, IntPtr> handles = new Dictionary<int, IntPtr>();
+            Dictionary<int, string> images = new Dictionary<int, string>();
+            List<int> order = new List<int>();
+            Stopwatch watch = Stopwatch.StartNew();
+            bool empty = false;
+            try
+            {
+                while (true)
+                {
+                    foreach (int pid in ProcessIds())
+                    {
+                        if (handles.ContainsKey(pid)) continue;
+                        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
+                        if (h == IntPtr.Zero) continue;
+                        handles[pid] = h;
+                        order.Add(pid);
+                        StringBuilder name = new StringBuilder(1024);
+                        int length = name.Capacity;
+                        images[pid] = QueryFullProcessImageNameW(h, 0, name, ref length) ? name.ToString() : "?";
+                    }
+                    if (ActiveProcesses == 0) { empty = true; break; }
+                    if (watch.ElapsedMilliseconds > milliseconds) break;
+                    Thread.Sleep(10);
+                }
+                foreach (int pid in order)
+                {
+                    uint code;
+                    string exit;
+                    if (!GetExitCodeProcess(handles[pid], out code)) exit = "exit code unknown";
+                    else if (code == STILL_ACTIVE && WaitForSingleObject(handles[pid], 0) != WAIT_OBJECT_0) exit = "still running";
+                    else exit = "exit code " + unchecked((int)code);
+                    report.Add(System.IO.Path.GetFileName(images[pid]) + " PID " + pid + " " + exit);
+                }
+                return empty;
+            }
+            finally
+            {
+                foreach (IntPtr h in handles.Values) CloseHandle(h);
+            }
+        }
+
         /// Ends every process still inside this job (only processes this test started and their children).
         public void TerminateJob() { if (!TerminateJobObject(job, 1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject failed"); }
 
@@ -244,6 +326,86 @@ namespace IronMemoPackagingTests
         {
             if (process != IntPtr.Zero) { CloseHandle(process); process = IntPtr.Zero; }
             if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+        }
+    }
+
+    /// Asks the Restart Manager which processes use a file. The Tauri NSIS uninstaller runs the same query on the app's
+    /// exe before it deletes anything (process.nsh, CheckIfAppIsRunning) and, in silent mode, aborts without removing
+    /// anything when it cannot close one of those processes.
+    public static class FileUsers
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RM_UNIQUE_PROCESS { public int dwProcessId; public uint StartTimeLow; public uint StartTimeHigh; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct RM_PROCESS_INFO
+        {
+            public RM_UNIQUE_PROCESS Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+            public int ApplicationType;
+            public uint AppStatus;
+            public uint TSSessionId;
+            [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+        }
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmStartSession(out uint sessionHandle, int sessionFlags, StringBuilder sessionKey);
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmEndSession(uint sessionHandle);
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmRegisterResources(uint sessionHandle, uint fileCount, string[] fileNames, uint applicationCount, IntPtr applications, uint serviceCount, IntPtr serviceNames);
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmGetList(uint sessionHandle, out uint procInfoNeeded, ref uint procInfo, [In, Out] RM_PROCESS_INFO[] affectedApps, out uint rebootReasons);
+
+        private const int ERROR_MORE_DATA = 234;
+
+        /// Reboot reasons of the last Describe call (1 = permission denied, 2 = session mismatch, 4/8 = critical).
+        public static uint LastRebootReasons { get; private set; }
+
+        /// One line per process that uses the file ("PID n image 'Restart Manager name' type=t session=s");
+        /// an empty array when no process uses it.
+        public static string[] Describe(string path)
+        {
+            LastRebootReasons = 0;
+            uint session;
+            StringBuilder key = new StringBuilder(64);
+            int rc = RmStartSession(out session, 0, key);
+            if (rc != 0) throw new Win32Exception(rc, "RmStartSession failed");
+            try
+            {
+                rc = RmRegisterResources(session, 1, new string[] { path }, 0, IntPtr.Zero, 0, IntPtr.Zero);
+                if (rc != 0) throw new Win32Exception(rc, "RmRegisterResources failed");
+                uint needed;
+                uint count = 0;
+                uint reasons;
+                RM_PROCESS_INFO[] infos = new RM_PROCESS_INFO[0];
+                rc = RmGetList(session, out needed, ref count, null, out reasons);
+                for (int attempt = 0; rc == ERROR_MORE_DATA && attempt < 5; attempt++)
+                {
+                    infos = new RM_PROCESS_INFO[needed];
+                    count = needed;
+                    rc = RmGetList(session, out needed, ref count, infos, out reasons);
+                }
+                if (rc != 0) throw new Win32Exception(rc, "RmGetList failed");
+                LastRebootReasons = reasons;
+                List<string> lines = new List<string>();
+                for (int i = 0; i < count && i < infos.Length; i++)
+                {
+                    int pid = infos[i].Process.dwProcessId;
+                    string image;
+                    try { using (Process p = Process.GetProcessById(pid)) { image = p.ProcessName + ".exe"; } }
+                    catch (ArgumentException) { image = "(not in the process list)"; }
+                    catch (InvalidOperationException) { image = "(exited)"; }
+                    string service = string.IsNullOrEmpty(infos[i].strServiceShortName) ? "" : " service=" + infos[i].strServiceShortName;
+                    lines.Add("PID " + pid + " " + image + " '" + infos[i].strAppName + "'" + service + " type=" + infos[i].ApplicationType + " session=" + infos[i].TSSessionId);
+                }
+                return lines.ToArray();
+            }
+            finally
+            {
+                RmEndSession(session);
+            }
         }
     }
 }
@@ -440,6 +602,10 @@ try {
     try { $livePath = $live.Path } catch { $livePath = $null }
     if ($livePath -and -not [string]::Equals($livePath, $installedExe, [System.StringComparison]::OrdinalIgnoreCase)) { throw "PID $appPid runs '$livePath', not the installed exe" }
     Write-Step ("alive       : PID {0} alive after {1} s, {2} process(es) in its job, working set {3} bytes" -f $appPid, $AliveSeconds, $app.ActiveProcesses, $live.WorkingSet64)
+    # Positive control for the Restart Manager probe used before the uninstall: the running app must be listed.
+    $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
+    if (@($held | Where-Object { $_ -like "PID $appPid *" }).Count -ne 1) { throw ("the Restart Manager probe does not list the running app PID {0} as a user of {1} (got: {2})" -f $appPid, $installedExe, ($held -join '; ')) }
+    Write-Step ("in use      : while the app runs: {0} (probe control)" -f ($held -join '; '))
 
     # ---- stop by the saved handle only ----
     $app.Kill()
@@ -453,13 +619,41 @@ try {
         Write-Step 'stop        : no child process of the app left'
     }
 
+    # ---- the installed exe must be free before the uninstaller runs ----
+    # The Tauri uninstaller asks the Restart Manager which processes use the exe and, in silent mode, aborts without
+    # removing anything when it cannot close one of them (process.nsh, CheckIfAppIsRunning). Record who uses it, close
+    # this test's own handles (nothing holds a handle to a closed app in real use), then wait until the exe has been
+    # free for ten checks in a row (5 s; people uninstall long after they closed the app).
+    $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
+    if ($held.Count -gt 0) { Write-Step ("in use      : while the test still holds the app's handles: {0} (reboot reasons 0x{1:X})" -f ($held -join '; '), [IronMemoPackagingTests.FileUsers]::LastRebootReasons) }
+    $app.Dispose(); $app = $null
+    $installer.Dispose(); $installer = $null
+    $t2 = Get-Date
+    $seen = [ordered]@{}
+    $quiet = 0
+    while ($quiet -lt 10) {
+        $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
+        if ($held.Count -eq 0) { $quiet++ } else { $quiet = 0; foreach ($h in $held) { $seen[$h] = [IronMemoPackagingTests.FileUsers]::LastRebootReasons } }
+        if ($quiet -lt 10) {
+            if (((Get-Date) - $t2).TotalSeconds -gt 60) { throw ("the installed exe is still in use after 60 s: {0}" -f ($held -join '; ')) }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($seen.Count -gt 0) { Write-Step ("in use      : after closing the test's handles: {0}; free for 5 s after {1} s" -f (@($seen.Keys | ForEach-Object { '{0} (reboot reasons 0x{1:X})' -f $_, $seen[$_] }) -join '; '), (Format-Seconds $t2)) }
+    else { Write-Step "in use      : no process uses the installed exe (Restart Manager, 10 checks in $(Format-Seconds $t2) s)" }
+
     # ---- silent uninstall ----
     $t1 = Get-Date
     $uninstaller = [IronMemoPackagingTests.JobProcess]::Start($uninstallExe, '/S', $workDir)
     Write-Step "uninstall   : started 'uninstall.exe /S' as PID $($uninstaller.Id) in a job object"
-    if (-not $uninstaller.WaitForJobEmpty($TimeoutSeconds * 1000)) { throw "uninstaller still running after $TimeoutSeconds s" }
+    $stages = New-Object 'System.Collections.Generic.List[string]'
+    if (-not $uninstaller.WaitForJobEmptyTracking($TimeoutSeconds * 1000, $stages)) { throw "uninstaller still running after $TimeoutSeconds s" }
     Write-Step "uninstall   : exit code $($uninstaller.ExitCode), job empty after $(Format-Seconds $t1) s"
     if ($uninstaller.ExitCode -ne 0) { $failures.Add("uninstaller exit code $($uninstaller.ExitCode)") }
+    foreach ($stage in $stages) {
+        Write-Step "uninstall   : process $stage"
+        if ($stage -notmatch ' exit code 0$') { $failures.Add("uninstaller process $stage (NSIS exit codes: 0 done, 1 cancelled, 2 aborted by the script)") }
+    }
 
     $dirGone = Wait-Until { -not (Test-Path -LiteralPath $installDirToCheck) } 15
     if ($dirGone) { Write-Step "verify      : install folder removed ($installDirToCheck)" } else { $failures.Add("install folder still exists after uninstall: $installDirToCheck") }
@@ -468,6 +662,10 @@ try {
     if (Test-Path -LiteralPath $desktopLnk) { $failures.Add("desktop shortcut still exists: $desktopLnk") }
     if (Test-Path -LiteralPath $startLnk) { $failures.Add("Start menu shortcut '$productName.lnk' still exists") }
     if (-not (Test-Path -LiteralPath $desktopLnk) -and -not (Test-Path -LiteralPath $startLnk)) { Write-Step 'verify      : desktop and Start menu shortcuts removed' }
+    if (-not $dirGone -and (Test-Path -LiteralPath $installedExe)) {
+        $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
+        Write-Step ("in use      : after the uninstaller: {0}" -f $(if ($held.Count -gt 0) { $held -join '; ' } else { 'no process (Restart Manager)' }))
+    }
 } catch {
     $failures.Add($_.Exception.Message)
     Write-Step ('error       : {0} (script line {1})' -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber)
@@ -487,7 +685,9 @@ try {
             Write-Step 'cleanup     : running the uninstaller of the copy this test installed'
             try {
                 $retry = [IronMemoPackagingTests.JobProcess]::Start((Join-Path $installDirToCheck 'uninstall.exe'), '/S', $workDir)
-                [void]$retry.WaitForJobEmpty($TimeoutSeconds * 1000)
+                $retryStages = New-Object 'System.Collections.Generic.List[string]'
+                [void]$retry.WaitForJobEmptyTracking($TimeoutSeconds * 1000, $retryStages)
+                Write-Step "cleanup     : uninstaller processes: $($retryStages -join '; ')"
                 $retry.Dispose()
             } catch { Write-Step "WARNING: cleanup uninstall failed: $($_.Exception.Message)" }
         }
