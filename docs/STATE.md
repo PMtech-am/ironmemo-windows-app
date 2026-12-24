@@ -1,6 +1,6 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 03:12 local (UTC-05:00).
+Updated: 2026-12-24 10:13 local (UTC-05:00).
 
 ## Last finished stage
 Stage 7 complete on the driver's side. Root ledger 6/7 in three runs (01:56-02:18, 02:22-02:40, 02:41-03:05 on
@@ -25,9 +25,13 @@ the app runs, and fails on a non-zero Un.exe exit code.
 main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-checks) -> 58c858a (D21) -> c4dd80c
 (docs/07) -> a90213a (docs/08) -> e69edbb (silent-install test, D22) -> 72d9cbf (D22 docs, IT note, data folder per
 D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> df1aaed (launch tests remove the empty default
-data folder) -> f6cf695 (final docs) -> founder steps: how to record F1-F3 for R6 (this commit). After the third root run the folder was absent: the gates leave no trace in
-the profile. No remote, not
-pushed. The four wave-3 worktrees were removed on 2026-12-24 (branches leaf/1.3.1..1.3.4 kept, all merged into main);
+data folder) -> f6cf695 (final docs) -> ae69d37 (founder steps: how to record F1-F3 for R6) -> GitHub origin noted (this commit). After the third root run the folder was absent: the gates leave no trace in
+the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (private, account PMtech-am), created
+2026-12-24 at the founder's request; all five branches were pushed (main = ae69d37 before this commit). The global
+git config routes github.com to a helper whose token has no scopes, so push with the gh helper on the command line
+only (gh 2.108.0 in C:\Users\user\Tools\gh, scopes repo + workflow; never change the global git config):
+git -c credential.https://github.com.helper= -c "credential.https://github.com.helper=!'C:/Users/user/Tools/gh/bin/gh.exe' auth git-credential" push origin main
+The four wave-3 worktrees were removed on 2026-12-24 (branches leaf/1.3.1..1.3.4 kept, all merged into main);
 their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-unlazy\.
 
 ## Ledgers (.unlazy/ironmemo-win/, PLAN rev 4)
@@ -49,6 +53,9 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
    `gate-check --cwd . --timeout 14400 --approve --reverify .unlazy/ironmemo-win/GATES.md` and expect ALL MET 7/7;
    update the root line of docs/FINAL-REPORT.md section 5.
 3. Founder decisions in QUESTIONS.md (open questions 1-7; 7 = stock Tauri NSIS behaviour, hook or upstream report).
+4. The NSIS-hook session (local_f0a86adc, open question 7) works in this folder and commits to main without pushing:
+   after its commit, push main with the command in the Git block and compare `git ls-remote --heads origin` with
+   the local branches.
 
 ## Decisions taken under autopilot since the freeze
 D16 MSIX MinVersion 10.0.22000.0; D17 data dir app_local_data_dir; D18 speakers stay muted (device-loopback tone ->
