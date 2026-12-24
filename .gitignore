@@ -1,0 +1,24 @@
+# build outputs
+target/
+**/target/
+node_modules/
+dist/
+ui/dist/
+# secrets and signing material: never commit
+.env
+.env.*
+!env.example
+*.pfx
+*.p12
+*.p8
+*.pem
+*.key
+*.snk
+secrets/
+# local tooling state
+.claude/settings.local.json
+.unlazy/
+.unlazy-hook-state.json
+*.log
+# test artefacts
+tests-e2e/out/
