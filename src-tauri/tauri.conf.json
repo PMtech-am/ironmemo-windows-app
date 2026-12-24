@@ -21,6 +21,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "IronMemo Recorder",
         "url": "index.html",
         "width": 360,

@@ -1,0 +1,809 @@
+// "Запись" tab: before the start (docs/05 3.1), during the recording (3.2) and after Stop (3.3).
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type {
+  AppSource,
+  ExportFormat,
+  KnownApp,
+  MicrophoneInfo,
+  PlatformCapabilities,
+  RecordingInfo,
+  Settings,
+  SourceSpec,
+  StartRequest,
+  Warning,
+} from '../contract/ipc';
+import type { Dict } from '../i18n';
+import { en } from '../i18n/en';
+import { Banner, PlayingIcon, Timer, useElapsed, VuMeters, type BannerAction } from './components';
+import { fileName, hms, megabytes } from './format';
+import { call } from './ipc';
+import { isActive, useModel, type Model } from './model';
+
+// ---------------------------------------------------------------------------------------------
+// Sources
+// ---------------------------------------------------------------------------------------------
+
+const APP_ICONS: Record<KnownApp, { color: string; text: string }> = {
+  zoom: { color: '#2d8cff', text: 'Z' },
+  teams: { color: '#5b5fc7', text: 'T' },
+  chrome: { color: '#34a853', text: 'C' },
+  edge: { color: '#0f7bd6', text: 'E' },
+  telegram: { color: '#27a7e7', text: 'Tg' },
+  whatsapp: { color: '#25d366', text: 'W' },
+  discord: { color: '#5865f2', text: 'D' },
+  slack: { color: '#611f69', text: 'S' },
+};
+
+export const WHOLE_PC = 'all';
+
+export interface SourceRow {
+  key: string;
+  label: string;
+  sub: string;
+  playing: boolean;
+  icon: { color: string; text: string };
+  hint: string | null;
+  spec: SourceSpec;
+}
+
+function wholePcSpec(t: Dict, label = t.sources.wholePc): SourceSpec {
+  return { kind: 'systemOutput', deviceId: null, label };
+}
+
+function appKey(app: AppSource): string {
+  return `${app.rootPid}:${app.exeName}`;
+}
+
+/** Whether single-app capture may be offered (docs/05 3.1: builds below 20348). */
+export function appsAllowed(caps: PlatformCapabilities | null, settings: Settings | null): boolean {
+  if (!caps) return false;
+  if (caps.processCapture === 'official') return true;
+  return caps.processCapture === 'experimental' && settings?.processCaptureSelfTest === true;
+}
+
+export function sourceRows(t: Dict, apps: AppSource[], caps: PlatformCapabilities | null, settings: Settings | null): SourceRow[] {
+  const rows: SourceRow[] = [];
+  if (appsAllowed(caps, settings)) {
+    const experimental = caps?.processCapture === 'experimental';
+    for (const app of apps) {
+      const viaSystem = app.knownApp === 'teams' || app.notes.includes('callAudioNeedsSystemOutput');
+      const label = app.notes.includes('allBrowserTabs') ? t.sources.allTabs(app.label) : app.label;
+      const parts = viaSystem
+        ? [t.sources.teamsSub]
+        : [
+            app.playing ? t.sources.playing : t.sources.silent,
+            t.sources.processes(app.processCount),
+            app.notes.includes('accessLimited') ? t.sources.accessLimited : '',
+            experimental ? t.sources.experimental : '',
+          ];
+      rows.push({
+        key: appKey(app),
+        label,
+        sub: parts.filter(Boolean).join(' · '),
+        playing: app.playing,
+        icon: app.knownApp ? APP_ICONS[app.knownApp] : { color: '#9ca3af', text: (app.label.trim()[0] ?? '?').toUpperCase() },
+        hint: viaSystem ? t.sources.teamsHint : null,
+        spec: viaSystem
+          ? wholePcSpec(t, `${app.label} · ${t.sources.wholePcLower}`)
+          : { kind: 'processTree', rootPid: app.rootPid, rootStartedAtMs: app.rootStartedAtMs, exeName: app.exeName, label: app.label },
+      });
+    }
+  }
+  rows.push({
+    key: WHOLE_PC,
+    label: t.sources.wholePc,
+    sub: t.sources.wholePcSub,
+    playing: false,
+    icon: { color: '#6b7280', text: '∑' },
+    hint: null,
+    spec: wholePcSpec(t),
+  });
+  return rows;
+}
+
+export function effectiveSource(rows: SourceRow[], selected: string | null): SourceRow {
+  const chosen = rows.find((r) => r.key === selected);
+  if (chosen) return chosen;
+  return rows.find((r) => r.playing && r.key !== WHOLE_PC) ?? rows[rows.length - 1];
+}
+
+function SourceList({ rows, selected }: { rows: SourceRow[]; selected: SourceRow }) {
+  const m = useModel();
+  const { t } = m;
+  const [showAll, setShowAll] = useState(false);
+  const foldable = rows.filter((r) => !r.playing && r.key !== selected.key && r.key !== WHOLE_PC);
+  const visible = showAll ? rows : rows.filter((r) => !foldable.includes(r));
+  return (
+    <div className="src" role="radiogroup" aria-label={t.sources.group}>
+      {visible.map((row) => {
+        const on = row.key === selected.key;
+        return (
+          <label key={row.key} className={`row${on ? ' sel' : ''}`} data-src={row.key}>
+            <input
+              type="radio"
+              name="source"
+              className="sr-only"
+              checked={on}
+              onChange={() => m.setSelectedSource(row.key)}
+            />
+            <span className="ico" style={{ background: row.icon.color }} aria-hidden="true">
+              {row.icon.text}
+            </span>
+            <span className="nm">
+              {row.label}
+              <small>{row.sub}</small>
+            </span>
+            {row.playing && <PlayingIcon label={t.sources.playingIcon} />}
+          </label>
+        );
+      })}
+      {selected.hint && <p className="muted hint">{selected.hint}</p>}
+      {foldable.length > 0 && !showAll && (
+        <button type="button" className="more" id="showAll" onClick={() => setShowAll(true)}>
+          {t.sources.showAll(foldable.length)}
+        </button>
+      )}
+      {showAll && foldable.length > 0 && (
+        <button type="button" className="more" id="showAll" onClick={() => setShowAll(false)}>
+          {t.sources.collapse}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Microphone
+// ---------------------------------------------------------------------------------------------
+
+export function initialMic(settings: Settings | null, mics: MicrophoneInfo[]): string {
+  if (settings?.microphoneId && mics.some((m) => m.deviceId === settings.microphoneId)) return settings.microphoneId;
+  if (settings?.preferBuiltinMicrophone) return mics.find((m) => m.isBuiltin)?.deviceId ?? '';
+  return '';
+}
+
+export function micLabel(t: Dict, mic: MicrophoneInfo): string {
+  return mic.name + (mic.isBluetooth ? t.mic.bluetoothSuffix : '') + (mic.isDefault ? t.mic.defaultSuffix : '');
+}
+
+function MicSelect({ value }: { value: string }) {
+  const m = useModel();
+  const { t, microphones } = m;
+  const device = value === '' ? microphones.find((x) => x.isDefault) : microphones.find((x) => x.deviceId === value);
+  const builtin = microphones.find((x) => x.isBuiltin && !x.isBluetooth);
+  const keptKey = value || 'default';
+  const showBt = device?.isBluetooth === true && m.btKept !== keptKey;
+  const banner = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (showBt) banner.current?.scrollIntoView({ block: 'nearest' });
+  }, [showBt]);
+  return (
+    <div>
+      <p className="sec-title">{t.mic.title}</p>
+      <select id="micSel" aria-label={t.mic.title} value={value} onChange={(e) => m.setSelectedMic(e.target.value)}>
+        <option value="">{t.mic.systemDefault}</option>
+        {microphones.map((mic) => (
+          <option key={mic.deviceId} value={mic.deviceId}>
+            {micLabel(t, mic)}
+          </option>
+        ))}
+      </select>
+      {showBt && (
+        <div style={{ marginTop: 8 }} ref={banner}>
+          <Banner
+            kind="warn"
+            actions={[
+              ...(builtin ? [{ label: t.mic.useBuiltin, onClick: () => m.setSelectedMic(builtin.deviceId) }] : []),
+              {
+                label: t.mic.keepHeadset,
+                onClick: () => {
+                  m.setBtKept(keptKey);
+                  m.notify(t.mic.keptToast);
+                },
+              },
+            ]}
+          >
+            {t.mic.btWarning}
+          </Banner>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Credits
+// ---------------------------------------------------------------------------------------------
+
+function creditsPerMinute(m: Model): number {
+  return m.account?.creditsPerMinute ?? 1;
+}
+
+function CreditsLine() {
+  const m = useModel();
+  const { t, account } = m;
+  if (!account?.signedIn) return <p className="muted">{t.credits.local}</p>;
+  if (account.freeCapSeconds !== null) return <p className="muted">{t.credits.free(Math.round(account.freeCapSeconds / 60))}</p>;
+  if (account.creditsBalance === null) return <p className="muted">{t.credits.unknown}</p>;
+  const minutes = Math.floor(account.creditsBalance / Math.max(creditsPerMinute(m), 0.0001));
+  if (minutes < 60) {
+    return (
+      <p className="muted">
+        {t.credits.low(Math.max(0, minutes))}{' '}
+        <button type="button" className="link" onClick={() => void call('open_link', { target: { kind: 'pricing' } }).catch(m.fail)}>
+          {t.credits.topUp}
+        </button>
+      </p>
+    );
+  }
+  return <p className="muted">{t.credits.perMinute(creditsPerMinute(m), Math.floor(minutes / 60))}</p>;
+}
+
+function LiveCredits() {
+  const m = useModel();
+  const elapsed = useElapsed(m.status, m.statusAt);
+  if (!m.account?.signedIn) return <p className="muted">{m.t.credits.liveLocal}</p>;
+  const minutes = Math.floor(elapsed / 60_000) + 1;
+  return <p className="muted">{m.t.credits.live(Math.max(1, Math.ceil(minutes * creditsPerMinute(m))))}</p>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Consent notice
+// ---------------------------------------------------------------------------------------------
+
+export function noticeText(m: Model): string {
+  // The English notice always goes first: participants may not read Russian.
+  return m.lang === 'ru' ? [en.notice.chat, m.t.notice.chat].join('\n') : en.notice.chat;
+}
+
+async function copyNotice(m: Model) {
+  try {
+    await call('copy_consent_notice', { text: noticeText(m) });
+    m.markNoticeCopied();
+    m.notify(m.t.consent.copied);
+  } catch (err) {
+    m.fail(err);
+  }
+}
+
+function linkKey(action: () => void) {
+  return (e: KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      action();
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Before the start
+// ---------------------------------------------------------------------------------------------
+
+function persistentBanner(m: Model): Warning | null {
+  // The build note under the source list already explains missing single-app capture.
+  const buildNote = m.caps?.processCapture === 'unavailable';
+  return (
+    m.warnings.find(
+      (w) => w.code === 'offline' || w.code === 'uploadFailed' || (w.code === 'processCaptureUnavailable' && !buildNote),
+    ) ?? null
+  );
+}
+
+export async function retryQueued(m: Model) {
+  const list = m.recordings ?? [];
+  const pending = list.filter((r) => r.state === 'queued' || r.state === 'failed');
+  m.notify(m.t.history.retrying);
+  for (const r of pending) {
+    try {
+      await call('upload_recording', { id: r.id });
+    } catch (err) {
+      m.fail(err);
+      return;
+    }
+  }
+  m.refreshRecordings();
+}
+
+function Setup({ rows, source, mic }: { rows: SourceRow[]; source: SourceRow; mic: string }) {
+  const m = useModel();
+  const { t } = m;
+  const persistent = persistentBanner(m);
+  if (m.engineMissing) {
+    return (
+      <>
+        <Banner kind="info">{t.engine.missing}</Banner>
+        <VuMeters />
+        <CreditsLine />
+      </>
+    );
+  }
+  const apps = m.caps?.processCapture;
+  return (
+    <>
+      {persistent && (
+        <WarningBanner
+          warning={persistent}
+          actions={
+            persistent.code === 'processCaptureUnavailable'
+              ? []
+              : [{ label: t.warnings.retryNow, onClick: () => void retryQueued(m) }]
+          }
+        />
+      )}
+      <div>
+        <p className="sec-title">{t.sources.title}</p>
+        <SourceList rows={rows} selected={source} />
+        {apps === 'unavailable' && <p className="muted">{t.sources.buildUnavailable}</p>}
+        {apps === 'experimental' && !appsAllowed(m.caps, m.settings) && <p className="muted">{t.sources.buildExperimental}</p>}
+      </div>
+      <MicSelect value={mic} />
+      <VuMeters />
+      <CreditsLine />
+    </>
+  );
+}
+
+export function ConsentFooter({ source, mic }: { source: SourceRow; mic: string }) {
+  const m = useModel();
+  const { t } = m;
+  const [busy, setBusy] = useState(false);
+  const hotkey = m.settings?.hotkeys.startStop ?? 'Ctrl+Alt+Shift+R';
+  const disabled = !m.consent || m.engineMissing || busy;
+  const start = async () => {
+    if (disabled) return;
+    setBusy(true);
+    const request: StartRequest = {
+      source: source.spec,
+      microphoneId: mic === '' ? null : mic,
+      recordMicrophone: true,
+      consentConfirmed: m.consent,
+      noticeCopied: m.noticeCopied,
+      title: null,
+    };
+    try {
+      await call('start_recording', { request });
+      m.applyStatus(await call('get_status'));
+    } catch (err) {
+      m.fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const hint = m.engineMissing ? t.engine.recordDisabled : m.consent ? hotkey : t.consent.needConsent;
+  return (
+    <div className="footer on" aria-label={t.consent.label}>
+      <div className="consentrow">
+        <div className="cbox">
+          <label>
+            <input type="checkbox" id="consent" checked={m.consent} onChange={(e) => m.setConsent(e.target.checked)} />
+            {t.consent.label}
+          </label>
+          <div className="links">
+            <a id="copyNotice" role="button" tabIndex={0} title={t.consent.copyNoticeFull} onClick={() => void copyNotice(m)} onKeyDown={linkKey(() => void copyNotice(m))}>
+              {t.consent.copyNotice}
+            </a>
+            <a
+              id="phoneScript"
+              role="button"
+              tabIndex={0}
+              onClick={() => m.notify(t.consent.phoneToast(t.notice.phone), 7000)}
+              onKeyDown={linkKey(() => m.notify(t.consent.phoneToast(t.notice.phone), 7000))}
+            >
+              {t.consent.phone}
+            </a>
+          </div>
+          <span className="muted">
+            {t.consent.law} {hint}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="recbtn"
+          id="recBtn"
+          aria-label={busy ? t.record.starting : t.record.start}
+          title={`${t.record.start} (${hotkey})`}
+          disabled={disabled}
+          onClick={() => void start()}
+        >
+          <span />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Warnings during the recording (docs/05 3.2 and 7)
+// ---------------------------------------------------------------------------------------------
+
+function warningText(t: Dict, w: Warning, app: string): string {
+  const x = t.warnings;
+  switch (w.code) {
+    case 'silenceFromSource':
+      return x.silenceFromSource(app);
+    case 'sourceSilentWhilePlaying':
+      return x.sourceSilentWhilePlaying(app);
+    case 'sourceExited':
+      return x.sourceExited(app);
+    case 'deviceChanged':
+      return x.deviceChanged;
+    case 'microphoneLost':
+      return x.microphoneLost;
+    case 'microphoneSilent':
+      return x.microphoneSilent;
+    case 'lowDisk':
+      return x.lowDisk;
+    case 'lowCredits':
+      return x.lowCredits;
+    case 'exclusiveMode':
+      return x.exclusiveMode;
+    case 'bluetoothMic':
+      return x.bluetoothMic;
+    case 'durationLimitSoon':
+      return x.durationLimitSoon;
+    case 'durationLimitReached':
+      return x.durationLimitReached;
+    case 'speakerEcho':
+      return x.speakerEcho;
+    case 'offline':
+      return x.offline;
+    case 'uploadFailed':
+      return x.uploadFailed;
+    case 'processCaptureUnavailable':
+      return x.processCaptureUnavailable;
+  }
+}
+
+function warningKind(w: Warning): 'warn' | 'err' | 'info' {
+  switch (w.code) {
+    case 'sourceExited':
+    case 'exclusiveMode':
+    case 'microphoneLost':
+    case 'durationLimitReached':
+    case 'uploadFailed':
+      return 'err';
+    case 'deviceChanged':
+    case 'offline':
+    case 'processCaptureUnavailable':
+      return 'info';
+    default:
+      return 'warn';
+  }
+}
+
+function WarningBanner({ warning, actions }: { warning: Warning; actions: BannerAction[] }) {
+  const m = useModel();
+  const app = m.status.sourceLabel ?? m.t.sources.wholePc;
+  return (
+    <Banner kind={warningKind(warning)} actions={actions}>
+      {warningText(m.t, warning, app)}
+    </Banner>
+  );
+}
+
+async function switchToWholePc(m: Model) {
+  try {
+    m.applyStatus(await call('switch_source', { source: wholePcSpec(m.t) }));
+    m.notify(m.t.recording.switched(m.t.sources.wholePc));
+  } catch (err) {
+    m.fail(err);
+  }
+}
+
+async function continueWithNewWindow(m: Model) {
+  const label = m.status.sourceLabel ?? '';
+  try {
+    const apps = await call('list_sources');
+    const next = apps.find((a) => a.label === label);
+    if (!next) {
+      m.notify(m.t.recording.noNewWindow(label), 5000);
+      return;
+    }
+    m.applyStatus(
+      await call('switch_source', {
+        source: { kind: 'processTree', rootPid: next.rootPid, rootStartedAtMs: next.rootStartedAtMs, exeName: next.exeName, label: next.label },
+      }),
+    );
+    m.notify(m.t.recording.continuedWith(label));
+  } catch (err) {
+    m.fail(err);
+  }
+}
+
+async function stopRecording(m: Model) {
+  try {
+    const info = await call('stop_recording');
+    m.recordingStopped(info);
+    m.applyStatus(await call('get_status'));
+  } catch (err) {
+    m.fail(err);
+  }
+}
+
+function recordingActions(m: Model, w: Warning): BannerAction[] {
+  const { t } = m;
+  const hide = { label: t.common.hide, onClick: () => m.dismissWarning(w) };
+  switch (w.code) {
+    case 'silenceFromSource':
+    case 'sourceSilentWhilePlaying':
+      return [{ label: t.warnings.switchToWholePc, onClick: () => void switchToWholePc(m) }, hide];
+    case 'sourceExited':
+      return [
+        { label: t.common.yes, onClick: () => void continueWithNewWindow(m) },
+        { label: t.recording.stop, onClick: () => void stopRecording(m) },
+      ];
+    case 'exclusiveMode':
+      return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.exclusiveHelp, 9000) }, hide];
+    case 'lowCredits':
+      return [{ label: t.credits.topUp, onClick: () => void call('open_link', { target: { kind: 'pricing' } }).catch(m.fail) }, hide];
+    default:
+      return [hide];
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// During the recording
+// ---------------------------------------------------------------------------------------------
+
+function Recording() {
+  const m = useModel();
+  const { t, status } = m;
+  const [busy, setBusy] = useState(false);
+  const live = status.phase === 'recording' || status.phase === 'paused';
+  const top = m.warnings.find((w) => w.code !== 'offline' && w.code !== 'uploadFailed') ?? null;
+  const run = async (work: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await work();
+    } catch (err) {
+      m.fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const phaseText =
+    status.phase === 'paused'
+      ? t.recording.paused
+      : status.phase === 'starting'
+        ? t.record.starting
+        : status.phase === 'stopping'
+          ? t.record.stopping
+          : t.recording.recording;
+  const sourceLabel = status.sourceLabel ?? t.sources.wholePc;
+  return (
+    <>
+      {top && <WarningBanner warning={top} actions={recordingActions(m, top)} />}
+      <Timer className="timer" status={status} statusAt={m.statusAt} />
+      <p className="muted center" id="recStatus">
+        {phaseText} · {sourceLabel} · {status.micMuted ? t.recording.micOff : t.recording.micOn}
+      </p>
+      <VuMeters />
+      <div className="ctrls">
+        <button
+          type="button"
+          className="btn"
+          id="pauseBtn"
+          disabled={!live || busy}
+          onClick={() =>
+            void run(async () => m.applyStatus(await call(status.phase === 'paused' ? 'resume_recording' : 'pause_recording')))
+          }
+        >
+          {status.phase === 'paused' ? t.recording.resume : t.recording.pause}
+        </button>
+        <button type="button" className="btn danger" id="stopBtn" disabled={!live || busy} onClick={() => void run(() => stopRecording(m))}>
+          {t.recording.stop}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          id="bmBtn"
+          title={m.settings?.hotkeys.bookmark}
+          disabled={!live || busy}
+          onClick={() =>
+            void run(async () => {
+              const b = await call('add_bookmark', { label: null });
+              m.notify(t.recording.bookmarkToast(hms(b.atMs)));
+              m.applyStatus(await call('get_status'));
+            })
+          }
+        >
+          {t.recording.bookmark}
+          {status.bookmarkCount > 0 ? ` (${status.bookmarkCount})` : ''}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          id="micBtn"
+          aria-pressed={!status.micMuted}
+          disabled={!live || busy}
+          onClick={() => void run(async () => m.applyStatus(await call('set_mic_muted', { muted: !status.micMuted })))}
+        >
+          {status.micMuted ? t.recording.micButtonOff : t.recording.micButtonOn}
+        </button>
+      </div>
+      <LiveCredits />
+      <div className="links">
+        <a id="copyNotice" role="button" tabIndex={0} onClick={() => void copyNotice(m)} onKeyDown={linkKey(() => void copyNotice(m))}>
+          {t.consent.copyNoticeFull}
+        </a>
+      </div>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// After Stop
+// ---------------------------------------------------------------------------------------------
+
+export function statusPill(t: Dict, r: RecordingInfo, percent: number | null): { cls: string; text: string } {
+  switch (r.state) {
+    case 'uploaded':
+      return { cls: 'ok', text: t.status.uploaded };
+    case 'queued':
+      return { cls: 'gray', text: t.status.queued };
+    case 'uploading':
+      return { cls: 'blue', text: t.status.uploading(percent ?? 0) };
+    case 'failed':
+      return { cls: 'err', text: t.status.failed };
+    case 'interrupted':
+      return { cls: 'warn', text: t.status.interrupted };
+    case 'recording':
+      return { cls: 'blue', text: t.status.recording };
+    case 'paused':
+      return { cls: 'blue', text: t.status.paused };
+    case 'savedLocal':
+      return { cls: 'gray', text: t.status.savedLocal };
+  }
+}
+
+export function uploadPercent(m: Model, id: string): number | null {
+  const p = m.uploads[id];
+  if (!p || p.totalBytes <= 0) return null;
+  return Math.min(100, Math.round((p.sentBytes / p.totalBytes) * 100));
+}
+
+export async function exportRecording(m: Model, id: string, format: ExportFormat) {
+  try {
+    const result = await call('export_recording', { request: { recordingId: id, format } });
+    m.notify(m.t.saved.exported(fileName(result.path)), 4000);
+  } catch (err) {
+    m.fail(err);
+  }
+}
+
+export async function uploadRecording(m: Model, id: string): Promise<RecordingInfo | null> {
+  try {
+    return await call('upload_recording', { id });
+  } catch (err) {
+    m.fail(err);
+    return null;
+  }
+}
+
+function Saved({ info }: { info: RecordingInfo }) {
+  const m = useModel();
+  const { t } = m;
+  const [title, setTitle] = useState(info.title);
+  const [confirmLowSpeech, setConfirmLowSpeech] = useState(false);
+  const pill = statusPill(t, info, uploadPercent(m, info.id));
+  const canUpload = info.state === 'savedLocal' || info.state === 'failed' || info.state === 'interrupted';
+
+  const rename = async () => {
+    const next = title.trim();
+    if (!next || next === info.title) {
+      setTitle(info.title);
+      return;
+    }
+    try {
+      m.setSaved(await call('rename_recording', { id: info.id, title: next }));
+      m.notify(t.saved.renamed);
+    } catch (err) {
+      setTitle(info.title);
+      m.fail(err);
+    }
+  };
+  const upload = async (force: boolean) => {
+    if (!force && info.speechMs !== null && info.speechMs < 10_000) {
+      setConfirmLowSpeech(true);
+      return;
+    }
+    setConfirmLowSpeech(false);
+    const next = await uploadRecording(m, info.id);
+    if (next) m.setSaved(next);
+  };
+
+  return (
+    <>
+      <div className="card" data-testid="saved-card">
+        <div className="top">
+          <b>{t.saved.title}</b>
+          {info.state !== 'savedLocal' && <span className={`pill ${pill.cls}`}>{pill.text}</span>}
+        </div>
+        <span className="muted">
+          {hms(info.durationMs)} · {t.saved.bookmarks(info.bookmarks.length)} · {megabytes(info.bytes, m.lang)} · {info.sourceLabel}
+        </span>
+        <label className="field">
+          <span className="muted">{t.saved.titleLabel}</span>
+          <input
+            id="titleInput"
+            className="input"
+            value={title}
+            maxLength={200}
+            onChange={(e) => setTitle(e.target.value)}
+            onBlur={() => void rename()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') setTitle(info.title);
+            }}
+          />
+        </label>
+        {confirmLowSpeech && (
+          <Banner
+            kind="warn"
+            actions={[
+              { label: t.saved.sendAnyway, onClick: () => void upload(true) },
+              { label: t.common.cancel, onClick: () => setConfirmLowSpeech(false) },
+            ]}
+          >
+            {t.saved.lowSpeech}
+          </Banner>
+        )}
+        {!m.account?.signedIn ? (
+          <>
+            <span className="muted">{t.saved.signInToUpload}</span>
+            {m.account?.loginAvailable && (
+              <button type="button" className="btn primary" onClick={() => void call('login').catch(m.fail)}>
+                {t.saved.signIn}
+              </button>
+            )}
+          </>
+        ) : canUpload && !confirmLowSpeech ? (
+          <button type="button" className="btn primary" id="uploadBtn" onClick={() => void upload(false)}>
+            {t.saved.upload}
+          </button>
+        ) : info.state === 'uploaded' && info.remoteId ? (
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => void call('open_link', { target: { kind: 'recording', remoteId: info.remoteId ?? '' } }).catch(m.fail)}
+          >
+            {t.saved.openInWeb}
+          </button>
+        ) : null}
+        <div className="grid">
+          <button type="button" className="btn" id="expOpus" onClick={() => void exportRecording(m, info.id, 'opus')}>
+            {t.saved.exportOpus}
+          </button>
+          <button type="button" className="btn" id="expWav" onClick={() => void exportRecording(m, info.id, 'wav')}>
+            {t.saved.exportWav}
+          </button>
+          <button type="button" className="btn" id="openDir" onClick={() => void call('open_recordings_folder', { id: info.id }).catch(m.fail)}>
+            {t.saved.openFolder}
+          </button>
+        </div>
+      </div>
+      <button type="button" className="btn" id="newRec" onClick={() => m.setSaved(null)}>
+        {t.saved.newRecording}
+      </button>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+
+export function RecordTab() {
+  const m = useModel();
+  const rows = sourceRows(m.t, m.sources, m.caps, m.settings);
+  const source = effectiveSource(rows, m.selectedSource);
+  const mic = m.selectedMic ?? initialMic(m.settings, m.microphones);
+  const active = isActive(m.status.phase);
+  const setup = !active && !m.saved;
+  return (
+    <>
+      <main className="content" id="view">
+        {active ? <Recording /> : m.saved ? <Saved key={m.saved.id} info={m.saved} /> : <Setup rows={rows} source={source} mic={mic} />}
+      </main>
+      {setup && <ConsentFooter source={source} mic={mic} />}
+    </>
+  );
+}

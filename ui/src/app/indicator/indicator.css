@@ -1,0 +1,176 @@
+/* Floating indicator: the window is transparent and frameless; the pill is drawn here (docs/05 section 4). */
+:root {
+  --rec: #dc2626;
+  --rec-vivid: #fb2c36;
+  --warn: #f59e0b;
+  --muted: #6b7280;
+  --fg: #2d3340;
+  --primary: #0066cc;
+  --font: Inter, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'JetBrains Mono', Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: var(--font);
+  color: var(--fg);
+  user-select: none;
+}
+
+.pill {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px 0 10px;
+  border-radius: 9999px;
+  background: #fff;
+  border: 1px solid #fca5a5;
+  font-size: 12px;
+  cursor: grab;
+  transition: background-color 0.2s;
+}
+
+.pill.flash {
+  background: #fff7ed;
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--rec-vivid);
+  flex: none;
+}
+
+.dot.paused {
+  background: var(--warn);
+}
+
+.rec {
+  color: var(--rec);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.t {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.s {
+  color: var(--muted);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acts {
+  display: none;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.pill:hover .rec,
+.pill:hover .s {
+  display: none;
+}
+
+.pill:hover .acts {
+  display: flex;
+}
+
+.ib {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+}
+
+.ib svg {
+  fill: currentColor;
+}
+
+.ib:hover {
+  background: #f3f4f6;
+  color: var(--fg);
+}
+
+.ib.stop:hover {
+  color: var(--rec);
+}
+
+.ib:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ib:focus-visible,
+.dotonly:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.dotonly {
+  position: fixed;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.dotonly .dot {
+  width: 16px;
+  height: 16px;
+  box-shadow: 0 0 0 2px #fff;
+}
+
+@keyframes pulse {
+  0% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.pulse {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse {
+    animation: none;
+  }
+  .pill {
+    transition: none;
+  }
+}
