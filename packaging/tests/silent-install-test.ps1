@@ -1,0 +1,516 @@
+<#
+.SYNOPSIS
+  Silent NSIS install -> launch -> stop by saved handle -> silent uninstall, leaving the machine as it was.
+
+.DESCRIPTION
+  1. Takes the newest target\release\bundle\nsis\*-setup.exe (or -Setup).
+  2. Records the state BEFORE and aborts without changing anything when an IronMemo Recorder installation or any
+     piece of one already exists: install folder %LOCALAPPDATA%\<productName>, HKCU uninstall key, any uninstall
+     entry with the same DisplayName (HKCU/HKLM), HKCU\Software\<publisher>\<productName>, the deep-link scheme key,
+     the desktop / Start menu shortcuts, or the HKCU Run value that the uninstaller deletes by name.
+     It also records whether %LOCALAPPDATA%\<identifier>, the data folder and the work folder already exist.
+  3. Runs "<setup> /S" in a Job Object and waits on the job handle until the installer has exited.
+  4. Finds the installed exe through the uninstall key InstallLocation (fallback %LOCALAPPDATA%\<productName>),
+     launches it with IRONMEMO_DATA_DIR=<DataDir> and WEBVIEW2_USER_DATA_FOLDER=<DataDir>\webview2 in its own Job
+     Object, and checks that the saved PID stays alive for -AliveSeconds (default 10 s, as in TEST.md section 6;
+     this also covers "alive after 5 s").
+  5. Stops the app with TerminateProcess on the saved process handle (never by image name), waits until its
+     WebView2 children have left the job; only if they linger, terminates that job (it contains only processes
+     this test started).
+  6. Runs "<InstallLocation>\uninstall.exe /S" in a Job Object (the NSIS uninstaller re-launches a copy of itself;
+     the job follows that copy) and verifies that the install folder, the uninstall key, the scheme key and the
+     shortcuts are gone.
+  7. Removes only what this test created and the uninstaller keeps by design (HKCU\Software\<publisher>\<productName>
+     with the remembered install folder, %LOCALAPPDATA%\<identifier> if the app created it, the data and work folders).
+  Prints SILENT INSTALL OK and exits 0 only when every step passed; otherwise prints SILENT INSTALL FAILED / ABORTED
+  with the reasons and exits 1. The uninstaller runs without /DELETEAPPDATA so that it never deletes
+  %APPDATA%\<identifier> or %LOCALAPPDATA%\<identifier> folders this test did not create.
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$Setup = '',
+    [string]$DataDir = 'D:\CLAUDE PROJECT\Temp\ironmemo-win\silent-install-data',
+    [int]$AliveSeconds = 10,
+    [int]$TimeoutSeconds = 180
+)
+
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+
+function Write-Step([string]$Text) { Write-Host "[silent-install] $Text" }
+
+$jobSource = @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace IronMemoPackagingTests
+{
+    /// A process started suspended inside its own Job Object, so the test can wait for the whole process tree
+    /// and stop exactly the processes it started (by handle), never by image name.
+    public sealed class JobProcess : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO
+        {
+            public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+            public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+            public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute; public int dwFlags;
+            public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2;
+            public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit;
+            public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+            public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation; public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        {
+            public long TotalUserTime; public long TotalKernelTime; public long ThisPeriodTotalUserTime; public long ThisPeriodTotalKernelTime;
+            public uint TotalPageFaultCount; public uint TotalProcesses; public uint ActiveProcesses; public uint TotalTerminatedProcesses;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int length);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, int length, IntPtr returnLength);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcessW(string applicationName, StringBuilder commandLine, IntPtr processAttributes,
+            IntPtr threadAttributes, bool inheritHandles, uint creationFlags, IntPtr environment, string currentDirectory,
+            ref STARTUPINFO startupInfo, out PROCESS_INFORMATION processInformation);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint ResumeThread(IntPtr thread);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        private const uint CREATE_SUSPENDED = 0x00000004;
+        private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        private const int JobObjectBasicAccountingInformation = 1;
+        private const int JobObjectExtendedLimitInformation = 9;
+        private const uint WAIT_OBJECT_0 = 0;
+
+        private IntPtr job;
+        private IntPtr process;
+        public int Id { get; private set; }
+
+        private JobProcess() { }
+
+        public static JobProcess Start(string executable, string arguments, string workingDirectory)
+        {
+            JobProcess result = new JobProcess();
+            result.job = CreateJobObjectW(IntPtr.Zero, null);
+            if (result.job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject failed");
+            try
+            {
+                // Safety net: if the test itself dies, closing the job handle ends whatever it started.
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (!SetInformationJobObject(result.job, JobObjectExtendedLimitInformation, ref limits, Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetInformationJobObject failed");
+
+                StringBuilder commandLine = new StringBuilder("\"" + executable + "\"" + (string.IsNullOrEmpty(arguments) ? "" : " " + arguments));
+                STARTUPINFO si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                PROCESS_INFORMATION pi;
+                if (!CreateProcessW(executable, commandLine, IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED, IntPtr.Zero, workingDirectory, ref si, out pi))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess failed for " + executable);
+                result.process = pi.hProcess;
+                result.Id = pi.dwProcessId;
+                try
+                {
+                    if (!AssignProcessToJobObject(result.job, pi.hProcess))
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        TerminateProcess(pi.hProcess, 1);
+                        throw new Win32Exception(error, "AssignProcessToJobObject failed");
+                    }
+                    if (ResumeThread(pi.hThread) == 0xFFFFFFFF)
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        TerminateProcess(pi.hProcess, 1);
+                        throw new Win32Exception(error, "ResumeThread failed");
+                    }
+                }
+                finally
+                {
+                    CloseHandle(pi.hThread);
+                }
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+            return result;
+        }
+
+        public bool WaitForExit(int milliseconds) { return WaitForSingleObject(process, (uint)milliseconds) == WAIT_OBJECT_0; }
+
+        public bool HasExited { get { return WaitForSingleObject(process, 0) == WAIT_OBJECT_0; } }
+
+        public int ExitCode
+        {
+            get
+            {
+                uint code;
+                if (!GetExitCodeProcess(process, out code)) throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess failed");
+                return unchecked((int)code);
+            }
+        }
+
+        /// TerminateProcess on the handle saved at start: affects exactly this process.
+        public void Kill() { if (!HasExited && !TerminateProcess(process, 1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateProcess failed"); }
+
+        public int ActiveProcesses
+        {
+            get
+            {
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+                if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, out info, Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "QueryInformationJobObject failed");
+                return (int)info.ActiveProcesses;
+            }
+        }
+
+        public bool WaitForJobEmpty(int milliseconds)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            while (ActiveProcesses > 0)
+            {
+                if (watch.ElapsedMilliseconds > milliseconds) return false;
+                Thread.Sleep(200);
+            }
+            return true;
+        }
+
+        /// Ends every process still inside this job (only processes this test started and their children).
+        public void TerminateJob() { if (!TerminateJobObject(job, 1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject failed"); }
+
+        public void Dispose()
+        {
+            if (process != IntPtr.Zero) { CloseHandle(process); process = IntPtr.Zero; }
+            if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+        }
+    }
+}
+'@
+
+function Get-RegistryDefault([string]$Key, [string]$Name) {
+    $item = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    return [string]$item.$Name
+}
+
+function Find-UninstallEntries([string]$DisplayName) {
+    $roots = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    $found = @()
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $name = Get-RegistryDefault $key.PSPath 'DisplayName'
+            if ($name -eq $DisplayName) { $found += $key.Name }
+        }
+    }
+    return $found
+}
+
+function Remove-OwnedFolder([string]$Path, [string]$Why) {
+    # Deletes a folder this test created (callers check the BEFORE state); refuses drive roots and short paths.
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full.Length -lt 8 -or $full -eq [System.IO.Path]::GetPathRoot($full).TrimEnd('\')) { throw "refusing to delete suspicious path '$full'" }
+    $files = @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+    Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $full) {
+        Start-Sleep -Seconds 2
+        Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $gone = -not (Test-Path -LiteralPath $full)
+    if ($gone) { Write-Step "removed $Why ($files files): $full" } else { Write-Step "WARNING: could not remove $Why : $full" }
+    return $gone
+}
+
+function Format-Seconds([datetime]$Since) {
+    return [math]::Round(((Get-Date) - $Since).TotalSeconds, 1).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (& $Condition) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return [bool](& $Condition)
+}
+
+$failures = New-Object System.Collections.Generic.List[string]
+$aborted = $false
+$created = @{}
+$installer = $null
+$app = $null
+$uninstaller = $null
+$installDirToCheck = $null
+$savedEnv = @{}
+$startedAt = Get-Date
+# Assigned in the try block; initialised here so the cleanup can run under StrictMode after an early failure.
+$before = @{ manuKey = $true; appLocalData = $true }
+$schemeKeys = @()
+$workDir = $null
+$uninstKey = $null
+$manuKey = $null
+$manuProductKey = $null
+$runKey = $null
+$desktopLnk = $null
+$startLnk = $null
+$appLocalData = $null
+$productName = $null
+
+try {
+    $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+    $config = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $productName = [string]$config.productName
+    $identifier = [string]$config.identifier
+    $publisher = [string]$config.bundle.publisher
+    $mainBinary = 'ironmemo-recorder'
+    $mainProp = $config.PSObject.Properties['mainBinaryName']
+    if ($mainProp -and $mainProp.Value) { $mainBinary = [string]$mainProp.Value }
+    $schemes = @()
+    $plugins = $config.PSObject.Properties['plugins']
+    if ($plugins -and $plugins.Value.PSObject.Properties['deep-link']) { $schemes = @($plugins.Value.'deep-link'.desktop.schemes) }
+    if (-not $productName -or -not $identifier -or -not $publisher) { throw 'tauri.conf.json lacks productName, identifier or bundle.publisher' }
+
+    if (-not $Setup) {
+        $nsisDir = Join-Path $repoRoot 'target\release\bundle\nsis'
+        if (-not (Test-Path -LiteralPath $nsisDir)) { throw "$nsisDir does not exist; build first with 'npm run tauri build'" }
+        $newest = Get-ChildItem -LiteralPath $nsisDir -Filter '*-setup.exe' -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $newest) { throw "no *-setup.exe in $nsisDir; build first with 'npm run tauri build'" }
+        $Setup = $newest.FullName
+    }
+    $Setup = (Resolve-Path -LiteralPath $Setup).Path
+    $setupItem = Get-Item -LiteralPath $Setup
+    Write-Step "setup       : $Setup ($($setupItem.Length) bytes, SHA256 $((Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash))"
+
+    $DataDir = [System.IO.Path]::GetFullPath($DataDir).TrimEnd('\')
+    $workDir = Join-Path (Split-Path -Parent $DataDir) 'silent-install-work'
+    $installDir = Join-Path $env:LOCALAPPDATA $productName
+    $uninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$productName"
+    $manuKey = "HKCU:\Software\$publisher"
+    $manuProductKey = "$manuKey\$productName"
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "$productName.lnk"
+    $startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) "$productName.lnk"
+    $appLocalData = Join-Path $env:LOCALAPPDATA $identifier
+    $schemeKeys = @($schemes | ForEach-Object { "HKCU:\Software\Classes\$_" })
+
+    # ---- BEFORE: abort without touching anything if an installation (or part of one) is present ----
+    $blockers = @()
+    if (Test-Path -LiteralPath $installDir) { $blockers += "install folder exists: $installDir" }
+    if (Test-Path -LiteralPath $uninstKey) { $blockers += "uninstall key exists: $uninstKey" }
+    foreach ($entry in @(Find-UninstallEntries $productName)) { $blockers += "uninstall entry with DisplayName '$productName': $entry" }
+    if (Test-Path -LiteralPath $manuProductKey) { $blockers += "installer key exists (previous install location): $manuProductKey" }
+    foreach ($k in $schemeKeys) { if (Test-Path -LiteralPath $k) { $blockers += "deep-link scheme already registered: $k" } }
+    if (Test-Path -LiteralPath $desktopLnk) { $blockers += "desktop shortcut exists: $desktopLnk" }
+    if (Test-Path -LiteralPath $startLnk) { $blockers += "Start menu shortcut '$productName.lnk' exists" }
+    if ($null -ne (Get-RegistryDefault $runKey $productName)) { $blockers += "autostart value '$productName' exists under $runKey (the uninstaller deletes it by name)" }
+    if ($blockers.Count -gt 0) {
+        $aborted = $true
+        throw ("an existing IronMemo Recorder installation or part of one was found; nothing was changed:`n  - " + ($blockers -join "`n  - "))
+    }
+    $before = @{
+        manuKey      = Test-Path -LiteralPath $manuKey
+        appLocalData = Test-Path -LiteralPath $appLocalData
+        dataDir      = Test-Path -LiteralPath $DataDir
+        workDir      = Test-Path -LiteralPath $workDir
+    }
+    Write-Step ("before      : no installation; {0} exists={1}; {2} exists={3}" -f $manuKey, $before.manuKey, $appLocalData, $before.appLocalData)
+
+    foreach ($dir in @($DataDir, $workDir)) {
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null; $created[$dir] = $true }
+    }
+    # The installer, its uninstaller copy and Add-Type use TEMP: keep all of it in the work folder.
+    $tempDir = Join-Path $workDir 'tmp'
+    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+    foreach ($name in @('TEMP', 'TMP')) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process'); [Environment]::SetEnvironmentVariable($name, $tempDir, 'Process') }
+    Add-Type -TypeDefinition $jobSource -Language CSharp
+
+    # ---- install ----
+    $t0 = Get-Date
+    $installer = [IronMemoPackagingTests.JobProcess]::Start($Setup, '/S', $workDir)
+    Write-Step "install     : started '$($setupItem.Name) /S' as PID $($installer.Id) in a job object"
+    if (-not $installer.WaitForJobEmpty($TimeoutSeconds * 1000)) { throw "installer still running after $TimeoutSeconds s" }
+    $installCode = $installer.ExitCode
+    Write-Step "install     : exit code $installCode after $(Format-Seconds $t0) s"
+    $installDirToCheck = $installDir
+    if ($installCode -ne 0) { throw "installer exit code $installCode" }
+
+    if (-not (Test-Path -LiteralPath $uninstKey)) { throw "uninstall key missing after install: $uninstKey" }
+    $location = Get-RegistryDefault $uninstKey 'InstallLocation'
+    if ($location) { $location = $location.Trim('"').TrimEnd('\') } else { $location = $installDir }
+    if (-not [string]::Equals($location, $installDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $failures.Add("InstallLocation '$location' differs from the per-user default '$installDir'")
+        $installDirToCheck = $location
+    }
+    $installedExe = Join-Path $location "$mainBinary.exe"
+    $uninstallExe = Join-Path $location 'uninstall.exe'
+    if (-not (Test-Path -LiteralPath $installedExe)) { throw "installed exe missing: $installedExe" }
+    if (-not (Test-Path -LiteralPath $uninstallExe)) { throw "uninstaller missing: $uninstallExe" }
+    Write-Step ("installed   : {0} ({1} bytes), DisplayVersion {2}, Publisher {3}" -f $installedExe, (Get-Item -LiteralPath $installedExe).Length, (Get-RegistryDefault $uninstKey 'DisplayVersion'), (Get-RegistryDefault $uninstKey 'Publisher'))
+    foreach ($k in $schemeKeys) {
+        $command = Get-RegistryDefault "$k\shell\open\command" '(default)'
+        if (-not $command -or $command.IndexOf($installedExe, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { $failures.Add("deep-link command under $k does not point at the installed exe") }
+        else { Write-Step "deep link   : $k -> $command" }
+    }
+
+    # ---- launch with the test data folder, check the saved PID after AliveSeconds ----
+    $appEnv = @{ IRONMEMO_DATA_DIR = $DataDir; WEBVIEW2_USER_DATA_FOLDER = (Join-Path $DataDir 'webview2') }
+    foreach ($name in $appEnv.Keys) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process'); [Environment]::SetEnvironmentVariable($name, $appEnv[$name], 'Process') }
+    try {
+        $app = [IronMemoPackagingTests.JobProcess]::Start($installedExe, '', $DataDir)
+    } finally {
+        foreach ($name in $appEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }
+    }
+    $appPid = $app.Id
+    Write-Step "launch      : PID $appPid with IRONMEMO_DATA_DIR=$DataDir"
+    if ($app.WaitForExit($AliveSeconds * 1000)) { throw ("app PID {0} exited within {1} s (exit code {2})" -f $appPid, $AliveSeconds, $app.ExitCode) }
+    $live = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+    if (-not $live) { throw "PID $appPid not found after $AliveSeconds s" }
+    $livePath = $null
+    try { $livePath = $live.Path } catch { $livePath = $null }
+    if ($livePath -and -not [string]::Equals($livePath, $installedExe, [System.StringComparison]::OrdinalIgnoreCase)) { throw "PID $appPid runs '$livePath', not the installed exe" }
+    Write-Step ("alive       : PID {0} alive after {1} s, {2} process(es) in its job, working set {3} bytes" -f $appPid, $AliveSeconds, $app.ActiveProcesses, $live.WorkingSet64)
+
+    # ---- stop by the saved handle only ----
+    $app.Kill()
+    if (-not $app.WaitForExit(10000)) { throw "PID $appPid did not exit after TerminateProcess" }
+    Write-Step "stop        : PID $appPid terminated through its saved process handle (exit code $($app.ExitCode))"
+    if (-not $app.WaitForJobEmpty(20000)) {
+        Write-Step "stop        : $($app.ActiveProcesses) child process(es) of PID $appPid still running after 20 s; terminating the test's job object"
+        $app.TerminateJob()
+        if (-not $app.WaitForJobEmpty(10000)) { throw 'child processes of the app survived TerminateJobObject' }
+    } else {
+        Write-Step 'stop        : no child process of the app left'
+    }
+
+    # ---- silent uninstall ----
+    $t1 = Get-Date
+    $uninstaller = [IronMemoPackagingTests.JobProcess]::Start($uninstallExe, '/S', $workDir)
+    Write-Step "uninstall   : started 'uninstall.exe /S' as PID $($uninstaller.Id) in a job object"
+    if (-not $uninstaller.WaitForJobEmpty($TimeoutSeconds * 1000)) { throw "uninstaller still running after $TimeoutSeconds s" }
+    Write-Step "uninstall   : exit code $($uninstaller.ExitCode), job empty after $(Format-Seconds $t1) s"
+    if ($uninstaller.ExitCode -ne 0) { $failures.Add("uninstaller exit code $($uninstaller.ExitCode)") }
+
+    $dirGone = Wait-Until { -not (Test-Path -LiteralPath $installDirToCheck) } 15
+    if ($dirGone) { Write-Step "verify      : install folder removed ($installDirToCheck)" } else { $failures.Add("install folder still exists after uninstall: $installDirToCheck") }
+    if (Test-Path -LiteralPath $uninstKey) { $failures.Add("uninstall key still exists: $uninstKey") } else { Write-Step "verify      : uninstall key removed ($uninstKey)" }
+    foreach ($k in $schemeKeys) { if (Test-Path -LiteralPath $k) { $failures.Add("deep-link scheme key still exists: $k") } else { Write-Step "verify      : deep-link scheme key removed ($k)" } }
+    if (Test-Path -LiteralPath $desktopLnk) { $failures.Add("desktop shortcut still exists: $desktopLnk") }
+    if (Test-Path -LiteralPath $startLnk) { $failures.Add("Start menu shortcut '$productName.lnk' still exists") }
+    if (-not (Test-Path -LiteralPath $desktopLnk) -and -not (Test-Path -LiteralPath $startLnk)) { Write-Step 'verify      : desktop and Start menu shortcuts removed' }
+} catch {
+    $failures.Add($_.Exception.Message)
+} finally {
+  if (-not $aborted) {
+    # Stop anything this test started that is still alive (handles and jobs only).
+    foreach ($jp in @($app, $installer, $uninstaller)) {
+        if ($null -eq $jp) { continue }
+        try {
+            if ($jp.ActiveProcesses -gt 0) { Write-Step "cleanup     : terminating job of PID $($jp.Id) ($($jp.ActiveProcesses) process(es))"; $jp.TerminateJob(); [void]$jp.WaitForJobEmpty(10000) }
+        } catch { Write-Step "WARNING: $($_.Exception.Message)" }
+    }
+    # If the uninstall step did not run or failed, uninstall the copy this test installed (and nothing else).
+    if ($installDirToCheck -and (Test-Path -LiteralPath $uninstKey) -and (Test-Path -LiteralPath (Join-Path $installDirToCheck 'uninstall.exe'))) {
+        $registered = Get-RegistryDefault $uninstKey 'InstallLocation'
+        if ($registered -and [string]::Equals($registered.Trim('"').TrimEnd('\'), $installDirToCheck, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Step 'cleanup     : running the uninstaller of the copy this test installed'
+            try {
+                $retry = [IronMemoPackagingTests.JobProcess]::Start((Join-Path $installDirToCheck 'uninstall.exe'), '/S', $workDir)
+                [void]$retry.WaitForJobEmpty($TimeoutSeconds * 1000)
+                $retry.Dispose()
+            } catch { Write-Step "WARNING: cleanup uninstall failed: $($_.Exception.Message)" }
+        }
+    }
+    if ($installDirToCheck -and (Test-Path -LiteralPath $installDirToCheck)) { [void](Remove-OwnedFolder $installDirToCheck 'install folder created by this test') }
+    foreach ($k in @($schemeKeys | Where-Object { $_ })) {
+        if ($installDirToCheck -and (Test-Path -LiteralPath $k)) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue; Write-Step "cleanup     : removed $k" }
+    }
+    # Kept by the NSIS uninstaller unless /DELETEAPPDATA: the remembered install folder and installer language.
+    if ($installDirToCheck -and (Test-Path -LiteralPath $manuProductKey)) {
+        Remove-Item -LiteralPath $manuProductKey -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $manuProductKey) { $failures.Add("could not remove $manuProductKey") } else { Write-Step "cleanup     : removed $manuProductKey (kept by the uninstaller by design, created by this test)" }
+    }
+    if ($installDirToCheck -and -not $before.manuKey -and (Test-Path -LiteralPath $manuKey)) {
+        $publisherKey = Get-Item -LiteralPath $manuKey
+        if ($publisherKey.SubKeyCount -eq 0 -and $publisherKey.ValueCount -eq 0) { Remove-Item -LiteralPath $manuKey -Force -ErrorAction SilentlyContinue; Write-Step "cleanup     : removed empty $manuKey" }
+    }
+    if ($installDirToCheck -and (Test-Path -LiteralPath $desktopLnk)) { Remove-Item -LiteralPath $desktopLnk -Force -ErrorAction SilentlyContinue }
+    if ($installDirToCheck -and (Test-Path -LiteralPath $startLnk)) { Remove-Item -LiteralPath $startLnk -Force -ErrorAction SilentlyContinue }
+    if ($installDirToCheck -and $null -ne (Get-RegistryDefault $runKey $productName)) { Remove-ItemProperty -LiteralPath $runKey -Name $productName -ErrorAction SilentlyContinue }
+    if ($installDirToCheck -and -not $before.appLocalData -and (Test-Path -LiteralPath $appLocalData)) {
+        $createdAt = (Get-Item -LiteralPath $appLocalData).CreationTime
+        if ($createdAt -ge $startedAt.AddSeconds(-2)) { [void](Remove-OwnedFolder $appLocalData 'app data folder created by the launched app') }
+        else { Write-Step "WARNING: $appLocalData appeared but predates this test; left in place" }
+    } elseif ($installDirToCheck) {
+        Write-Step "cleanup     : $appLocalData was not created by this run (exists before=$($before.appLocalData))"
+    }
+    foreach ($jp in @($app, $installer, $uninstaller)) { if ($null -ne $jp) { $jp.Dispose() } }
+    foreach ($name in @('TEMP', 'TMP')) { if ($savedEnv.ContainsKey($name)) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') } }
+    foreach ($dir in @($workDir, $DataDir)) {
+        if ($dir -and $created.ContainsKey($dir)) { if (-not (Remove-OwnedFolder $dir 'test folder')) { $failures.Add("could not remove test folder $dir") } }
+    }
+  }
+}
+
+if ($aborted) {
+    Write-Host "SILENT INSTALL ABORTED: $($failures -join '; ')"
+    exit 1
+}
+if ($failures.Count -gt 0) {
+    Write-Host "SILENT INSTALL FAILED: $($failures -join '; ')"
+    exit 1
+}
+Write-Host 'SILENT INSTALL OK'
+exit 0

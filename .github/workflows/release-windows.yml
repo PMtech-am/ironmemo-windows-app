@@ -1,0 +1,255 @@
+# IronMemo Recorder for Windows: release pipeline (GitHub-hosted windows-latest runners only).
+#
+# Produces the per-user NSIS setup.exe and the per-machine MSI with `tauri build` + `tauri bundle`, and a
+# self-signed TEST MSIX (channel C) with packaging/msix/build-msix.ps1. `tauri build` does not produce an MSIX:
+# makeappx does, in its own step. Artifacts get SHA256SUMS.txt; tags v* also get a draft GitHub Release.
+#
+# Signing runs only when the GitHub Environment "release-windows" holds signing secrets
+# (packaging/nsis/ci-signing.ps1 picks Azure Artifact Signing or a PFX certificate). Secrets reach only the steps
+# that need them, through env, and are never printed. On GitHub Free, environment secrets and required reviewers
+# exist only in public repositories, so a private Free repository builds unsigned (packaging/README.md).
+# Third-party code (npm install scripts, Cargo build scripts, the Vite build) runs in steps without secrets.
+name: release-windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: '1.100.1'
+  NODE_VERSION: '24.16.0'
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  npm_config_audit: 'false'
+  npm_config_fund: 'false'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  checks:
+    name: Checks (fmt, clippy, tests, contract gates)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out (full history for the freeze gate)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Rust toolchain (pinned)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component rustfmt,clippy
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+          cargo --version
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+      - name: UI typecheck and build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --prefix ui
+          npm run build --prefix ui
+
+      - name: Contract, privacy and packaging gates
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/gates/check-ipc-sync.mjs --handlers
+          node scripts/gates/check-freeze.mjs
+          node scripts/gates/check-os-agnostic.mjs crates/audio-pipeline
+          node scripts/gates/verify-workspace.mjs
+          node scripts/gates/verify-layout.mjs
+          node scripts/gates/scan-trackers.mjs ui/src ui/index.html src-tauri/src src-tauri/tauri.conf.json
+          node scripts/gates/scan-token-logging.mjs crates/audio-pipeline
+          node scripts/gates/scan-token-logging.mjs src-tauri/src ui/src
+          node scripts/gates/check-msix-manifest.mjs
+          node scripts/gates/scan-placeholders.mjs packaging/msix packaging/tests .github src-tauri/tauri.windows.conf.json
+          python -m pip install --disable-pip-version-check --quiet pyyaml==6.0.3
+          python -I scripts/gates/check-workflow.py
+
+  build:
+    name: Installers (NSIS, MSI) and test MSIX
+    needs: checks
+    runs-on: windows-latest
+    timeout-minutes: 90
+    environment: release-windows
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # The leak scan lives in this job because the workflow oracle treats any "secrets." text as secret use.
+      - name: No credentials in sources, docs or packaging (before any secret is mapped)
+        run: node scripts/gates/scan-secrets.mjs crates src-tauri/src ui/src packaging .github docs
+
+      - name: Rust toolchain (pinned)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+
+      - name: Version matches the tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $version = [string](Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "tauri.conf.json version '$version' is not a.b.c" }
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$version") { throw "tag $env:REF_NAME does not match version $version" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "IronMemo Recorder $version"
+
+      - name: npm ci (no secrets in this step)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci
+          npm ci --prefix ui
+
+      - name: tauri build, compile only (no secrets in this step)
+        run: npm run tauri build -- --no-bundle --ci
+
+      - name: Prepare signing from release-windows (values are never printed)
+        id: signing
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -ConfigOut "$env:RUNNER_TEMP\tauri-signing.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: tauri bundle, NSIS + MSI (signed when configured)
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri bundle -- --bundles nsis,msi --ci --config "$env:RUNNER_TEMP\tauri-signing.json"
+
+      - name: Test MSIX, channel C (makeappx + throwaway self-signed certificate)
+        run: |
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
+          if (-not (Test-Path -LiteralPath (Join-Path $sdk 'makeappx.exe'))) { throw "makeappx.exe not found in $sdk" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps1 -OutDir "$env:RUNNER_TEMP\msix-out" -SdkBinDir $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Store MSIX, channel B (unsigned upload; only when the Partner Center identity variables exist)
+        if: ${{ vars.MSIX_STORE_IDENTITY_NAME != '' && vars.MSIX_STORE_PUBLISHER != '' }}
+        env:
+          MSIX_STORE_IDENTITY_NAME: ${{ vars.MSIX_STORE_IDENTITY_NAME }}
+          MSIX_STORE_PUBLISHER: ${{ vars.MSIX_STORE_PUBLISHER }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps1 -OutDir "$env:RUNNER_TEMP\msix-store" -Channel Store -IdentityName $env:MSIX_STORE_IDENTITY_NAME -Publisher $env:MSIX_STORE_PUBLISHER
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify artifacts and write SHA256SUMS.txt
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $msix = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\msix-out" -Filter '*.msix' -File | Select-Object -First 1
+          node scripts/gates/verify-artifacts.mjs --msix $msix.FullName
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $files = @()
+          $files += Get-ChildItem -LiteralPath target/release/bundle/nsis -File | Where-Object { $_.Name -match '-setup\.exe(\.sig)?$' }
+          $files += Get-ChildItem -LiteralPath target/release/bundle/msi -File | Where-Object { $_.Name -match '\.msi(\.sig)?$' }
+          $files += Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\msix-out" -File | Where-Object { $_.Extension -in '.msix', '.cer' }
+          if (Test-Path -LiteralPath "$env:RUNNER_TEMP\msix-store") { $files += Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\msix-store" -Filter '*.msix' -File }
+          foreach ($f in $files) { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dist ($f.Name -replace ' ', '-')) }
+          $sums = Get-ChildItem -LiteralPath $dist -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+          Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Value $sums -Encoding ascii
+          Get-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt')
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ironmemo-recorder-windows-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Silent install smoke test (setup.exe /S, launch, stop by saved handle, uninstall /S)
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1 -DataDir "$env:RUNNER_TEMP\silent-install-data"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Remove the imported signing certificate
+        if: ${{ always() }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -Cleanup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  release:
+    name: Draft GitHub Release
+    needs: build
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ironmemo-recorder-windows-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Create the draft release (assets + SHA256SUMS.txt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $assets = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName })
+          $notes = @(
+            "IronMemo Recorder $env:TAG for Windows. Draft: review before publishing.",
+            '',
+            '- IronMemo-Recorder_<version>_x64-setup.exe: per-user NSIS installer, silent: setup.exe /S',
+            '- IronMemo-Recorder_<version>_x64_en-US.msi: per-machine MSI, silent: msiexec /i <file> /quiet /norestart',
+            '- IronMemoRecorder_<version>.0_x64_test.msix + .cer: self-signed TEST package for internal testers only',
+            '- SHA256SUMS.txt: compare with Get-FileHash <file> -Algorithm SHA256'
+          ) -join "`n"
+          gh release create $env:TAG --draft --verify-tag --title "IronMemo Recorder $env:TAG" --notes $notes @assets

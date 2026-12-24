@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  IronMemo Recorder: MSIX package manifest (channel B = Microsoft Store, channel C = self-signed internal test).
+
+  `tauri build` produces only the NSIS setup.exe and the MSI. This MSIX is a separate path:
+  packaging/msix/build-msix.ps1 copies this template into a layout folder, stamps the Identity attributes
+  (Version from src-tauri/tauri.conf.json as a.b.c.0, Publisher, Name, ProcessorArchitecture) through the XML DOM,
+  indexes Assets\ with makepri and packs the layout with makeappx.
+
+  The Identity values below are the channel C defaults, so the template itself is a valid manifest:
+  Publisher must equal the Subject of the signing certificate (CN=Oxford Construction LLC TEST for the
+  throwaway test certificate). For the Store, Partner Center assigns Identity Name and Publisher.
+
+  Rules kept here on purpose:
+  - every Capability, including rescap:Capability runFullTrust, comes before DeviceCapability microphone
+    (schema order);
+  - the ironmemo deep link and the startup task are declared in the manifest because registry writes to HKCU
+    from inside an MSIX are virtualized;
+  - the startup task is disabled by default (autostart OFF); the app may request it only after the user agrees;
+  - removing the package deletes its virtualized AppData.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap desktop rescap">
+
+  <Identity
+    Name="OxfordConstructionLLC.IronMemoRecorder"
+    Publisher="CN=Oxford Construction LLC TEST"
+    Version="0.1.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>IronMemo Recorder</DisplayName>
+    <PublisherDisplayName>Oxford Construction LLC</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>Records your microphone and one meeting app, then uploads to IronMemo.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="IronMemoRecorder"
+      Executable="ironmemo-recorder.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="IronMemo Recorder"
+        Description="Records your microphone and one meeting app, then uploads to IronMemo."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="IronMemo" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="ironmemo">
+            <uap:DisplayName>IronMemo Recorder sign-in link</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
+        <desktop:Extension
+          Category="windows.startupTask"
+          Executable="ironmemo-recorder.exe"
+          EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="IronMemoRecorderAutostart" Enabled="false" DisplayName="IronMemo Recorder" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <DeviceCapability Name="microphone" />
+  </Capabilities>
+</Package>

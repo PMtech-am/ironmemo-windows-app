@@ -1,0 +1,147 @@
+# IronMemo Recorder for Windows — note for corporate IT and EDR teams
+
+Applies to release 0.1.x. Paths, registry keys and switches below were read from the installers built from this
+repository (Tauri 2.13.1 NSIS and WiX templates) and from `PROTOCOL.md`; the network list is `PROTOCOL.md` §5.
+Publisher: Oxford Construction LLC. Product: IronMemo Recorder (`com.ironmemo.recorder`).
+
+## 1. What the app does
+
+A small tray recorder for calls. It records two things into one stereo Opus file on the PC:
+
+| Channel | How Windows gives it the audio |
+|---|---|
+| Left: the user's microphone | WASAPI shared-mode capture of the selected microphone (a Bluetooth headset mic is never picked automatically) |
+| Right: one meeting app the user picks (Zoom, Google Meet in Chrome/Edge, Slack, Discord, Telegram, WhatsApp) | WASAPI **process loopback**: `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, including the app's process tree. Needs Windows 11 or Windows 10 build 20348+ |
+| Right, "Whole PC sound" option (used for Microsoft Teams) | WASAPI device loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) of the default output device |
+
+Recording starts only after the user ticks a consent box and presses Record; a red always-on-top indicator with a
+timer stays visible. Uploads happen only when the user sends a finished recording (auto-send is off by default).
+
+The app does **not**: install drivers, virtual audio devices, services or scheduled tasks; inject code into or read
+the memory of other processes; capture the screen or keystrokes (global hotkeys Ctrl+Alt+Shift+R/B/P are
+registered with `RegisterHotKey`, no keyboard hook); record automatically; open listening network ports (the UI is
+served from inside the process); need administrator rights for the per-user NSIS installer.
+
+Other OS touch points: one Windows Credential Manager entry (service `IronMemo Recorder`, account
+`refresh-token`, split into `refresh-token.0..N` when long); the URL scheme `ironmemo://` (sign-in callback only);
+the clipboard (write only, when the user copies the consent notice). Through the Windows shell it opens the default
+browser (sign-in, website links) and File Explorer ("Open folder").
+
+## 2. Binaries, folders and registry
+
+| | NSIS `*-setup.exe` (per user) | MSI (per machine) | MSIX |
+|---|---|---|---|
+| Program | `%LOCALAPPDATA%\IronMemo Recorder\ironmemo-recorder.exe` + `uninstall.exe` | `C:\Program Files\IronMemo Recorder\ironmemo-recorder.exe` | `C:\Program Files\WindowsApps\<package full name>\ironmemo-recorder.exe` (read-only, per user) |
+| Admin rights | no | yes (UAC) | no |
+| Shortcuts | Start menu + desktop (`/NS` skips both) | Start menu + public desktop | Start menu |
+| URL scheme | `HKCU\Software\Classes\ironmemo` | `HKLM\Software\Classes\ironmemo` | `uap:Protocol` in the package manifest |
+| Uninstall entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\IronMemo Recorder` | MSI entry, UpgradeCode `da8d0cc5-81fd-5381-bb63-bd07e8006e7b` | Settings → Apps; `Get-AppxPackage` |
+| Other keys | `HKCU\Software\Oxford Construction LLC\IronMemo Recorder` (install folder, installer language) | `HKLM\Software\Oxford Construction LLC\IronMemo Recorder` (`InstallDir`) | — |
+| Launch at sign-in (off by default) | HKCU `...\CurrentVersion\Run` value `IronMemo Recorder` | same | `desktop:StartupTask`, declared disabled |
+
+Child processes: `msedgewebview2.exe` (Microsoft Edge WebView2 Runtime, signed by Microsoft) for the window.
+
+Data (all builds): app data `%LOCALAPPDATA%\IronMemo Recorder\` (journal `outbox.sqlite3`, logs, `settings.json`);
+WebView2 profile `%LOCALAPPDATA%\com.ironmemo.recorder\`; recordings `Documents\IronMemo Recordings\` (one
+folder per recording with 30–60 s `seg-*.opus` files; exports and the diagnostics zip in `exports\`). For the
+MSIX, Windows redirects newly created AppData files into a private per-user, per-package location and removes it
+on uninstall. Uninstalling never deletes recordings.
+
+## 3. Silent install and uninstall
+
+```
+:: NSIS, per user: run as the signed-in user, NOT as SYSTEM (as SYSTEM it installs into the SYSTEM profile)
+IronMemo-Recorder_0.1.0_x64-setup.exe /S
+IronMemo-Recorder_0.1.0_x64-setup.exe /S /NS            (/NS = no Start menu and desktop shortcuts)
+"%LOCALAPPDATA%\IronMemo Recorder\uninstall.exe" /S
+
+:: MSI, per machine (elevated)
+msiexec /i "IronMemo-Recorder_0.1.0_x64_en-US.msi" /quiet /norestart /l*v "%TEMP%\ironmemo-msi.log"
+msiexec /x "IronMemo-Recorder_0.1.0_x64_en-US.msi" /quiet /norestart
+```
+
+MSIX comes from the Microsoft Store once the listing is live (Store app, or `winget install --source msstore`
+with the product ID from the Store page). Removal: `Get-AppxPackage *IronMemoRecorder* | Remove-AppxPackage`.
+The `*_test.msix` + `.cer` from CI are signed with a throwaway self-signed certificate: internal testers only,
+never for a fleet.
+
+- Exit code 0 means success (`/S` install and uninstall are exercised by `packaging/tests/silent-install-test.ps1`).
+- In silent mode the NSIS installer and uninstaller close a running IronMemo Recorder through the Restart Manager
+  (exact exe path, forced). Do not push updates while people record: the recording is cut, and the crash journal
+  is designed to restore it on the next start minus the last few seconds.
+- Newer MSI versions replace older ones; downgrades are refused.
+- Use one installer type per machine: the MSI looks up the folder of an earlier NSIS install in
+  `HKCU\Software\Oxford Construction LLC\IronMemo Recorder` and reuses it when found.
+- If the WebView2 Runtime is missing (rare on Windows 11), the NSIS/MSI installer runs Microsoft's WebView2
+  bootstrapper, which downloads the runtime from Microsoft.
+- `uninstall.exe /S /DELETEAPPDATA` also removes `%APPDATA%\com.ironmemo.recorder` and
+  `%LOCALAPPDATA%\com.ironmemo.recorder`.
+
+## 4. Network destinations
+
+Outbound HTTPS (TCP 443) only; nothing inbound.
+
+| Destination | When |
+|---|---|
+| `app.ironmemo.com` (or the configured `apiBaseUrl` host) | sign-in, credit balance, creating recordings and upload sessions |
+| storage host from the presigned upload URL (https only; chosen by the IronMemo API) | uploading a finished recording after the user clicks Send |
+| `authorize_url` / `token_url` from the configuration | sign-in only (the page opens in the default browser) |
+| GitHub Releases (github.com and its download hosts) | update checks, only in builds with the updater; never in the MSIX |
+
+No analytics, trackers, crash reporters, third-party fonts or CDNs; WebView2 loads only files bundled in the
+app (CSP `default-src 'self'`). Local recording and export work fully offline.
+
+## 5. Verify a download (SHA256 and signature)
+
+Every release has `SHA256SUMS.txt` (lines `<sha256>  <file name>`).
+
+```powershell
+$f = 'IronMemo-Recorder_0.1.0_x64-setup.exe'
+$expected = ((Get-Content .\SHA256SUMS.txt) | Where-Object { $_ -like "*  $f" }).Split(' ')[0]
+(Get-FileHash -Algorithm SHA256 $f).Hash -eq $expected      # True = file matches the release
+certutil -hashfile IronMemo-Recorder_0.1.0_x64-setup.exe SHA256
+Get-AuthenticodeSignature .\IronMemo-Recorder_0.1.0_x64-setup.exe | Format-List Status, SignerCertificate
+```
+
+Installers are Authenticode-signed only once code signing is set up in the release pipeline (Azure Artifact
+Signing or an OV certificate). Until then `Get-AuthenticodeSignature` reports `NotSigned` and the SHA256 from
+the release page is the integrity check. Store MSIX packages are signed by Microsoft.
+
+## 6. Kaspersky, Microsoft Defender and other EDR
+
+**Why it may be flagged:** it captures audio of other processes and the microphone (a spyware-like pattern), it
+is a new low-prevalence binary (unsigned until signing is in place), it writes a file every 30–60 s and flushes
+audio about once a second while recording, registers `ironmemo://` under `HKCU\Software\Classes`, writes a
+Credential Manager entry, and the NSIS uninstaller copies itself to `%TEMP%` and runs from there.
+
+**What to allowlist, best first:**
+1. The publisher certificate (signed releases): signer `Oxford Construction LLC`. With Azure Artifact Signing
+   the leaf certificate changes every few days, so allow by publisher name and issuer, not by thumbprint.
+2. The SHA256 of each release file (from `SHA256SUMS.txt`); it changes with every version.
+3. The path of `ironmemo-recorder.exe` (section 2). The NSIS path is user-writable, so this is the weakest rule.
+
+Also allow microphone and audio capture for the app in any device-control or privacy module, and keep its
+`msedgewebview2.exe` children allowed.
+
+**Kaspersky:** Kaspersky products restrict what untrusted or restricted applications may access, which can include
+audio recording devices, and may quarantine new unsigned executables. If recordings come out silent or the app
+does not start, add the app to trusted applications by certificate or hash in the Kaspersky policy (Kaspersky
+Security Center for managed fleets). Component names differ between product versions; check the Kaspersky
+documentation for your version. Building from source: on our development PC Kaspersky blocked freshly compiled
+Rust build scripts with "access denied" (os error 5); the workaround is in `packaging/README.md`.
+
+**Microsoft Defender and Windows:**
+- SmartScreen may show "Windows protected your PC" for a new or unsigned download; signed releases build
+  reputation over time. The Store package is not affected.
+- Smart App Control (Windows 11) can block unsigned apps and has no per-app exceptions: use a signed release
+  or the Store package.
+- Controlled folder access protects `Documents`: allow `ironmemo-recorder.exe` (Windows Security → Virus & threat
+  protection → Ransomware protection) or move the recordings folder, otherwise saving recordings fails.
+- The attack surface reduction rule "Block executable files from running unless they meet a prevalence, age, or
+  trusted list criterion" can block a new release: add a file hash or certificate indicator.
+- Microphone privacy: Settings → Privacy & security → Microphone must allow microphone access and "Let desktop
+  apps access your microphone" (NSIS/MSI); the MSIX appears in the per-app list.
+
+**Other EDR (CrowdStrike, SentinelOne and similar):** expect the behaviours above; allow by certificate or hash.
+Besides its own WebView2 children, the app starts other programs only through the Windows shell (browser,
+File Explorer).
