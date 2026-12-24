@@ -127,9 +127,15 @@ DisplayName в HKCU/HKLM, ключ `HKCU\Software\Oxford Construction LLC\IronMe
 `ironmemo`, ярлыки, значение автозапуска, которое удалятор стирает по имени). Дальше: `setup.exe /S` в Job
 Object → ожидание по дескриптору → запуск установленного exe с `IRONMEMO_DATA_DIR` (по умолчанию
 `D:\CLAUDE PROJECT\Temp\ironmemo-win\silent-install-data`) и `WEBVIEW2_USER_DATA_FOLDER` внутри неё →
-PID жив все 10 с (`-AliveSeconds`, как в TEST.md §6) → остановка `TerminateProcess` по сохранённому дескриптору (никогда по имени образа) →
-`uninstall.exe /S` в Job Object (job дожидается и копии удалятора, которую NSIS запускает из TEMP) → проверка,
-что папка, ключ удаления, ключ схемы и ярлыки исчезли → удаление только того, что создал сам тест.
+PID жив все 10 с (`-AliveSeconds`, как в TEST.md §6) → контроль пробы Restart Manager (пока приложение работает,
+она обязана показать его PID) → остановка `TerminateProcess` по сохранённому дескриптору (никогда по имени образа) →
+тест закрывает свои дескрипторы и ждёт, пока Restart Manager 10 проверок подряд (5 с) не видит ни одного процесса,
+держащего exe, и пишет в журнал, кто держал (удалятор Tauri делает тот же запрос и в тихом режиме молча
+прерывается, если exe открыт процессом, который он закрыть не вправе, — например службой Windows «Inventory and
+Compatibility Appraisal», решение D22) → `uninstall.exe /S` в Job Object (job дожидается и копии удалятора `Un.exe`,
+которую NSIS запускает из TEMP; тест пишет код выхода каждого процесса, ненулевой код копии — провал) → проверка,
+что папка, ключ удаления, ключ схемы и ярлыки исчезли → удаление только того, что создал сам тест. Журнал шагов —
+`silent-install-last.log` рядом с папкой данных.
 Итог — строка `SILENT INSTALL OK` (или `SILENT INSTALL FAILED` / `ABORTED` с причинами и кодом 1).
 `/DELETEAPPDATA` тест не передаёт, чтобы удалятор не стёр папки `%APPDATA%\com.ironmemo.recorder` /
 `%LOCALAPPDATA%\com.ironmemo.recorder`, которые тест не создавал; в `%APPDATA%` тест не заглядывает.
