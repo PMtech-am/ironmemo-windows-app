@@ -71,12 +71,17 @@ never for a fleet.
   (exact exe path, forced). Do not push updates while people record: the recording is cut, and the crash journal
   is designed to restore it on the next start minus the last few seconds.
 - `uninstall.exe /S` returns 0 at once: the NSIS uninstaller copies itself to `%TEMP%` as `Un.exe`, starts the copy
-  and exits; the copy does the work. If at that moment a process the uninstaller may not close has the exe open, the
-  copy stops before deleting anything (the Tauri script calls `Abort`; NSIS documents exit code 2 for that).
-  Measured on Windows 11: the system service Inventory and Compatibility Appraisal (`svchost.exe`, session 0) reads a
-  freshly run exe for one to two seconds after the app exits; antivirus scans can do the same. In scripts, wait about
-  5 s after the app has exited, run the uninstaller, then check that
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\IronMemo Recorder` is gone, and run it again if not.
+  and exits; the copy does the work. Before it deletes anything, the copy (and the installer, before it replaces an
+  installed copy: reinstall or update) asks the Restart Manager which processes have the exe open. Processes of other
+  accounts that it may not close are waited out for up to 10 s (an installer hook added to the stock Tauri script).
+  Measured on Windows 11: the system service Inventory and Compatibility Appraisal (`InventorySvc` in `svchost.exe`,
+  session 0) briefly reads a freshly run exe within about two seconds after the app exits; antivirus scans can do the
+  same. If such a process still has the exe open after 10 s, the copy stops before deleting anything (the Tauri
+  script calls `Abort`; NSIS documents exit code 2 for that) and the installer ends with an error. In scripts, check
+  afterwards that `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\IronMemo Recorder` is gone, and run the
+  uninstaller again if not. To see what the installer or uninstaller found, set the environment variable
+  `IRONMEMO_NSIS_HOOK_LOG` to a file path before starting it: each check (with the process ID, name and service of
+  the first process that has the exe open) and the decision are appended to that file.
 - Newer MSI versions replace older ones; downgrades are refused.
 - Use one installer type per machine: the MSI looks up the folder of an earlier NSIS install in
   `HKCU\Software\Oxford Construction LLC\IronMemo Recorder` and reuses it when found.

@@ -16,6 +16,7 @@ tauri #4818); MSIX делает отдельный скрипт `packaging/msix/
 | `src-tauri/tauri.windows.conf.json` | Windows-часть конфига Tauri (сливается поверх `tauri.conf.json`): NSIS `installMode: currentUser`, языки NSIS English + Russian, WebView2 `embedBootstrapper`, WiX `en-US` и закреплённый `upgradeCode`, `allowDowngrades: false`. Подписи здесь нет — она только в CI |
 | `packaging/nsis/tauri.microsoftstore.conf.json` | вариант для Store-листинга EXE/MSI (канал A): WebView2 `offlineInstaller`, автономный установщик (+≈127 МБ по документации Tauri) |
 | `packaging/nsis/ci-signing.ps1` | помощник CI: секреты окружения `release-windows` → merge-конфиг подписи для `tauri bundle` |
+| `packaging/nsis/installer-hooks.nsh` | хуки NSIS `NSIS_HOOK_PREINSTALL` и `NSIS_HOOK_PREUNINSTALL` (подключены ключом `installerHooks` в `src-tauri/tauri.windows.conf.json`): перед штатной проверкой Tauri `CheckIfAppIsRunning` ждут до 10 с, пока exe держат только процессы, которые эта учётная запись закрыть не вправе (служба Windows InventorySvc, антивирус); необязательный журнал проверок — в файл из переменной окружения `IRONMEMO_NSIS_HOOK_LOG`; решение D23 |
 | `packaging/msix/AppxManifest.xml` | шаблон манифеста MSIX (каналы B и C) |
 | `packaging/msix/Assets/*.png` | 25 картинок с квалификаторами `scale-100/200/400`, `targetsize-16…256`, `altform-unplated` |
 | `packaging/msix/make-assets.py` | генератор этих картинок из `packaging/icon-source/ironmemo-recorder-1024.png` (Pillow) |
@@ -139,6 +140,18 @@ Compatibility Appraisal», решение D22) → `uninstall.exe /S` в Job Obj
 Итог — строка `SILENT INSTALL OK` (или `SILENT INSTALL FAILED` / `ABORTED` с причинами и кодом 1).
 `/DELETEAPPDATA` тест не передаёт, чтобы удалятор не стёр папки `%APPDATA%\com.ironmemo.recorder` /
 `%LOCALAPPDATA%\com.ironmemo.recorder`, которые тест не создавал; в `%APPDATA%` тест не заглядывает.
+
+Хук установщика (D23): каждый запуск `setup.exe` и `uninstall.exe` тест делает с переменной
+`IRONMEMO_NSIS_HOOK_LOG=<папка работы>\nsis-hook-<шаг>.log`; хук дописывает туда строку на каждую проверку Restart
+Manager и строку с решением, тест переносит их в журнал (`hook trace +<мс> ms: ...`) и падает, если запуск не оставил
+ни строки (установщик собран без хука). Пока работает установщик или удалятор, тест сам Restart Manager не спрашивает:
+такой запрос на мгновение открывает exe в спрашивающем процессе, и хук увидел бы держателем сам тест. Ключ
+`-NoFreeExeWait` запускает удалятор сразу после остановки приложения, без ожидания свободного exe;
+`-ReinstallRightAfterStop` перед этим ещё раз запускает тот же `setup.exe /S` поверх установленной копии (так идёт
+обновление); `-StartDelayMs` сдвигает этот первый запуск на заданные миллисекунды, чтобы первая проверка хука пришлась
+на чтение exe службой. Строка `hook check` говорит по журналу, переждал ли хук процесс другой учётной записи
+(`the hook waited the reader out`), не понадобился ли он (`not exercised`) или что ещё видно в журнале. Ворота
+запускают тест без этих ключей.
 
 ## 4. CI: `.github/workflows/release-windows.yml`
 

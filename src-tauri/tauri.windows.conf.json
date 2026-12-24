@@ -14,7 +14,8 @@
           "Russian"
         ],
         "displayLanguageSelector": false,
-        "compression": "lzma"
+        "compression": "lzma",
+        "installerHooks": "../packaging/nsis/installer-hooks.nsh"
       },
       "wix": {
         "upgradeCode": "da8d0cc5-81fd-5381-bb63-bd07e8006e7b",

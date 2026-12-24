@@ -18,12 +18,26 @@
      WebView2 children have left the job; only if they linger, terminates that job (it contains only processes
      this test started).
   6. Closes its own handles to the app and waits until the Restart Manager reports no process using the installed exe
-     for ten checks in a row, 5 s (the Tauri uninstaller runs the same query and, in silent mode, aborts without removing
-     anything when it cannot close such a process); logs who used the exe. Then runs
-     "<InstallLocation>\uninstall.exe /S" in a Job Object (the NSIS uninstaller re-launches a copy of itself from TEMP
-     and exits at once; the job follows that copy), logs the exit code of every process of the job (the copy's code is
-     the real result: NSIS 0 done, 2 aborted by the script) and verifies that the install folder, the uninstall key,
-     the scheme key and the shortcuts are gone.
+     for ten checks in a row, 5 s (the stock Tauri uninstaller runs the same query and, in silent mode, aborts without
+     removing anything when it cannot close such a process; the installer hook packaging/nsis/installer-hooks.nsh now
+     waits out readers of other accounts itself, the test still waits so that its default run does not depend on that
+     hook); logs who used the exe. Then runs "<InstallLocation>\uninstall.exe /S" in a Job Object (the NSIS uninstaller
+     re-launches a copy of itself from TEMP and exits at once; the job follows that copy), logs the exit code and run
+     time of every process of the job (the copy's code is the real result: NSIS 0 done, 2 aborted by the script) and
+     verifies that the install folder, the uninstall key, the scheme key and the shortcuts are gone.
+     Installer hook (packaging/nsis/installer-hooks.nsh, decisions D22/D23): each setup and uninstaller run gets
+     IRONMEMO_NSIS_HOOK_LOG=<work folder>\nsis-hook-<step>.log, so the hook appends one line per Restart Manager check
+     and one with its decision; the test logs those lines and fails when a run left none (an installer built without
+     the hook). While a setup or uninstaller runs the test asks the Restart Manager nothing: such a query briefly opens
+     the exe in the process that asks, so the hook would see the test as a user of the exe.
+     Hook checks: with -NoFreeExeWait the uninstaller starts right after the app has stopped, without waiting for a free
+     exe (NSIS_HOOK_PREUNINSTALL). With -ReinstallRightAfterStop "<setup> /S" first runs again over the installed copy
+     right after the app has stopped (NSIS_HOOK_PREINSTALL, the path of an update) and must exit with 0. -StartDelayMs
+     delays that first run (milliseconds after the test closed the app's handles), to aim the hook's first check at the
+     moment a system service reads the exe. Each of these modes ends with a "hook check" line read from the trace
+     (Get-HookVerdict): "the hook waited the reader out" (a check found the exe used only by processes this account may
+     not close, a later check found it free, and the process exited with 0), "not exercised" (its first check found the
+     exe free) or what else the trace shows. The verdict line (SILENT INSTALL OK / FAILED) does not depend on it.
   7. Removes only what this test created and the uninstaller keeps by design (HKCU\Software\<publisher>\<productName>
      with the remembered install folder, %LOCALAPPDATA%\<identifier> if the app created it, the data and work folders).
   Prints SILENT INSTALL OK and exits 0 only when every step passed; otherwise prints SILENT INSTALL FAILED / ABORTED
@@ -32,13 +46,22 @@
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1 -NoFreeExeWait -StartDelayMs 300
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1 -ReinstallRightAfterStop
 #>
 [CmdletBinding()]
 param(
     [string]$Setup = '',
     [string]$DataDir = 'D:\CLAUDE PROJECT\Temp\ironmemo-win\silent-install-data',
     [int]$AliveSeconds = 10,
-    [int]$TimeoutSeconds = 180
+    [int]$TimeoutSeconds = 180,
+    [switch]$NoFreeExeWait,
+    [switch]$ReinstallRightAfterStop,
+    [ValidateRange(0, 10000)][int]$StartDelayMs = 0
 )
 
 Set-StrictMode -Version 3.0
@@ -147,6 +170,8 @@ namespace IronMemoPackagingTests
         private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder name, ref int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr process, out long creationTime, out long exitTime, out long kernelTime, out long userTime);
 
         private const int JobObjectBasicProcessIdList = 3;
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -158,9 +183,24 @@ namespace IronMemoPackagingTests
         private const int JobObjectExtendedLimitInformation = 9;
         private const uint WAIT_OBJECT_0 = 0;
 
+        /// One process seen inside the job by WaitForJobEmptyTracking (times in seconds; StartSeconds relative to StartFileTime).
+        public sealed class TrackedProcess
+        {
+            public string Image;
+            public int Pid;
+            public bool Exited;
+            public int ExitCode;
+            public double StartSeconds = double.NaN;
+            public double RunSeconds = double.NaN;
+        }
+
         private IntPtr job;
         private IntPtr process;
+        private readonly List<TrackedProcess> tracked = new List<TrackedProcess>();
         public int Id { get; private set; }
+        /// FILETIME (UTC) taken right before CreateProcess; TrackedProcess.StartSeconds counts from it.
+        public long StartFileTime { get; private set; }
+        public TrackedProcess[] Tracked { get { return tracked.ToArray(); } }
 
         private JobProcess() { }
 
@@ -181,6 +221,7 @@ namespace IronMemoPackagingTests
                 STARTUPINFO si = new STARTUPINFO();
                 si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
                 PROCESS_INFORMATION pi;
+                result.StartFileTime = DateTime.UtcNow.ToFileTimeUtc();
                 if (!CreateProcessW(executable, commandLine, IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED, IntPtr.Zero, workingDirectory, ref si, out pi))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess failed for " + executable);
                 result.process = pi.hProcess;
@@ -273,9 +314,10 @@ namespace IronMemoPackagingTests
         }
 
         /// Like WaitForJobEmpty, but opens every process that enters the job while it runs and, once the job is empty,
-        /// adds "image PID n exit code c" for each of them to the report. The NSIS uninstaller re-launches a copy of
-        /// itself from TEMP and exits with 0 at once, so only the copy's exit code tells whether it did its work
-        /// (NSIS: 0 = done, 1 = cancelled, 2 = aborted by the script).
+        /// adds "image PID n exit code c, started +s s, ran t s" for each of them to the report (and to Tracked). The NSIS
+        /// uninstaller re-launches a copy of itself from TEMP and exits with 0 at once, so only the copy's exit code tells
+        /// whether it did its work (NSIS: 0 = done, 1 = cancelled, 2 = aborted by the script); its run time includes any
+        /// wait of the installer hook.
         public bool WaitForJobEmptyTracking(int milliseconds, List<string> report)
         {
             Dictionary<int, IntPtr> handles = new Dictionary<int, IntPtr>();
@@ -302,14 +344,31 @@ namespace IronMemoPackagingTests
                     if (watch.ElapsedMilliseconds > milliseconds) break;
                     Thread.Sleep(10);
                 }
+                System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
                 foreach (int pid in order)
                 {
+                    TrackedProcess t = new TrackedProcess();
+                    t.Image = System.IO.Path.GetFileName(images[pid]);
+                    t.Pid = pid;
                     uint code;
                     string exit;
                     if (!GetExitCodeProcess(handles[pid], out code)) exit = "exit code unknown";
                     else if (code == STILL_ACTIVE && WaitForSingleObject(handles[pid], 0) != WAIT_OBJECT_0) exit = "still running";
-                    else exit = "exit code " + unchecked((int)code);
-                    report.Add(System.IO.Path.GetFileName(images[pid]) + " PID " + pid + " " + exit);
+                    else
+                    {
+                        t.Exited = true;
+                        t.ExitCode = unchecked((int)code);
+                        exit = "exit code " + t.ExitCode;
+                        long created, exited, kernelTime, userTime;
+                        if (GetProcessTimes(handles[pid], out created, out exited, out kernelTime, out userTime) && exited >= created)
+                        {
+                            t.StartSeconds = (created - StartFileTime) / 1e7;
+                            t.RunSeconds = (exited - created) / 1e7;
+                            exit += ", started +" + t.StartSeconds.ToString("0.00", inv) + " s, ran " + t.RunSeconds.ToString("0.00", inv) + " s";
+                        }
+                    }
+                    tracked.Add(t);
+                    report.Add(t.Image + " PID " + pid + " " + exit);
                 }
                 return empty;
             }
@@ -454,6 +513,70 @@ function Format-Seconds([datetime]$Since) {
     return [math]::Round(((Get-Date) - $Since).TotalSeconds, 1).ToString([System.Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Set-HookTrace([string]$Step) {
+    # Points IRONMEMO_NSIS_HOOK_LOG at a fresh file for the next setup or uninstaller run. A process copies the
+    # environment when it starts, so Reset-HookTrace right after the start keeps the variable away from the app.
+    $path = Join-Path $workDir "nsis-hook-$Step.log"
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    [Environment]::SetEnvironmentVariable('IRONMEMO_NSIS_HOOK_LOG', $path, 'Process')
+    return $path
+}
+
+function Reset-HookTrace { [Environment]::SetEnvironmentVariable('IRONMEMO_NSIS_HOOK_LOG', $script:savedHookTrace, 'Process') }
+
+function Read-HookTrace([string]$Path) {
+    # The trace of one run, one object per line: Ms = milliseconds since its first line, Text = the line after the tick.
+    $entries = @()
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $entries }
+    $first = $null
+    foreach ($line in @(Get-Content -LiteralPath $Path)) {
+        if ($line -notmatch '^(\d+) (.+)$') { continue }
+        $tick = [long]$Matches[1]
+        if ($null -eq $first) { $first = $tick }
+        $entries += [pscustomobject]@{ Ms = $tick - $first; Text = $Matches[2] }
+    }
+    return $entries
+}
+
+function Write-HookTrace([string]$Step, $Entries) {
+    $all = @($Entries)
+    if ($all.Count -eq 0) { Write-Step ('{0,-12}: hook trace: no line (the hook did not run; is packaging/nsis/installer-hooks.nsh in this installer?)' -f $Step); return }
+    foreach ($e in $all) { Write-Step ('{0,-12}: hook trace +{1} ms: {2}' -f $Step, $e.Ms, $e.Text) }
+}
+
+function Get-HookVerdict($Entries, $Decider) {
+    # Reads one hook check from the trace of one run. $Decider is the process whose exit code is the result: the
+    # uninstaller copy Un.exe, or the setup run over the installed copy. "The hook waited the reader out": a check found
+    # the exe used only by processes this account may not close (RmGetList 0, users > 0, reboot reasons exactly 1), a
+    # later check found it free, the hook let the stock check run and the process exited with 0; the stock check alone
+    # aborts in that state (D22). "Not exercised": the first check found the exe free, or there was no exe.
+    $all = @($Entries)
+    if ($all.Count -eq 0) { return 'no trace, the hook did not run' }
+    $name = 'the process'
+    $exit = 'exit code unknown'
+    $ok = $false
+    if ($null -ne $Decider) {
+        $name = $Decider.Image
+        if ($Decider.Exited) { $exit = "exit code $($Decider.ExitCode)"; $ok = ($Decider.ExitCode -eq 0) }
+    }
+    if (@($all | Where-Object { $_.Text -like '* does not exist, nothing to wait for' }).Count -gt 0) { return "not exercised, the exe did not exist ($name $exit)" }
+    $readers = @($all | Where-Object { $_.Text -match ' check \d+: RmGetList 0, users [1-9]\d*, reboot reasons 1(,|$)' })
+    $done = @($all | Where-Object { $_.Text -match ' done after \d+ pauses: ' }) | Select-Object -Last 1
+    if ($null -eq $done) { return "the trace has no decision line ($name $exit)" }
+    [void]($done.Text -match ' done after (\d+) pauses: (.+)$')
+    $pauses = [int]$Matches[1]
+    $decision = $Matches[2]
+    if ($readers.Count -gt 0 -and $decision -like 'free*') {
+        $who = '?'
+        if ($readers[0].Text -match 'first user (.+)$') { $who = $Matches[1] }
+        $facts = 'waited {0} ms ({1} pauses) while {2} used the exe, then it was free; {3} {4}' -f $done.Ms, $pauses, $who, $name, $exit
+        if ($ok) { return "the hook waited the reader out: $facts" }
+        return "the hook waited, but the run failed: $facts"
+    }
+    if ($pauses -eq 0 -and $decision -like 'free*') { return "not exercised, the exe was free at the hook's first check ($name $exit)" }
+    return "the hook left it to the stock check: $decision, after $pauses pauses ($name $exit)"
+}
+
 function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
@@ -471,6 +594,7 @@ $app = $null
 $uninstaller = $null
 $installDirToCheck = $null
 $savedEnv = @{}
+$script:savedHookTrace = [Environment]::GetEnvironmentVariable('IRONMEMO_NSIS_HOOK_LOG', 'Process')
 $startedAt = Get-Date
 # Assigned in the try block; initialised here so the cleanup can run under StrictMode after an early failure.
 $before = @{ manuKey = $true; appLocalData = $true }
@@ -484,6 +608,12 @@ $desktopLnk = $null
 $startLnk = $null
 $appLocalData = $null
 $productName = $null
+$reinstallCode = $null
+$reinstallVerdict = $null
+$uninstallVerdict = $null
+$installTrace = $null
+$reinstallTrace = $null
+$uninstallTrace = $null
 
 try {
     $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -559,12 +689,16 @@ try {
 
     # ---- install ----
     $t0 = Get-Date
-    $installer = [IronMemoPackagingTests.JobProcess]::Start($Setup, '/S', $workDir)
+    $installTrace = Set-HookTrace 'install'
+    try { $installer = [IronMemoPackagingTests.JobProcess]::Start($Setup, '/S', $workDir) } finally { Reset-HookTrace }
     Write-Step "install     : started '$($setupItem.Name) /S' as PID $($installer.Id) in a job object"
     if (-not $installer.WaitForJobEmpty($TimeoutSeconds * 1000)) { throw "installer still running after $TimeoutSeconds s" }
     $installCode = $installer.ExitCode
     Write-Step "install     : exit code $installCode after $(Format-Seconds $t0) s"
     $installDirToCheck = $installDir
+    $installHook = @(Read-HookTrace $installTrace)
+    Write-HookTrace 'install' $installHook
+    if ($installHook.Count -eq 0) { $failures.Add('the installer left no hook trace (NSIS_HOOK_PREINSTALL did not run: packaging/nsis/installer-hooks.nsh missing from this build?)') }
     if ($installCode -ne 0) { throw "installer exit code $installCode" }
 
     if (-not (Test-Path -LiteralPath $uninstKey)) { throw "uninstall key missing after install: $uninstKey" }
@@ -619,32 +753,69 @@ try {
         Write-Step 'stop        : no child process of the app left'
     }
 
-    # ---- the installed exe must be free before the uninstaller runs ----
-    # The Tauri uninstaller asks the Restart Manager which processes use the exe and, in silent mode, aborts without
-    # removing anything when it cannot close one of them (process.nsh, CheckIfAppIsRunning). Record who uses it, close
-    # this test's own handles (nothing holds a handle to a closed app in real use), then wait until the exe has been
-    # free for ten checks in a row (5 s; people uninstall long after they closed the app).
+    # ---- the installed exe must be free before the uninstaller runs (unless -NoFreeExeWait) ----
+    # The stock Tauri uninstaller asks the Restart Manager which processes use the exe and, in silent mode, aborts
+    # without removing anything when it cannot close one of them (process.nsh, CheckIfAppIsRunning). Record who uses it,
+    # close this test's own handles (nothing holds a handle to a closed app in real use), then wait until the exe has
+    # been free for ten checks in a row (5 s; people uninstall long after they closed the app).
     $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
     if ($held.Count -gt 0) { Write-Step ("in use      : while the test still holds the app's handles: {0} (reboot reasons 0x{1:X})" -f ($held -join '; '), [IronMemoPackagingTests.FileUsers]::LastRebootReasons) }
     $app.Dispose(); $app = $null
     $installer.Dispose(); $installer = $null
     $t2 = Get-Date
-    $seen = [ordered]@{}
-    $quiet = 0
-    while ($quiet -lt 10) {
-        $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
-        if ($held.Count -eq 0) { $quiet++ } else { $quiet = 0; foreach ($h in $held) { $seen[$h] = [IronMemoPackagingTests.FileUsers]::LastRebootReasons } }
-        if ($quiet -lt 10) {
-            if (((Get-Date) - $t2).TotalSeconds -gt 60) { throw ("the installed exe is still in use after 60 s: {0}" -f ($held -join '; ')) }
-            Start-Sleep -Milliseconds 500
-        }
+    if ($StartDelayMs -gt 0 -and ($NoFreeExeWait -or $ReinstallRightAfterStop)) {
+        Start-Sleep -Milliseconds $StartDelayMs
+        Write-Step "in use      : waited $StartDelayMs ms (-StartDelayMs) before the next setup or uninstaller run"
     }
-    if ($seen.Count -gt 0) { Write-Step ("in use      : after closing the test's handles: {0}; free for 5 s after {1} s" -f (@($seen.Keys | ForEach-Object { '{0} (reboot reasons 0x{1:X})' -f $_, $seen[$_] }) -join '; '), (Format-Seconds $t2)) }
-    else { Write-Step "in use      : no process uses the installed exe (Restart Manager, 10 checks in $(Format-Seconds $t2) s)" }
+    if ($ReinstallRightAfterStop) {
+        # Hook check for Section Install (NSIS_HOOK_PREINSTALL; an update or reinstall over the installed copy): run the
+        # same setup again right after the app has stopped; its hook trace shows whether a process of another account
+        # used the exe at the hook's check (the state in which the stock check alone aborts the installer).
+        $t3 = Get-Date
+        $reinstaller = $null
+        try {
+            $reinstallTrace = Set-HookTrace 'reinstall'
+            try { $reinstaller = [IronMemoPackagingTests.JobProcess]::Start($Setup, '/S', $workDir) } finally { Reset-HookTrace }
+            Write-Step "reinstall   : started '$($setupItem.Name) /S' over the installed copy as PID $($reinstaller.Id) in a job object"
+            $reinstallStages = New-Object 'System.Collections.Generic.List[string]'
+            if (-not $reinstaller.WaitForJobEmptyTracking($TimeoutSeconds * 1000, $reinstallStages)) { throw "reinstaller still running after $TimeoutSeconds s" }
+            $reinstallCode = $reinstaller.ExitCode
+            Write-Step "reinstall   : exit code $reinstallCode, job empty after $(Format-Seconds $t3) s"
+            foreach ($stage in $reinstallStages) { Write-Step "reinstall   : process $stage" }
+            $reinstallHook = @(Read-HookTrace $reinstallTrace)
+            Write-HookTrace 'reinstall' $reinstallHook
+            if ($reinstallHook.Count -eq 0) { $failures.Add('the setup run over the installed copy left no hook trace') }
+            $reinstallVerdict = Get-HookVerdict $reinstallHook ($reinstaller.Tracked | Select-Object -First 1)
+        } finally {
+            if ($null -ne $reinstaller) { $reinstaller.Dispose() }
+        }
+        if ($reinstallCode -ne 0) { $failures.Add("reinstaller exit code $reinstallCode (NSIS: 2 = aborted by the script)") }
+        if (-not (Test-Path -LiteralPath $installedExe)) { throw "installed exe missing after the reinstall: $installedExe" }
+        $t2 = Get-Date
+    }
+    if ($NoFreeExeWait) {
+        # Hook check for Section Uninstall (NSIS_HOOK_PREUNINSTALL): no wait for a free exe; the uninstaller starts right
+        # away and its hook trace shows what the hook found (see the uninstall step).
+        Write-Step "in use      : free-exe wait skipped (-NoFreeExeWait); the uninstaller starts $(Format-Seconds $t2) s after the test closed its handles"
+    } else {
+        $seen = [ordered]@{}
+        $quiet = 0
+        while ($quiet -lt 10) {
+            $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
+            if ($held.Count -eq 0) { $quiet++ } else { $quiet = 0; foreach ($h in $held) { $seen[$h] = [IronMemoPackagingTests.FileUsers]::LastRebootReasons } }
+            if ($quiet -lt 10) {
+                if (((Get-Date) - $t2).TotalSeconds -gt 60) { throw ("the installed exe is still in use after 60 s: {0}" -f ($held -join '; ')) }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        if ($seen.Count -gt 0) { Write-Step ("in use      : after closing the test's handles: {0}; free for 5 s after {1} s" -f (@($seen.Keys | ForEach-Object { '{0} (reboot reasons 0x{1:X})' -f $_, $seen[$_] }) -join '; '), (Format-Seconds $t2)) }
+        else { Write-Step "in use      : no process uses the installed exe (Restart Manager, 10 checks in $(Format-Seconds $t2) s)" }
+    }
 
     # ---- silent uninstall ----
     $t1 = Get-Date
-    $uninstaller = [IronMemoPackagingTests.JobProcess]::Start($uninstallExe, '/S', $workDir)
+    $uninstallTrace = Set-HookTrace 'uninstall'
+    try { $uninstaller = [IronMemoPackagingTests.JobProcess]::Start($uninstallExe, '/S', $workDir) } finally { Reset-HookTrace }
     Write-Step "uninstall   : started 'uninstall.exe /S' as PID $($uninstaller.Id) in a job object"
     $stages = New-Object 'System.Collections.Generic.List[string]'
     if (-not $uninstaller.WaitForJobEmptyTracking($TimeoutSeconds * 1000, $stages)) { throw "uninstaller still running after $TimeoutSeconds s" }
@@ -652,8 +823,12 @@ try {
     if ($uninstaller.ExitCode -ne 0) { $failures.Add("uninstaller exit code $($uninstaller.ExitCode)") }
     foreach ($stage in $stages) {
         Write-Step "uninstall   : process $stage"
-        if ($stage -notmatch ' exit code 0$') { $failures.Add("uninstaller process $stage (NSIS exit codes: 0 done, 1 cancelled, 2 aborted by the script)") }
+        if ($stage -notmatch ' exit code 0(,|$)') { $failures.Add("uninstaller process $stage (NSIS exit codes: 0 done, 1 cancelled, 2 aborted by the script)") }
     }
+    $uninstallHook = @(Read-HookTrace $uninstallTrace)
+    Write-HookTrace 'uninstall' $uninstallHook
+    if ($uninstallHook.Count -eq 0) { $failures.Add('the uninstaller left no hook trace (NSIS_HOOK_PREUNINSTALL did not run: packaging/nsis/installer-hooks.nsh missing from this build?)') }
+    if ($NoFreeExeWait) { $uninstallVerdict = Get-HookVerdict $uninstallHook (@($uninstaller.Tracked | Where-Object { $_.Image -ieq 'Un.exe' }) | Select-Object -Last 1) }
 
     $dirGone = Wait-Until { -not (Test-Path -LiteralPath $installDirToCheck) } 15
     if ($dirGone) { Write-Step "verify      : install folder removed ($installDirToCheck)" } else { $failures.Add("install folder still exists after uninstall: $installDirToCheck") }
@@ -666,6 +841,8 @@ try {
         $held = @([IronMemoPackagingTests.FileUsers]::Describe($installedExe))
         Write-Step ("in use      : after the uninstaller: {0}" -f $(if ($held.Count -gt 0) { $held -join '; ' } else { 'no process (Restart Manager)' }))
     }
+    if ($ReinstallRightAfterStop) { Write-Step "hook check  : install hook ('$($setupItem.Name) /S' over the installed copy): $reinstallVerdict" }
+    if ($NoFreeExeWait) { Write-Step "hook check  : uninstall hook ('uninstall.exe /S'): $uninstallVerdict" }
 } catch {
     $failures.Add($_.Exception.Message)
     Write-Step ('error       : {0} (script line {1})' -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber)
@@ -717,6 +894,7 @@ try {
     }
     foreach ($jp in @($app, $installer, $uninstaller)) { if ($null -ne $jp) { $jp.Dispose() } }
     foreach ($name in @('TEMP', 'TMP')) { if ($savedEnv.ContainsKey($name)) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') } }
+    Reset-HookTrace
     foreach ($dir in @($workDir, $DataDir)) {
         if ($dir -and $created.ContainsKey($dir)) { if (-not (Remove-OwnedFolder $dir 'test folder')) { $failures.Add("could not remove test folder $dir") } }
     }
