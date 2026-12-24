@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod speech;
+
 use audio_pipeline::{AppEvent, EngineConfig, EventSink};
 
 /// Recording bitrate the shell uses (decision D19: 64 kbit/s keeps the two channels apart).

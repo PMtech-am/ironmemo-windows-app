@@ -2053,8 +2053,10 @@ version = "0.1.0"
 dependencies = [
  "audio-pipeline",
  "capture-win",
+ "hound",
  "realfft",
  "tempfile",
+ "wasapi",
 ]
 
 [[package]]

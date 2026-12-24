@@ -19,6 +19,7 @@ use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::{
     AudioPlatform, EventSink, Outbox, Recorder, RecordingState, CHANNEL_MIC, CHANNEL_REMOTE, PIPELINE_SAMPLE_RATE,
 };
+use ironmemo_e2e::speech::{best_cyclic_correlation, load_wav_mono, rms_envelope, speech_fixture};
 use ironmemo_e2e::{engine_config, outbox_path, StderrSink};
 use realfft::RealFftPlanner;
 
@@ -85,19 +86,42 @@ fn log_file(dir: &Path, name: &str) -> Stdio {
     Stdio::from(std::fs::File::create(dir.join(name)).expect("create a child log file"))
 }
 
-/// Start the tone helper and wait until it reports that it plays.
-fn spawn_tone(secs: u32, dir: &Path) -> (Reaped, Receiver<String>) {
+/// Start the player helper with `args` and wait until it reports that it plays.
+fn spawn_player(args: &[&str], dir: &Path) -> (Reaped, Receiver<String>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_e2e-tone"))
-        .args(["--secs", &secs.to_string(), "--freq", "1000", "--amp", "0.1"])
+        .args(args)
         .stdout(Stdio::piped())
-        .stderr(log_file(dir, "tone-stderr.log"))
+        .stderr(log_file(dir, "player-stderr.log"))
         .spawn()
         .expect("spawn e2e-tone");
-    let rx = lines_of(child.stdout.take().expect("tone stdout"));
-    let tone = Reaped(Some(child));
+    let rx = lines_of(child.stdout.take().expect("player stdout"));
+    let player = Reaped(Some(child));
     wait_for(&rx, "PLAYING", Duration::from_secs(15));
     std::thread::sleep(Duration::from_millis(500));
-    (tone, rx)
+    (player, rx)
+}
+
+/// Start the tone helper: 1 kHz at amplitude 0.1 (TEST.md).
+fn spawn_tone(secs: u32, dir: &Path) -> (Reaped, Receiver<String>) {
+    spawn_player(&["--secs", &secs.to_string(), "--freq", "1000", "--amp", "0.1"], dir)
+}
+
+/// Record `pid` for `seconds` through the helper recorder (clean stop); returns the recording id and its duration.
+fn record_for(dir: &Path, pid: u32, seconds: u32) -> (String, u64) {
+    let out = Command::new(env!("CARGO_BIN_EXE_e2e-recorder"))
+        .arg("--data-dir")
+        .arg(dir)
+        .args(["--pid", &pid.to_string(), "--seconds", &seconds.to_string()])
+        .output()
+        .expect("run e2e-recorder");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "e2e-recorder failed: {stdout}");
+    let stopped = stdout.lines().find(|l| l.starts_with("STOPPED ")).expect("STOPPED line");
+    let parts: Vec<&str> = stopped.split_whitespace().collect();
+    let id = parts.get(1).expect("recording id").to_string();
+    let duration_ms: u64 = parts.get(2).expect("duration").parse().expect("duration is a number");
+    (id, duration_ms)
 }
 
 struct ChannelStats {
@@ -147,20 +171,8 @@ fn open_outbox(dir: &Path) -> SqliteOutbox {
 fn e2e_real_capture_records_child_tone_in_right_channel() {
     let dir = data_dir("graceful-");
     let (tone, _tone_lines) = spawn_tone(30, dir.path());
-    let out = Command::new(env!("CARGO_BIN_EXE_e2e-recorder"))
-        .arg("--data-dir")
-        .arg(dir.path())
-        .args(["--pid", &tone.id().to_string(), "--seconds", "12"])
-        .output()
-        .expect("run e2e-recorder");
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "e2e-recorder failed: {stdout}");
+    let (id, duration_ms) = record_for(dir.path(), tone.id(), 12);
     drop(tone);
-    let stopped = stdout.lines().find(|l| l.starts_with("STOPPED ")).expect("STOPPED line");
-    let parts: Vec<&str> = stopped.split_whitespace().collect();
-    let id = parts.get(1).expect("recording id").to_string();
-    let duration_ms: u64 = parts.get(2).expect("duration").parse().expect("duration is a number");
     assert!((11_000..=13_500).contains(&duration_ms), "duration {duration_ms} ms for a 12 s recording");
 
     let outbox = open_outbox(dir.path());
@@ -174,11 +186,12 @@ fn e2e_real_capture_records_child_tone_in_right_channel() {
     let remote = analyze(&pcm, CHANNEL_REMOTE, 1.0);
     let mic = analyze(&pcm, CHANNEL_MIC, 1.0);
     eprintln!(
-        "decoded {} ms; remote rms {:.5} peak {:.2} Hz; mic rms {:.6}",
+        "decoded {} ms; remote rms {:.5} peak {:.2} Hz; mic rms {:.6}; VAD speech {:?} ms (a pure tone)",
         decoded_ms(&pcm),
         remote.rms,
         remote.peak_hz,
-        mic.rms
+        mic.rms,
+        info.speech_ms
     );
     assert!(remote.rms > 0.01, "remote channel rms {:.6} is not above 0.01", remote.rms);
     assert!((remote.peak_hz - 1000.0).abs() <= 2.0, "remote peak {:.2} Hz is not 1000 +- 2 Hz", remote.peak_hz);
@@ -232,4 +245,41 @@ fn e2e_real_capture_crash_recovery_loses_at_most_5s() {
     eprintln!("recovered remote rms {:.5} peak {:.2} Hz", remote.rms, remote.peak_hz);
     assert!(remote.rms > 0.01, "recovered remote channel rms {:.6} is not above 0.01", remote.rms);
     assert!((remote.peak_hz - 1000.0).abs() <= 2.0, "recovered remote peak {:.2} Hz", remote.peak_hz);
+}
+
+#[test]
+#[ignore = "plays a synthetic speech clip through this PC's speakers and records it through real WASAPI process loopback"]
+fn e2e_real_capture_records_child_speech_and_detects_it() {
+    let dir = data_dir("speech-");
+    let fixture = speech_fixture();
+    let fixture_arg = fixture.to_str().expect("the fixture path is UTF-8").to_string();
+    let (player, _player_lines) = spawn_player(&["--secs", "30", "--wav", &fixture_arg, "--amp", "0.3"], dir.path());
+    let (id, duration_ms) = record_for(dir.path(), player.id(), 12);
+    drop(player);
+    assert!((11_000..=13_500).contains(&duration_ms), "duration {duration_ms} ms for a 12 s recording");
+
+    let outbox = open_outbox(dir.path());
+    let info = outbox.get_recording(&id).expect("query the recording").expect("recording row exists");
+    let speech_ms = info.speech_ms.expect("VAD is on, so the recording carries a speech map");
+    let pcm = decode_recording(&outbox, &id).expect("decode the recording");
+    let rate = PIPELINE_SAMPLE_RATE as usize;
+    let remote: Vec<f32> = pcm.iter().skip(CHANNEL_REMOTE).step_by(2).copied().collect();
+    assert!(remote.len() > 3 * rate, "recording too short: {} frames", remote.len());
+    let body = &remote[rate..remote.len() - rate / 2];
+    let remote_rms = (body.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / body.len() as f64).sqrt();
+    // The clip loops without gaps, so the captured 20 ms RMS envelope must match the clip's envelope at one lag.
+    let (clip, clip_rate) = load_wav_mono(&fixture).expect("load the clip");
+    let reference = rms_envelope(&clip, (clip_rate / 50) as usize);
+    let (correlation, lag) = best_cyclic_correlation(&rms_envelope(body, rate / 50), &reference);
+    let mic = analyze(&pcm, CHANNEL_MIC, 1.0);
+    eprintln!(
+        "decoded {} ms; VAD speech {speech_ms} ms; remote rms {remote_rms:.5}; envelope correlation {correlation:.3} at lag {} ms; mic rms {:.6}",
+        decoded_ms(&pcm),
+        lag * 20,
+        mic.rms
+    );
+    assert!(remote_rms > 0.005, "remote channel rms {remote_rms:.6} is not above 0.005");
+    assert!(correlation >= 0.7, "the remote channel does not follow the played clip (envelope correlation {correlation:.3})");
+    assert!(speech_ms >= 6_000, "the engine VAD found only {speech_ms} ms of speech in 12 s of looped speech");
+    assert!(mic.rms < 1e-3, "microphone was not recorded, yet the left channel has rms {:.6}", mic.rms);
 }

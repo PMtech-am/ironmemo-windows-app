@@ -9,9 +9,11 @@ publish.workspace = true
 
 [dependencies]
 audio-pipeline = { workspace = true }
+hound = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 capture-win = { workspace = true }
+wasapi = { workspace = true }
 
 [dev-dependencies]
 realfft = { workspace = true }
