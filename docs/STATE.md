@@ -1,8 +1,24 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 15:56 local (UTC-05:00).
+Updated: 2026-12-24 17:35 local (UTC-05:00).
 
 ## Last finished stage
+Backend review round, 2026-12-24 16:40-17:35 (the founder sent https://gitlab.com/groups/krokit-ai-notetaker: study
+the backend architecture, compare it with how the app signs in and uploads, fix, push). Read: iron-note-backend main
+(recordings DTOs and views, the workspaces and auth mounts, the A2 OAuth work order), the public stapel packages on
+GitHub (stapel-workspaces 740ea53, stapel-auth 1889857, stapel-recordings and stapel-core main), live GETs without
+credentials at 17:26. Decisions D36-D41 (QUESTIONS.md), report docs/10-backend-review.md (Russian), PROTOCOL.md
+section 1 updated, open question 13 (how the app signs in). Client fixed in
+crates/audio-pipeline/src/impls/ironmemo.rs: workspace_id from GET /workspaces/api/v1/, the create body per
+RecordingCreateRequest with X-IronMemo-Client and Idempotency-Key, fingerprint v1, the duplicate 409 counts as
+uploaded, stapel error bodies, the expired session, profile /auth/api/v1/me/, entitlement ?duration_seconds=3600;
+the free-minutes text in ui/src/i18n. Verified (logs in D:\CLAUDE PROJECT\Temp\ironmemo-win\backend-review-*.log):
+workspace 203 passed / 0 failed / 14 ignored over 22 targets (17:28); clippy -D warnings clean (17:28); FREEZE
+VERIFIED, IPC 31 commands / 31 handlers, OS-AGNOSTIC, NO KILL BY NAME, NO PLACEHOLDERS, NO TOKEN LOGGING, NO
+TRACKERS, NO SECRETS FOUND (17:29); UI typecheck and UI CLICKTHROUGH OK, 20 shots (17:29). Not verified: a real
+upload to production (the app cannot sign in yet, open question 13). The installers in artifacts/ are still the
+15:17 build of 295ff03 and do not contain D36-D41 (rebuild before a release). Root ledger re-run: next action 1.
+
 Audio + different-PC review round, 2026-12-24 14:00-15:30 (the founder asked: does recording work and how is its
 logic built, is the app adaptive to different PCs, debug and fix, then push). Decisions D24-D35 and open questions
 8-12 in QUESTIONS.md, report docs/09-audio-review.md (Russian). Verified on the final code (logs in
@@ -52,7 +68,8 @@ D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 
 data folder) -> f6cf695 (final docs) -> ae69d37 (founder steps: how to record F1-F3 for R6) -> c6bb4b2 (GitHub origin noted) -> 255c031 (D23 NSIS
 installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca789a7
 (elevated MSI test helpers fix) -> e2a1484 (root 7/7 in STATE and FINAL-REPORT) -> 295ff03 (audio round D24-D35)
--> root 7/7 of the audio round in STATE and FINAL-REPORT (this commit). After the third root run the folder was absent: the gates leave no trace in
+-> 792f80a (root 7/7 of the audio round in STATE and FINAL-REPORT)
+-> backend review D36-D41 (this commit). After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (private, account PMtech-am), created
 2026-12-24 at the founder's request; all five branches were pushed. After each commit on main,
 push it and compare `git rev-parse main` with `git ls-remote origin refs/heads/main`. The GitHub default branch was
@@ -73,14 +90,17 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 | GATES.md (root) | ALL MET 7/7 (2026-12-24 15:34-15:54 on 295ff03; before: 12:27-12:48 on ca789a7; R6 reads node-1.5 with --status only) |
 
 ## Next action
-1. No driver work is pending: every gate is met (root 7/7, 2026-12-24 15:54, on 295ff03). main is pushed after
-   each commit (Git section).
-2. Founder decisions in QUESTIONS.md (open questions 1-12; 7: the local hook is done (D23), the report to the Tauri
-   project is outward-facing and needs the founder's OK; 8: the GitLab project link; 9: Kaspersky flagged cargo.exe;
-   10: microphone-settings button needs a frozen-contract change; 11: resampler at 96/192 kHz; 12: both devices lost).
-3. Founder steps 4-9 of docs/FINAL-REPORT.md section 6 (9: the GitLab link): publisher name, Partner Center and code signing, the GitHub
-   environment release-windows with the signing secrets, the backend's public OAuth client (Viktor), five minutes of
-   live calls (docs/manual-test-checklist.md).
+1. Driver: run the root ledger on the backend-review commit through
+   D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs, record the result here and in FINAL-REPORT, push main
+   (the previous run, 15:34-15:54 on 295ff03, was ALL MET 7/7).
+2. Founder decisions in QUESTIONS.md (open questions 1-13; 7: the local hook is done (D23), the report to the Tauri
+   project is outward-facing and needs the founder's OK; 8: done (backend review); 9: Kaspersky flagged cargo.exe;
+   10: microphone-settings button needs a frozen-contract change; 11: resampler at 96/192 kHz; 12: both devices lost;
+   13: how the app signs in - QR login_request now or the OAuth server (A2) later, docs/10 section 4).
+3. Founder steps 4-8 of docs/FINAL-REPORT.md section 6: publisher name, Partner Center and code signing, the GitHub
+   environment release-windows with the signing secrets, the sign-in decision with Viktor (open question 13), five
+   minutes of live calls (docs/manual-test-checklist.md). Before a release: rebuild the installers (artifacts/
+   predate D36-D41) and update docs/08.
 4. After any later change to code or installers: re-run the affected leaf, then the root ledger through
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a mismatch).
 
@@ -90,7 +110,7 @@ founder); D19 64 kbit/s; D20 MSI checked by administrative image + payload launc
 MSI install -> founder; D21 WebView2 switches on every window; D22 silent-install test waits for a free exe and
 judges Un.exe; D23 NSIS installer hook waits up to 10 s for other-account readers of the exe before the stock Tauri
 check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio round (QUESTIONS.md,
-docs/09-audio-review.md).
+docs/09-audio-review.md); D36-D41 backend review (QUESTIONS.md, docs/10-backend-review.md).
 
 ## Key facts
 - ureq 3.6: TlsProvider::NativeTls + RootCerts::PlatformVerifier (Rustls not compiled in).
@@ -123,9 +143,13 @@ docs/09-audio-review.md).
 - Kaspersky flagged C:\Users\user\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe
   (PDM:Trojan.Win32.Generic.nblk, behaviour-based) on 2026-12-24; nothing was pressed (open question 9).
 - In Git Bash verify-doc with a "/compact" token needs MSYS_NO_PATHCONV=1 (else the token becomes a path).
+- Backend (docs/10): errors come as stapel {localizable_error, error, params}; workspaces at /workspaces/api/v1/,
+  profile /auth/api/v1/me/, recordings at /recordings/api/. GitLab is readable only through the shared
+  playwright-extension Chrome, which other sessions drive (do not switch their tabs); the stapel framework is public
+  on GitHub (usestapel/*). ironmemo.rs and tests/upload.rs are stored with CRLF.
 
 ## Open bugs
-none known on main (workspace 197 tests green, clippy clean). Not changed in the audio round (open questions
+none known on main (workspace 203 tests green, clippy clean). Not changed in the audio round (open questions
 11-12): the resampler has no anti-aliasing filter for 96/192 kHz outputs; if microphone and output vanish together
 and neither returns, the timeline waits (gaps over 120 s are cut). Residual risk after D23 (open question 7): a reader of
 the exe that holds it longer than 10 s, or appears in the milliseconds between the hook's last check and the stock

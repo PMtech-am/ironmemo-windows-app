@@ -15,11 +15,15 @@
 `audio-check-hw-final-claude.log`, `e2e-real-capture-audio-round-claude.log` в той же папке). Память (раздел 6) и сеть
 (раздел 7) — ночные замеры.
 
+Перепроверка после сверки с бэкендом (2026-12-24, 17:28–17:30; решения D36–D41, отчёт `docs/10-backend-review.md`):
+строка workspace в разделе 1 и раздел 2 обновлены по журналу `backend-review-tests.log` в той же папке;
+аппаратные прогоны (WASAPI, E2E) не повторялись — правки не касаются захвата звука.
+
 ## 1. Итог
 
 | Проверка | Команда | Результат |
 |---|---|---|
-| Все тесты workspace | `cargo test --workspace --locked` | **197 passed, 0 failed**, 14 ignored (это аппаратные тесты, они идут отдельными прогонами ниже) |
+| Все тесты workspace | `cargo test --workspace --locked` | **203 passed, 0 failed**, 14 ignored (это аппаратные тесты, они идут отдельными прогонами ниже) |
 | WASAPI на железе этого ПК | `cargo test -p capture-win --locked --test wasapi -- --ignored --test-threads=1` | **11 из 11 ok** (15:24); `device_loopback_captures_tone` при выключенном выводе честно печатает `SKIPPED` (D18); со включённым звуком он прошёл у основателя (node-1.5:F1) и в прогоне 15:01: rms 0,05106, пик 1000,01 Гц |
 | Реальный захват через движок (E2E) | `cargo test -p ironmemo-e2e --locked -- --ignored --test-threads=1` | **3 из 3** (15:20): тон 1000 Гц в правом канале, речь и VAD, crash-тест с потерей 0 мс (ночью — 1 000 мс) |
 | Crash-тест движка (синтетический источник) | тест `harness_crash_recovery_loses_at_most_5s` в `audio-pipeline` | ok (порог потерь 5 000 мс) |
@@ -29,25 +33,25 @@
 
 ## 2. cargo test по крейтам
 
-Вывод `cargo test --workspace --locked` (прогон 2026-12-24 15:30), разобранный скриптом (числа не набирались руками):
+Вывод `cargo test --workspace --locked` (прогон 2026-12-24 17:28), разобранный скриптом (числа не набирались руками):
 
 | Крейт (бинарник) | Цель | Passed | Failed | Ignored |
 |---|---|---|---|---|
-| audio_pipeline | unittests `src\lib.rs` | 37 | 0 | 0 |
+| audio_pipeline | unittests `src\lib.rs` | 40 | 0 | 0 |
 | audio_pipeline | `tests\engine.rs` | 17 | 0 | 0 |
 | audio_pipeline | `tests\export.rs` | 3 | 0 | 0 |
 | audio_pipeline | `tests\harness.rs` (crash-тест) | 1 | 0 | 0 |
 | audio_pipeline | `tests\outbox.rs` | 2 | 0 | 0 |
 | audio_pipeline | `tests\resample.rs` | 1 | 0 | 0 |
 | audio_pipeline | `tests\segment.rs` | 2 | 0 | 0 |
-| audio_pipeline | `tests\upload.rs` (локальный мок-сервер на 127.0.0.1) | 5 | 0 | 0 |
+| audio_pipeline | `tests\upload.rs` (локальный мок-сервер на 127.0.0.1) | 8 | 0 | 0 |
 | capture_win | unittests `src\lib.rs` | 60 | 0 | 0 |
 | capture_win | `tests\wasapi.rs` (железо, раздел 3) | 0 | 0 | 11 |
 | ironmemo_e2e | unittests `src\lib.rs` | 6 | 0 | 0 |
 | ironmemo_e2e | `tests\real_capture.rs` (железо, раздел 4) | 0 | 0 | 3 |
 | ironmemo_recorder_lib (оболочка Tauri) | unittests `src\lib.rs` | 63 | 0 | 0 |
 | бинарники `im-harness`, `tone-player`, `e2e-recorder`, `e2e-tone`, `ironmemo-recorder`; doc-tests | — | 0 | 0 | 0 |
-| **Итого, 22 цели** | | **197** | **0** | **14** |
+| **Итого, 22 цели** | | **203** | **0** | **14** |
 
 14 ignored — это не пропуски, а аппаратные тесты: они требуют звуковой подсистемы и запускаются явно с
 `--ignored --test-threads=1` (разделы 3 и 4). В оболочке 63 теста: 61 после интеграции, тест ключей WebView2
