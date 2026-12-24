@@ -40,7 +40,21 @@ param(
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
-function Write-Step([string]$Text) { Write-Host "[silent-install] $Text" }
+# Every line also goes to <parent of -DataDir>\silent-install-last.log (overwritten per run), so a run under a harness
+# that shortens console output (a CI log view, a gate runner) can still be diagnosed afterwards.
+$script:StepLog = $null
+function Write-Final([string]$Text) {
+    Write-Host $Text
+    if ($script:StepLog) { Add-Content -LiteralPath $script:StepLog -Value $Text -Encoding UTF8 -ErrorAction SilentlyContinue }
+}
+function Write-Step([string]$Text) { Write-Final "[silent-install] $Text" }
+try {
+    $logParent = Split-Path -Parent ([System.IO.Path]::GetFullPath($DataDir).TrimEnd('\'))
+    if ($logParent -and (Test-Path -LiteralPath $logParent -PathType Container)) {
+        $script:StepLog = Join-Path $logParent 'silent-install-last.log'
+        Set-Content -LiteralPath $script:StepLog -Value ('[silent-install] run started {0:s}' -f (Get-Date)) -Encoding UTF8
+    }
+} catch { $script:StepLog = $null }
 
 $jobSource = @'
 using System;
@@ -264,9 +278,9 @@ function Remove-OwnedFolder([string]$Path, [string]$Why) {
     $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
     if ($full.Length -lt 8 -or $full -eq [System.IO.Path]::GetPathRoot($full).TrimEnd('\')) { throw "refusing to delete suspicious path '$full'" }
     $files = @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue).Count
-    Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $full) {
-        Start-Sleep -Seconds 2
+    # An antivirus or the search indexer may still hold a file the app just closed: retry for up to ~16 s.
+    for ($attempt = 1; $attempt -le 8 -and (Test-Path -LiteralPath $full); $attempt++) {
+        if ($attempt -gt 1) { Start-Sleep -Seconds 2 }
         Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
     }
     $gone = -not (Test-Path -LiteralPath $full)
@@ -452,6 +466,7 @@ try {
     if (-not (Test-Path -LiteralPath $desktopLnk) -and -not (Test-Path -LiteralPath $startLnk)) { Write-Step 'verify      : desktop and Start menu shortcuts removed' }
 } catch {
     $failures.Add($_.Exception.Message)
+    Write-Step ('error       : {0} (script line {1})' -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber)
 } finally {
   if (-not $aborted) {
     # Stop anything this test started that is still alive (handles and jobs only).
@@ -505,12 +520,12 @@ try {
 }
 
 if ($aborted) {
-    Write-Host "SILENT INSTALL ABORTED: $($failures -join '; ')"
+    Write-Final "SILENT INSTALL ABORTED: $($failures -join '; ')"
     exit 1
 }
 if ($failures.Count -gt 0) {
-    Write-Host "SILENT INSTALL FAILED: $($failures -join '; ')"
+    Write-Final "SILENT INSTALL FAILED: $($failures -join '; ')"
     exit 1
 }
-Write-Host 'SILENT INSTALL OK'
+Write-Final 'SILENT INSTALL OK'
 exit 0

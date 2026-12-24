@@ -298,6 +298,48 @@ namespace IronMemoInstallTests
         }
     }
 
+    /// Top-level windows of a process (used to press a window's close button the way the user does: WM_CLOSE).
+    public static class WindowTools
+    {
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        private const uint WM_CLOSE = 0x0010;
+
+        private static List<IntPtr> VisibleWindows(uint processId)
+        {
+            List<IntPtr> found = new List<IntPtr>();
+            EnumWindows(delegate (IntPtr hWnd, IntPtr lParam)
+            {
+                uint owner;
+                GetWindowThreadProcessId(hWnd, out owner);
+                if (owner == processId && IsWindowVisible(hWnd)) found.Add(hWnd);
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        /// Number of visible top-level windows of the process.
+        public static int CountVisible(uint processId) { return VisibleWindows(processId).Count; }
+
+        /// Posts WM_CLOSE to every visible top-level window of the process; returns how many were asked to close.
+        public static int CloseVisible(uint processId)
+        {
+            int posted = 0;
+            foreach (IntPtr hWnd in VisibleWindows(processId))
+            {
+                if (PostMessageW(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero)) posted++;
+            }
+            return posted;
+        }
+    }
+
     [Flags]
     public enum ActivateOptions
     {

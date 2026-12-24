@@ -37,6 +37,7 @@ $ErrorActionPreference = 'Stop'
 function Write-Step([string]$Text) { Write-Host "[msi-extract] $Text" }
 
 Add-Type -Path (Join-Path $PSScriptRoot 'InstallTestNative.cs')
+. (Join-Path $PSScriptRoot 'msi-common.ps1')
 
 $ExeName = 'ironmemo-recorder.exe'
 $Marker = '.ironmemo-msi-extract'
@@ -44,38 +45,6 @@ $failures = New-Object System.Collections.Generic.List[string]
 $proc = $null
 $summary = ''
 $workFull = [System.IO.Path]::GetFullPath($WorkDir)
-
-function Invoke-Com($Object, [string]$Member, [string]$Kind, [object[]]$Arguments) {
-    $flags = [System.Reflection.BindingFlags]::$Kind
-    return $Object.GetType().InvokeMember($Member, $flags, $null, $Object, $Arguments)
-}
-
-function Get-MsiProperties([string]$Path, [string[]]$Names) {
-    # Read-only (mode 0) query of the Property table through the Windows Installer automation interface.
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $db = $null; $view = $null
-    $result = @{}
-    try {
-        $db = Invoke-Com $installer 'OpenDatabase' 'InvokeMethod' @($Path, 0)
-        $view = Invoke-Com $db 'OpenView' 'InvokeMethod' @('SELECT `Property`, `Value` FROM `Property`')
-        [void](Invoke-Com $view 'Execute' 'InvokeMethod' $null)
-        while ($true) {
-            $record = Invoke-Com $view 'Fetch' 'InvokeMethod' $null
-            if ($null -eq $record) { break }
-            $name = Invoke-Com $record 'StringData' 'GetProperty' @(1)
-            if ($Names -contains $name) { $result[$name] = Invoke-Com $record 'StringData' 'GetProperty' @(2) }
-            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($record)
-        }
-        [void](Invoke-Com $view 'Close' 'InvokeMethod' $null)
-    } finally {
-        foreach ($o in @($view, $db, $installer)) {
-            if ($null -ne $o) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($o) }
-        }
-        [GC]::Collect()
-        [GC]::WaitForPendingFinalizers()
-    }
-    return $result
-}
 
 function Remove-WorkDir {
     if (-not (Test-Path -LiteralPath $workFull)) { return }
@@ -91,12 +60,7 @@ function Remove-WorkDir {
 try {
     # 0. Inputs.
     $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-    if (-not $Msi) {
-        $candidates = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'target\release\bundle\msi') -Filter '*.msi' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTimeUtc -Descending)
-        if ($candidates.Count -eq 0) { throw "no MSI under $repoRoot\target\release\bundle\msi (run tauri build first)" }
-        $Msi = $candidates[0].FullName
-    }
+    if (-not $Msi) { $Msi = Find-NewestMsi $repoRoot }
     $msiFull = [System.IO.Path]::GetFullPath($Msi)
     if (-not (Test-Path -LiteralPath $msiFull -PathType Leaf)) { throw "MSI $msiFull does not exist" }
     $msiItem = Get-Item -LiteralPath $msiFull
