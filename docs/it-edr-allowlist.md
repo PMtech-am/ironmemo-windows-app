@@ -74,7 +74,7 @@ never for a fleet.
   and exits; the copy does the work. If at that moment a process the uninstaller may not close has the exe open, the
   copy stops before deleting anything (the Tauri script calls `Abort`; NSIS documents exit code 2 for that).
   Measured on Windows 11: the system service Inventory and Compatibility Appraisal (`svchost.exe`, session 0) reads a
-  freshly run exe for about a second after the app exits; antivirus scans can do the same. In scripts, wait about
+  freshly run exe for one to two seconds after the app exits; antivirus scans can do the same. In scripts, wait about
   5 s after the app has exited, run the uninstaller, then check that
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\IronMemo Recorder` is gone, and run it again if not.
 - Newer MSI versions replace older ones; downgrades are refused.
