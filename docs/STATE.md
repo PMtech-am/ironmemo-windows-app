@@ -1,57 +1,41 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-23 ~20:00 local (stage 5 closed, stage 3 G1 passed)
+Updated: 2026-12-23 ~22:00 local (wave 3 dispatched)
 
-## Last finished stage
-- Stage 1 (docs/01) and Stage 2 (docs/02): leaves 1.1.1, 1.1.2 VERIFIED.
-- Stage 5 (docs/05-design-spec.md + docs/05-prototype.html): leaf 1.1.5 VERIFIED 3/3
-  (G3 runnable: scripts/gates/proto_clickthrough.py, 18 screens, 0 console errors, 0 external requests).
-- Stage 3 (docs/03-product-requirements.md, 65 KB): leaf 1.1.3 G1 PASS; manual G2 waits for the
-  blog-factcheck subagent report (D:/CLAUDE PROJECT/Temp/ironmemo-win/factcheck-docs03-claude.md).
-- Git HEAD: 1109ab5 (branch main, no remote, not pushed).
+## Finished and verified (gate-check --reverify, ALL MET)
+- node-1.1 (docs 01-05 + prototype): leaves 1.1.1-1.1.5 VERIFIED; docs/04 = 118 KB (subagent), driver fixes:
+  docs/03 OS row + built-in mic heuristic + upload refs -> docs/02 §2.1, AUDIO-POLICY thresholds section.
+- node-1.2 (toolchain + contract freeze): leaf-1.2.1 4/4, leaf-1.2.2 6/6, cargo check workspace green.
+- Freeze SHA: 06afbad60da291e2386f51b3bbc2fa135291bebd (docs/06.5-contract-freeze.md).
+- Git main: c8ba871 (docs/04 + oracles) -> 6d389bc (TEST.md tone amplitude 0.1). No remote, not pushed.
 
-## In flight
-- Background subagents (model opus): stage-4 technical verification
-  (-> D:/CLAUDE PROJECT/Temp/ironmemo-win/stage4-tech-verify-claude.md) and blog-factcheck of docs/03.
-- Stage-3 research subagent finished (stage3-competitors-claude.md, 60 565 bytes).
+## In flight — wave 3 (opus subagents, dispatch wave 3 SEALED 4/4)
+| Leaf | Worktree (branch) | Ledger copy |
+|---|---|---|
+| 1.3.1 capture-win | D:/CLAUDE PROJECT/ironmemo-wt/capture-win (leaf/1.3.1-capture-win) | .unlazy/ironmemo-win/gates/leaf-1.3.1.md |
+| 1.3.2 audio-pipeline | D:/CLAUDE PROJECT/ironmemo-wt/audio-pipeline (leaf/1.3.2-audio-pipeline) | leaf-1.3.2.md |
+| 1.3.3 ui-and-tray | D:/CLAUDE PROJECT/ironmemo-wt/ui-and-tray (leaf/1.3.3-ui-and-tray) | leaf-1.3.3.md |
+| 1.3.4 packaging | D:/CLAUDE PROJECT/ironmemo-wt/packaging (leaf/1.3.4-packaging) | leaf-1.3.4.md |
+Briefs: D:/CLAUDE PROJECT/Temp/ironmemo-win/briefs/ (common-rules.md + one per leaf). All worktrees from c8ba871.
 
-## Spike results (measured 2026-12-23, D:/CLAUDE PROJECT/Temp/ironmemo-win/spike-results-claude.md)
-- WASAPI process loopback via wasapi 0.28 `new_application_loopback_client(pid, true)` works on this PC
-  (build 26300): 1 kHz tone RMS 0.1405, FFT peak 1000.5 Hz; isolation exact (silent target = 0).
-- Non-existent PID and exited target: NO error, stream of zeros -> watchdog + PID liveness required.
-- Include-tree is dynamic (grandchild spawned after start is captured).
-- Opus: unsafe-libopus 0.2.0 (pure Rust, no CMake) primary; opus 0.3.1 needs CMake (VS 3.31 works).
-- VAD: earshot 2.0.0 (zero deps, no ONNX) and webrtc-vad both clean on silence/-40 dBFS noise.
-- Fixture: D:/CLAUDE PROJECT/Temp/ironmemo-win/fixtures/speech-48k-mono.wav (TTS, 985 918 bytes).
+## When a leaf returns
+1. Read its report; `git -C <worktree> log --oneline c8ba871..` and diff --stat; check OWNS only.
+2. Driver reverify in the worktree: gate-check --cwd . --timeout 1800 --approve --reverify <ledger copy>.
+3. `dispatch-check.mjs return --scope ironmemo-win --wave 3 --leaf 1.3.x --root .` in the main repo.
+4. After all four: merge branches into main (order 1.3.2, 1.3.1, 1.3.3, 1.3.4), copy evidence-free main ledgers,
+   enable feature `integrated` in src-tauri default features, fix wiring to green, run node-1.3 (N1-N7).
 
-## Open facts to reconcile in docs/04 (from stage-3 agent hand-back)
-- OBS enables process capture from build 19041 (S71, commit 1aa92f2) while MS docs say 20348:
-  plan = official 20348, runtime self-test on 19041-20347, never advertise 19045.
-- Stage-4 research reportedly found Teams desktop CALL audio arrives as zeros via process loopback:
-  verify in stage4 file; if true, Teams default = "Весь звук ПК" + honest note in docs/03/05.
+## Key facts for integration
+- ureq: TlsProvider::NativeTls + RootCerts::PlatformVerifier mandatory (default provider Rustls is not compiled in;
+  RootCerts::WebPki panics without native-tls-webpki-roots) — ureq 3.6.0 src/tls/{mod,native_tls}.rs.
+- Constructor names: docs/06.5 §3. Shell wiring in src-tauri/src/wiring.rs behind feature `integrated`.
+- ui/dist must exist before cargo builds src-tauri (generate_context embeds it).
+- Thresholds: AUDIO-POLICY.md "Пороги и эвристики" (R silence RMS < 1e-4 for 20 s; meter > 0.01 & capture < 1e-4 for 5 s).
 
-## Toolchain (installed early, verified by builds)
-- Rust 1.100.1 MSVC; VS 2022 Build Tools 17.14 at D:/BuildTools2022 (MSVC 14.44); SDK 10.0.26100
-  (makeappx, signtool); CMake 3.31.6 bundled with VS; Node 24.16, npm, pnpm, git, Python 3.12.10,
-  WebView2 159; Playwright Chromium (headless) for prototype gate. Missing optional: gh, vcpkg, clang.
-- Git Bash: export PATH="/c/Users/user/.cargo/bin:$PATH"; MSYS_NO_PATHCONV=1 for args starting with "/".
-
-## Key facts (details in docs/01-03)
-- Upload: POST /recordings/api/recordings -> upload-sessions -> presigned PUT (multipart, sha256+etag)
-  -> finalize {file_size_bytes}; needs size up front -> upload after Stop (D4).
-- Auth: web cookies; Bearer supported by client; QR login endpoints; no PKCE server in bundle.
-- Law corpus: law/CA-PEN-632.txt, law/CA-PEN-632.7.txt (Wayback raw snapshots; live leginfo 403);
-  krokai casefile.json (docs added as tier A); krokai check: 4/4 statute quotes verified.
-- Design: primary #0066cc, rec #dc2626, VU me #0066cc / them #10b981, Inter/Segoe UI, 360x520.
-
-## Next action
-1. When stage-4 research arrives: write docs/04-windows-tech-architecture.md (>=15000 bytes, gate
-   leaf-1.1.4), reconcile Teams/19041 facts into docs/03 and docs/05.
-2. When factcheck arrives: fix wrong claims in docs/03 (script edits), mark leaf-1.1.3:G2.
-3. Stage 6: docs/06-toolchain.md + forks in QUESTIONS.md; stage 6.5 contract freeze (workspace, traits).
-
-## Freeze SHA
-not yet (stage 6.5 pending)
+## Next after node-1.3
+- Ledgers leaf-1.4.1 (E2E: workspace tests, WASAPI e2e, crash harness, idle RAM, network allowlist,
+  docs/07-test-report.md) and leaf-1.4.2 (NSIS/MSI/MSIX built from merged main, silent install + launch,
+  MSIX loose registration, docs/08-build-report.md); node-1.4; root GATES.md R1-R5; final Russian report.
 
 ## Open bugs
-none (no product code yet)
+none known (product code arriving from wave 3)

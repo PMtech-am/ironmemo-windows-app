@@ -72,7 +72,9 @@
 
 ## 4. Локальные файлы
 
-- Папка данных приложения: `%LOCALAPPDATA%\IronMemo Recorder\` (журнал `outbox.sqlite3`, логи, `settings.json`).
+- Папка данных приложения: `%LOCALAPPDATA%\com.ironmemo.recorder\` (Tauri `app_local_data_dir()`: журнал
+  `outbox.sqlite3`, `logs\`, `settings.json`; там же данные WebView2). Не `%LOCALAPPDATA%\IronMemo Recorder\`:
+  туда ставит программу NSIS в режиме per-user, а данные внутри папки установки путают удаление (D17).
   Для тестов и «портативного» режима — переменная `IRONMEMO_DATA_DIR` (тесты пишут только в
   `D:\CLAUDE PROJECT\Temp\ironmemo-win\…`).
 - Записи: `recordingsDir` (по умолчанию `Документы\IronMemo Recordings`) → папка `YYYY-MM-DD_HHMMSS_<id8>` →

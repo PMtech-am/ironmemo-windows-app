@@ -61,6 +61,13 @@ lto = true
 codegen-units = 1
 strip = true
 
+# Build scripts and proc macros only (not the shipped binary). On this PC Kaspersky deletes freshly linked,
+# stripped release build-script executables ("os error 5"); leaf 1.3.4 measured that these overrides avoid it.
+[profile.release.build-override]
+strip = false
+debug-assertions = true
+overflow-checks = true
+
 # DSP crates are slow unoptimised; keep tests realistic in debug builds.
 [profile.dev.package.unsafe-libopus]
 opt-level = 3
