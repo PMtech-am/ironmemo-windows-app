@@ -2048,6 +2048,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "ironmemo-e2e"
+version = "0.1.0"
+dependencies = [
+ "audio-pipeline",
+ "capture-win",
+ "realfft",
+ "tempfile",
+]
+
+[[package]]
 name = "ironmemo-recorder"
 version = "0.1.0"
 dependencies = [

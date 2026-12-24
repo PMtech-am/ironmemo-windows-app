@@ -1,7 +1,7 @@
 # IronMemo Recorder (Windows) - Cargo workspace. Contract frozen at stage 6.5 (docs/06.5-contract-freeze.md).
 [workspace]
 resolver = "2"
-members = ["crates/audio-pipeline", "crates/capture-win", "src-tauri"]
+members = ["crates/audio-pipeline", "crates/capture-win", "src-tauri", "tests-e2e"]
 
 [workspace.package]
 version = "0.1.0"

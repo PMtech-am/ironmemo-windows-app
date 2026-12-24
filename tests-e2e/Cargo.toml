@@ -1,0 +1,18 @@
+[package]
+name = "ironmemo-e2e"
+description = "End-to-end tests of IronMemo Recorder on this PC's real audio stack: real WASAPI capture through the real recording engine, crash recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+audio-pipeline = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+capture-win = { workspace = true }
+
+[dev-dependencies]
+realfft = { workspace = true }
+tempfile = { workspace = true }
