@@ -2,7 +2,7 @@
 //! BSD-3-Clause. No C compiler or CMake is needed, so the same code builds on this PC and on CI runners
 //! (decision D10 in QUESTIONS.md). We decode only files we wrote ourselves (export, tests).
 
-use unsafe_libopus as ffi;
+use unsafe_libopus as unsafe_ffi;
 
 use crate::{OpusEncoder, PipelineError, Result, OPUS_FRAME_SAMPLES, PIPELINE_SAMPLE_RATE};
 
@@ -23,7 +23,7 @@ fn check_channels(channels: u16) -> Result<()> {
 
 /// Stereo (or mono) speech encoder: 48 kHz, 20 ms frames, VOIP application, voice signal hint.
 pub struct LibopusEncoder {
-    st: *mut ffi::OpusEncoder,
+    st: *mut unsafe_ffi::OpusEncoder,
     channels: u16,
     bitrate: u32,
     pre_skip: u16,
@@ -44,19 +44,19 @@ impl LibopusEncoder {
         let mut err: i32 = 0;
         // SAFETY: valid rate/channels/application constants; `err` outlives the call.
         let st = unsafe {
-            ffi::opus_encoder_create(PIPELINE_SAMPLE_RATE as i32, i32::from(channels), ffi::OPUS_APPLICATION_VOIP, &mut err)
+            unsafe_ffi::opus_encoder_create(PIPELINE_SAMPLE_RATE as i32, i32::from(channels), unsafe_ffi::OPUS_APPLICATION_VOIP, &mut err)
         };
-        if err != ffi::OPUS_OK || st.is_null() {
+        if err != unsafe_ffi::OPUS_OK || st.is_null() {
             return Err(PipelineError::Codec(format!("opus_encoder_create failed ({err})")));
         }
         let mut enc = Self { st, channels, bitrate, pre_skip: 0, scratch: vec![0u8; MAX_PACKET_BYTES] };
-        enc.set(ffi::OPUS_SET_BITRATE_REQUEST, bitrate as i32)?;
-        enc.set(ffi::OPUS_SET_SIGNAL_REQUEST, ffi::OPUS_SIGNAL_VOICE)?;
-        enc.set(ffi::OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY)?;
+        enc.set(unsafe_ffi::OPUS_SET_BITRATE_REQUEST, bitrate as i32)?;
+        enc.set(unsafe_ffi::OPUS_SET_SIGNAL_REQUEST, unsafe_ffi::OPUS_SIGNAL_VOICE)?;
+        enc.set(unsafe_ffi::OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY)?;
         let mut lookahead: i32 = 0;
         // SAFETY: `enc.st` is a live encoder; GET_LOOKAHEAD writes one i32 through the reference.
-        let rc = unsafe { ffi::opus_encoder_ctl!(enc.st, ffi::OPUS_GET_LOOKAHEAD_REQUEST, &mut lookahead) };
-        if rc != ffi::OPUS_OK {
+        let rc = unsafe { unsafe_ffi::opus_encoder_ctl!(enc.st, unsafe_ffi::OPUS_GET_LOOKAHEAD_REQUEST, &mut lookahead) };
+        if rc != unsafe_ffi::OPUS_OK {
             return Err(PipelineError::Codec(format!("OPUS_GET_LOOKAHEAD failed ({rc})")));
         }
         enc.pre_skip = u16::try_from(lookahead)
@@ -66,8 +66,8 @@ impl LibopusEncoder {
 
     fn set(&mut self, request: i32, value: i32) -> Result<()> {
         // SAFETY: `self.st` is a live encoder; SET requests take one i32 argument.
-        let rc = unsafe { ffi::opus_encoder_ctl!(self.st, request, value) };
-        if rc == ffi::OPUS_OK {
+        let rc = unsafe { unsafe_ffi::opus_encoder_ctl!(self.st, request, value) };
+        if rc == unsafe_ffi::OPUS_OK {
             Ok(())
         } else {
             Err(PipelineError::Codec(format!("opus ctl {request} failed ({rc})")))
@@ -79,7 +79,7 @@ impl Drop for LibopusEncoder {
     fn drop(&mut self) {
         if !self.st.is_null() {
             // SAFETY: created by opus_encoder_create and destroyed exactly once.
-            unsafe { ffi::opus_encoder_destroy(self.st) };
+            unsafe { unsafe_ffi::opus_encoder_destroy(self.st) };
             self.st = std::ptr::null_mut();
         }
     }
@@ -116,7 +116,7 @@ impl OpusEncoder for LibopusEncoder {
         }
         // SAFETY: `interleaved` holds frame_size * channels floats; `scratch` has MAX_PACKET_BYTES bytes.
         let n = unsafe {
-            ffi::opus_encode_float(
+            unsafe_ffi::opus_encode_float(
                 self.st,
                 interleaved.as_ptr(),
                 OPUS_FRAME_SAMPLES as i32,
@@ -135,7 +135,7 @@ impl OpusEncoder for LibopusEncoder {
 
 /// Decoder for our own Opus packets (WAV export, tests).
 pub struct LibopusDecoder {
-    st: *mut ffi::OpusDecoder,
+    st: *mut unsafe_ffi::OpusDecoder,
     channels: u16,
 }
 
@@ -148,8 +148,8 @@ impl LibopusDecoder {
         check_channels(channels)?;
         let mut err: i32 = 0;
         // SAFETY: valid rate/channels; `err` outlives the call.
-        let st = unsafe { ffi::opus_decoder_create(PIPELINE_SAMPLE_RATE as i32, i32::from(channels), &mut err) };
-        if err != ffi::OPUS_OK || st.is_null() {
+        let st = unsafe { unsafe_ffi::opus_decoder_create(PIPELINE_SAMPLE_RATE as i32, i32::from(channels), &mut err) };
+        if err != unsafe_ffi::OPUS_OK || st.is_null() {
             return Err(PipelineError::Codec(format!("opus_decoder_create failed ({err})")));
         }
         Ok(Self { st, channels })
@@ -167,7 +167,7 @@ impl LibopusDecoder {
         out.resize(start + MAX_FRAME_SAMPLES * ch, 0.0);
         // SAFETY: `packet` is a valid slice; `out[start..]` has room for MAX_FRAME_SAMPLES * ch floats.
         let n = unsafe {
-            ffi::opus_decode_float(
+            unsafe_ffi::opus_decode_float(
                 self.st,
                 packet.as_ptr(),
                 packet.len() as i32,
@@ -189,7 +189,7 @@ impl Drop for LibopusDecoder {
     fn drop(&mut self) {
         if !self.st.is_null() {
             // SAFETY: created by opus_decoder_create and destroyed exactly once.
-            unsafe { ffi::opus_decoder_destroy(self.st) };
+            unsafe { unsafe_ffi::opus_decoder_destroy(self.st) };
             self.st = std::ptr::null_mut();
         }
     }
@@ -197,7 +197,7 @@ impl Drop for LibopusDecoder {
 
 /// Version string of the bundled codec (for diagnostics).
 pub fn codec_version() -> &'static str {
-    ffi::opus_get_version_string()
+    unsafe_ffi::opus_get_version_string()
 }
 
 #[cfg(test)]
@@ -219,7 +219,7 @@ mod tests {
     }
 
     fn channel(interleaved: &[f32], ch: usize) -> Vec<f32> {
-        interleaved.chunks_exact(2).map(|f| f[ch]).collect()
+        interleaved.as_chunks::<2>().0.iter().map(|f| f[ch]).collect()
     }
 
     #[test]

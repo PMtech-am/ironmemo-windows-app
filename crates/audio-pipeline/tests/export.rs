@@ -1,0 +1,248 @@
+//! Export and upload copies: one logical Ogg Opus stream re-muxed from the segments, an exact-length WAV,
+//! and silence compaction at packet level with remapped bookmarks.
+
+mod common;
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::Path;
+use std::time::Duration;
+
+use audio_pipeline::impls::export::{
+    assemble_upload_copy, compaction_map, decode_recording, export_recording, read_recording, TAG_BOOKMARK, TAG_COMPACTED, TAG_CUT,
+    TAG_DURATION_MS,
+};
+use audio_pipeline::impls::oggopus::{OpusHead, OpusTags};
+use audio_pipeline::impls::opus::LibopusDecoder;
+use audio_pipeline::impls::segment::tags;
+use audio_pipeline::impls::synthetic::{Signal, SourceScript, SyntheticPlatform};
+use audio_pipeline::impls::util::{ms_to_samples, samples_to_ms, sha256_file};
+use audio_pipeline::ipc::ExportFormat;
+use audio_pipeline::{Outbox, Recorder};
+use common::*;
+
+fn secs(s: f32) -> Duration {
+    Duration::from_secs_f32(s)
+}
+
+fn read_packets(path: &Path) -> Vec<ogg::Packet> {
+    let mut reader = ogg::reading::PacketReader::new(BufReader::new(File::open(path).expect("open")));
+    let mut packets = Vec::new();
+    while let Some(p) = reader.read_packet().expect("valid Ogg pages") {
+        packets.push(p);
+    }
+    packets
+}
+
+/// Decode a single-stream file: pre-skip removed, trimmed to the final granule.
+fn decode_file(packets: &[ogg::Packet]) -> Vec<f32> {
+    let head = OpusHead::parse(&packets[0].data).expect("OpusHead");
+    let mut decoder = LibopusDecoder::new(2).expect("decoder");
+    let mut pcm = Vec::new();
+    for p in &packets[2..] {
+        decoder.decode(&p.data, &mut pcm).expect("decode");
+    }
+    let end = packets.last().expect("packets").absgp_page() as usize * 2;
+    let start = usize::from(head.pre_skip) * 2;
+    assert!(end <= pcm.len(), "the final granule lies within the decoded audio");
+    pcm[start..end].to_vec()
+}
+
+#[test]
+fn export_opus_is_single_logical_stream() {
+    let mut rig = Rig::new(default_platform(), "export-opus");
+    let id = record_for(&mut rig, secs(25.0));
+    let outbox = rig.outbox();
+    let segments = outbox.segments(&id).expect("segments");
+    assert_eq!(segments.len(), 3, "three 10 s segments");
+    let source_packets = read_recording(&outbox, &id).expect("read").packets.len();
+
+    let out_dir = rig.dir.path().join("exports");
+    let result = export_recording(&outbox, &id, ExportFormat::Opus, &out_dir).expect("export");
+    assert_eq!(result.recording_id, id);
+    assert_eq!(result.format, ExportFormat::Opus);
+    let path = Path::new(&result.path);
+    assert!(path.starts_with(&out_dir));
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("opus"));
+    assert_eq!(result.bytes, fs::metadata(path).expect("file").len());
+
+    let packets = read_packets(path);
+    let serials: HashSet<u32> = packets.iter().map(|p| p.stream_serial()).collect();
+    assert_eq!(serials.len(), 1, "one logical stream");
+    assert!(packets[0].first_in_stream());
+    assert_eq!(packets.iter().filter(|p| p.first_in_stream()).count(), 1, "one BOS");
+    assert_eq!(packets.iter().filter(|p| p.last_in_stream()).count(), 1, "one EOS");
+    assert!(packets.last().expect("packets").last_in_stream());
+    assert_eq!(packets.iter().filter(|p| p.data.starts_with(b"OpusHead")).count(), 1, "one header");
+    assert_eq!(packets.iter().filter(|p| p.data.starts_with(b"OpusTags")).count(), 1, "one comment header");
+    assert_eq!(packets.len() - 2, source_packets, "every audio packet of every segment, no re-encode");
+    let granules: Vec<u64> = packets.iter().map(|p| p.absgp_page()).collect();
+    assert!(granules.windows(2).all(|w| w[0] <= w[1]), "continuous granule positions");
+
+    let head = OpusHead::parse(&packets[0].data).expect("OpusHead");
+    let first_head = OpusHead::parse(&read_packets(&segments[0].path)[0].data).expect("segment OpusHead");
+    assert_eq!(head.pre_skip, first_head.pre_skip, "the encoder lookahead of the first segment");
+    assert_eq!(*granules.last().expect("granule"), u64::from(head.pre_skip) + 1_200_000, "25 s exactly after end trimming");
+    let comments = OpusTags::parse(&packets[1].data).expect("OpusTags");
+    assert_eq!(comments.get("TITLE"), Some("Test call"));
+    assert_eq!(comments.get(tags::RECORDING_ID), Some(id.as_str()));
+    assert_eq!(comments.get(tags::CHANNELS), Some(tags::CHANNEL_LAYOUT));
+    assert_eq!(comments.get(TAG_DURATION_MS), Some("25000"));
+    assert_eq!(comments.get(TAG_COMPACTED), None, "exports are never compacted");
+
+    // The export decodes to exactly the recording: same samples as decoding the segments.
+    let exported = decode_file(&packets);
+    let reference = decode_recording(&outbox, &id).expect("decode segments");
+    assert_eq!(exported.len(), 1_200_000 * 2);
+    assert_eq!(exported, reference, "bit-identical to the segment decode");
+    let (l, r) = (channel(&exported, 0), channel(&exported, 1));
+    for (a, b) in [(1.0, 9.0), (11.0, 19.0), (21.0, 24.5)] {
+        assert!(tone(window(&l, a, b), 440.0, 48_000.0) > 0.3, "microphone in {a}..{b} s");
+        assert!(tone(window(&r, a, b), 1_000.0, 48_000.0) > 0.3, "application in {a}..{b} s");
+    }
+
+    // A second export does not overwrite the first; the segments stay untouched.
+    let second = export_recording(&outbox, &id, ExportFormat::Opus, &out_dir).expect("export again");
+    assert_ne!(second.path, result.path);
+    assert!(path.exists() && Path::new(&second.path).exists());
+    for seg in outbox.segments(&id).expect("segments") {
+        assert_eq!(seg.sha256_hex.as_deref(), Some(sha256_file(&seg.path).expect("hash").as_str()));
+    }
+}
+
+#[test]
+fn export_wav_matches_duration() {
+    let mut rig = Rig::new(default_platform(), "export-wav");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(4.0));
+    rig.pause();
+    rig.run_to(secs(6.5));
+    rig.resume();
+    rig.run_to(secs(13.0));
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 10_500, "pauses are not recorded");
+    let outbox = rig.outbox();
+
+    let result = export_recording(&outbox, &info.id, ExportFormat::Wav, &rig.dir.path().join("exports")).expect("export");
+    assert_eq!(result.format, ExportFormat::Wav);
+    assert_eq!(result.bytes, fs::metadata(&result.path).expect("file").len());
+    let mut reader = hound::WavReader::open(&result.path).expect("valid WAV");
+    let spec = reader.spec();
+    assert_eq!((spec.channels, spec.sample_rate, spec.bits_per_sample), (2, 48_000, 16));
+    assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+    assert_eq!(reader.duration(), 504_000, "exactly the recorded 10.5 s");
+    assert_eq!(result.bytes, 44 + 504_000 * 4, "plain PCM header + data");
+
+    let samples: Vec<f32> = reader.samples::<i16>().map(|s| f32::from(s.expect("sample")) / 32_767.0).collect();
+    let reference = decode_recording(&outbox, &info.id).expect("decode");
+    assert_eq!(samples.len(), reference.len());
+    let worst = samples.iter().zip(&reference).map(|(a, b)| (a - b.clamp(-1.0, 1.0)).abs()).fold(0.0f32, f32::max);
+    assert!(worst <= 1.0 / 32_767.0, "16-bit quantisation only, worst difference {worst}");
+    let (l, r) = (channel(&samples, 0), channel(&samples, 1));
+    assert!(tone(window(&l, 0.5, 3.5), 440.0, 48_000.0) > 0.3);
+    assert!(tone(window(&r, 0.5, 3.5), 1_000.0, 48_000.0) > 0.3);
+    assert!(tone(window(&l, 4.5, 10.0), 440.0, 48_000.0) > 0.3, "audio after the pause follows without a gap");
+    assert!(tone(window(&r, 4.5, 10.0), 1_000.0, 48_000.0) > 0.3);
+}
+
+#[test]
+fn compaction_shrinks_long_silences_and_remaps_bookmarks() {
+    // Speech 0-3 s, 6 s of silence, speech again from 9 s; the application stays silent.
+    let clip = speech_clip();
+    let mic = Signal::Sequence(vec![
+        (secs(3.0), Signal::Speech { clip: clip.clone(), gain: 1.0 }),
+        (secs(6.0), Signal::Silence),
+        (secs(3.0), Signal::Speech { clip, gain: 1.0 }),
+    ]);
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(mic, 16_000, 1))
+        .app(SourceScript::new(Signal::Silence, 48_000, 2));
+    let mut rig = Rig::new(builder, "compaction");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(2.0));
+    rig.engine.add_bookmark(Some("intro".into())).expect("bookmark");
+    rig.run_to(secs(10.0));
+    rig.engine.add_bookmark(Some("decision".into())).expect("bookmark");
+    rig.run_to(secs(12.0));
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 12_000);
+    let id = info.id;
+    let outbox = rig.outbox();
+
+    // The speech map has both speech parts and nothing inside the silence.
+    let spans = outbox.speech_spans(&id).expect("spans");
+    assert!(spans.iter().any(|s| s.start_ms < 1_000), "first speech found: {spans:?}");
+    assert!(spans.iter().any(|s| s.end_ms > 11_000), "second speech found: {spans:?}");
+    assert!(spans.iter().all(|s| s.end_ms <= 4_500 || s.start_ms >= 8_000), "no speech inside the silence: {spans:?}");
+    let hashes_before: Vec<Option<String>> = outbox.segments(&id).expect("segments").into_iter().map(|s| s.sha256_hex).collect();
+
+    // Long pauses shrink to 0.5 s (250 ms kept on each side, packet aligned); short ones stay.
+    let map = compaction_map(&outbox, &id).expect("map");
+    assert!(!map.cuts().is_empty(), "the 6 s silence is compacted");
+    let removed_ms = samples_to_ms(map.removed_samples());
+    assert!(removed_ms >= 4_000, "removed {removed_ms} ms");
+    for &(start, len) in map.cuts() {
+        let (a, b) = (samples_to_ms(start), samples_to_ms(start + len));
+        let before = spans.iter().filter(|s| s.end_ms <= a).map(|s| s.end_ms).max().unwrap_or(0);
+        let after = spans.iter().filter(|s| s.start_ms >= b).map(|s| s.start_ms).min().unwrap_or(12_000);
+        assert!(spans.iter().all(|s| s.end_ms <= a || s.start_ms >= b), "cut {a}..{b} ms overlaps speech {spans:?}");
+        assert!(after - before >= 2_000, "only pauses of at least 2 s are cut ({before}..{after} ms)");
+        assert!(a >= before + 250 && b + 250 <= after, "250 ms kept next to speech (cut {a}..{b}, pause {before}..{after})");
+        let remaining = (after - before) - (b - a);
+        assert!((500..=540).contains(&remaining), "the pause shrinks to 0.5 s (+ packet rounding), got {remaining} ms");
+    }
+    assert_eq!(map.map_ms(2_000), 2_000, "a bookmark before the cut keeps its position");
+    assert_eq!(map.map_ms(10_000), 10_000 - removed_ms, "a bookmark after the cut moves with the audio");
+
+    // The upload copy: one stream in the staging folder, shorter by exactly the cuts, bookmarks remapped.
+    let copy = assemble_upload_copy(&outbox, &id, true).expect("upload copy");
+    assert_eq!(copy.file, rig.recordings_dir().join(".staging").join(format!("{id}-upload.opus")));
+    assert_eq!(copy.duration_ms, 12_000 - removed_ms);
+    assert_eq!((copy.content_type.as_str(), copy.filename.as_str()), ("audio/ogg", "Test call.opus"));
+    assert_eq!(copy.file_size, fs::metadata(&copy.file).expect("file").len());
+    assert_eq!(copy.sha256_hex, sha256_file(&copy.file).expect("hash"));
+    let packets = read_packets(&copy.file);
+    let comments = OpusTags::parse(&packets[1].data).expect("OpusTags");
+    assert_eq!(comments.get(TAG_COMPACTED), Some("1"));
+    assert_eq!(comments.get_all(TAG_CUT).count(), map.cuts().len());
+    assert_eq!(comments.get(TAG_DURATION_MS), Some(copy.duration_ms.to_string().as_str()));
+    let marks: Vec<String> = comments.get_all(TAG_BOOKMARK).map(str::to_string).collect();
+    assert_eq!(marks, vec![format!("{} intro", map.map_ms(2_000)), format!("{} decision", map.map_ms(10_000))]);
+    let head = OpusHead::parse(&packets[0].data).expect("OpusHead");
+    assert_eq!(packets.last().expect("packets").absgp_page(), u64::from(head.pre_skip) + ms_to_samples(copy.duration_ms));
+
+    // Decoded: the speech before the cut is bit-identical, the speech after it is all there.
+    let compacted = decode_file(&packets);
+    assert_eq!(compacted.len() as u64, ms_to_samples(copy.duration_ms) * 2);
+    let original = decode_recording(&outbox, &id).expect("decode");
+    let (cl, ol) = (channel(&compacted, 0), channel(&original, 0));
+    assert_eq!(window(&cl, 0.0, 2.5), window(&ol, 0.0, 2.5), "audio before the cut is untouched");
+    let tail = secs_f(copy.duration_ms) - 2.0;
+    let (rms_copy, rms_orig) = (rms(window(&cl, tail, tail + 2.0)), rms(window(&ol, 10.0, 12.0)));
+    assert!(rms_orig > 0.01, "the original has speech at the end");
+    assert!((rms_copy / rms_orig - 1.0).abs() < 0.1, "the last 2 s of speech survive: {rms_copy} vs {rms_orig}");
+
+    // Without compaction the copy keeps the full length and the original bookmark positions; deterministic.
+    let full = assemble_upload_copy(&outbox, &id, false).expect("full copy");
+    assert_eq!(full.duration_ms, 12_000);
+    let full_comments = OpusTags::parse(&read_packets(&full.file)[1].data).expect("OpusTags");
+    assert_eq!(full_comments.get(TAG_COMPACTED), None);
+    let full_marks: Vec<&str> = full_comments.get_all(TAG_BOOKMARK).collect();
+    assert_eq!(full_marks, vec!["2000 intro", "10000 decision"]);
+    let again = assemble_upload_copy(&outbox, &id, false).expect("full copy again");
+    assert_eq!(again.sha256_hex, full.sha256_hex, "the same input gives the same bytes (stable for resumed uploads)");
+
+    // The local segments never change.
+    let hashes_after: Vec<Option<String>> = outbox.segments(&id).expect("segments").into_iter().map(|s| s.sha256_hex).collect();
+    assert_eq!(hashes_before, hashes_after);
+    for seg in outbox.segments(&id).expect("segments") {
+        assert_eq!(seg.sha256_hex.as_deref(), Some(sha256_file(&seg.path).expect("hash").as_str()));
+    }
+}
+
+fn secs_f(ms: u64) -> f32 {
+    ms as f32 / 1_000.0
+}

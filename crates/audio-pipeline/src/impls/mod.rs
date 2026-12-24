@@ -1,9 +1,16 @@
 //! Implementations of the frozen traits in `crate` (owned by the audio-pipeline leaf after the freeze).
 //!
-//! Present at the freeze: [`opus`] (Opus encoder/decoder on `unsafe-libopus`) and [`vad`] (speech map on
-//! `earshot`). The engine (`Recorder`), Ogg segment writer, SQLite outbox, resampler, uploaders and local
-//! export are added here by the implementation leaf; their constructors are listed in
-//! `docs/06.5-contract-freeze.md`.
+//! Constructors are listed in `docs/06.5-contract-freeze.md` §3.
 
+pub mod engine;
+pub mod export;
+pub mod ironmemo;
+pub mod oggopus;
 pub mod opus;
+pub mod outbox;
+pub mod resample;
+pub mod segment;
+pub mod synthetic;
+pub mod uploader;
+pub mod util;
 pub mod vad;
