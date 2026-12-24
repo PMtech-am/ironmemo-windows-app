@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>IronMemo Recorder for Windows — кликабельный прототип (docs/05)</title>
+<style>
+  :root {
+    --bg:#ffffff; --fg:#2d3340; --fg-strong:#3a4151; --muted:#6b7280; --surface:#f5f6f8; --hover:#e8eaed;
+    --border:#e5e7eb; --primary:#0066cc; --primary-hover:#0052a3; --primary-light:#e6f2ff;
+    --rec:#dc2626; --rec-vivid:#fb2c36; --ok:#16a34a; --warn:#f59e0b; --warn-bg:#fef3c7; --warn-fg:#92400e;
+    --vu-me:#0066cc; --vu-them:#10b981;
+    --r-sm:4px; --r-md:8px; --r-lg:12px; --r-xl:20px;
+    --shadow-sm:0 1px 2px 0 #0000000d; --shadow-md:0 4px 6px -1px #0000001a, 0 2px 4px -2px #0000001a;
+    --font: Inter, "Segoe UI", system-ui, sans-serif; --mono: "JetBrains Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:var(--font); color:var(--fg); background:#eef0f3; font-size:14px; }
+  .page { display:flex; gap:24px; padding:24px; align-items:flex-start; flex-wrap:wrap; }
+  .note { max-width:980px; padding:0 24px; color:var(--muted); font-size:12px; }
+  /* window frame */
+  .frame { width:360px; border-radius:var(--r-lg); box-shadow:0 10px 15px -3px #0000001a; overflow:hidden; background:var(--bg); border:1px solid var(--border); }
+  .titlebar { height:28px; background:var(--surface); display:flex; align-items:center; justify-content:space-between; padding:0 8px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--border); }
+  .titlebar button { border:0; background:transparent; cursor:pointer; color:var(--muted); font-size:14px; }
+  .app { width:360px; height:520px; display:flex; flex-direction:column; position:relative; }
+  .hdr { height:48px; display:flex; align-items:center; gap:8px; padding:0 16px; border-bottom:1px solid var(--border); }
+  .glyph { width:28px; height:28px; border-radius:var(--r-md); background:var(--primary); color:#fff; display:grid; place-items:center; font-weight:700; font-size:12px; }
+  .hdr .title { font-weight:600; color:var(--fg-strong); flex:1; }
+  .pill { border-radius:9999px; padding:2px 10px; font-size:12px; background:var(--primary-light); color:var(--primary); white-space:nowrap; }
+  .pill.gray { background:var(--surface); color:var(--muted); }
+  .pill.ok { background:#dcfce7; color:var(--ok); } .pill.err { background:#fee2e2; color:var(--rec); } .pill.blue { background:var(--primary-light); color:var(--primary); }
+  .content { flex:1; overflow-y:auto; padding:12px 16px; display:flex; flex-direction:column; gap:12px; }
+  .tabs { height:48px; display:flex; border-top:1px solid var(--border); }
+  .tabs button { flex:1; border:0; background:var(--bg); color:var(--muted); cursor:pointer; font:inherit; font-size:12px; }
+  .tabs button.on { color:var(--primary); font-weight:600; box-shadow: inset 0 2px 0 var(--primary); }
+  .sec-title { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin:0 0 4px; }
+  .src { display:flex; flex-direction:column; gap:4px; }
+  .row { display:flex; align-items:center; gap:8px; min-height:44px; padding:6px 8px; border:1px solid var(--border); border-radius:var(--r-md); cursor:pointer; background:var(--bg); }
+  .row:hover { background:var(--hover); }
+  .row.sel { border-color:var(--primary); background:var(--primary-light); }
+  .row .ico { width:24px; height:24px; border-radius:6px; display:grid; place-items:center; color:#fff; font-size:11px; font-weight:700; flex:none; }
+  .row .nm { flex:1; } .row .nm small { display:block; color:var(--muted); font-size:12px; }
+  .mini { width:36px; height:4px; background:var(--surface); border-radius:2px; overflow:hidden; }
+  .mini i { display:block; height:100%; background:var(--vu-them); width:0; }
+  select, .btn { font:inherit; }
+  select { width:100%; height:36px; border:1px solid var(--border); border-radius:var(--r-md); padding:0 8px; background:var(--bg); color:var(--fg); }
+  .banner { border-radius:var(--r-md); padding:8px 10px; font-size:12px; display:flex; flex-direction:column; gap:6px; }
+  .banner.warn { background:var(--warn-bg); color:var(--warn-fg); border:1px solid #fcd34d; }
+  .banner.err { background:#fee2e2; color:#991b1b; border:1px solid #fca5a5; }
+  .banner.info { background:var(--primary-light); color:#1e3a8a; border:1px solid #bfdbfe; }
+  .banner .acts { display:flex; gap:6px; flex-wrap:wrap; }
+  .btn { height:32px; padding:0 12px; border-radius:var(--r-md); border:1px solid var(--border); background:var(--bg); color:var(--fg); cursor:pointer; font-size:13px; }
+  .btn:hover { background:var(--hover); }
+  .btn.primary { background:var(--primary); border-color:var(--primary); color:#fff; } .btn.primary:hover { background:var(--primary-hover); }
+  .btn.danger { background:var(--rec); border-color:var(--rec); color:#fff; }
+  .btn:focus-visible, .row:focus-visible, .recbtn:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+  .vu { display:grid; grid-template-columns:92px 1fr 44px; align-items:center; gap:8px; font-size:12px; }
+  .bar { height:8px; border-radius:4px; background:var(--surface); overflow:hidden; position:relative; }
+  .bar i { position:absolute; left:0; top:0; bottom:0; width:0; transition: width 60ms linear; }
+  .bar .me { background:var(--vu-me); } .bar .them { background:var(--vu-them); }
+  .muted { color:var(--muted); font-size:12px; }
+  .consent { border:1px solid var(--border); border-radius:var(--r-md); padding:8px; display:flex; flex-direction:column; gap:6px; font-size:12px; }
+  .consent label { display:flex; gap:8px; align-items:flex-start; font-size:13px; color:var(--fg); cursor:pointer; }
+  .links { display:flex; gap:12px; } .links a { color:var(--primary); cursor:pointer; text-decoration:none; } .links a:hover { text-decoration:underline; }
+  .recwrap { display:flex; flex-direction:column; align-items:center; gap:4px; }
+  .footer { border-top:1px solid var(--border); padding:8px 16px; background:var(--bg); display:none; }
+  .footer.on { display:block; }
+  .consentrow { display:flex; gap:10px; align-items:center; }
+  .consentrow .cbox { flex:1; display:flex; flex-direction:column; gap:3px; font-size:12px; }
+  .consentrow label { display:flex; gap:6px; align-items:flex-start; font-size:12.5px; cursor:pointer; color:var(--fg); }
+  .consentrow .recbtn { width:56px; height:56px; flex:none; }
+  .more { color:var(--primary); font-size:12px; cursor:pointer; padding:4px 2px; background:none; border:0; text-align:left; }
+  .recbtn { width:64px; height:64px; border-radius:50%; border:0; background:var(--rec); cursor:pointer; display:grid; place-items:center; box-shadow:var(--shadow-md); }
+  .recbtn:disabled { background:#f3a3a3; cursor:not-allowed; }
+  .recbtn span { width:22px; height:22px; border-radius:50%; background:#fff; display:block; }
+  .timer { font-family:var(--mono); font-size:28px; color:var(--fg-strong); text-align:center; }
+  .ctrls { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; }
+  .ctrls .btn { height:44px; font-size:12px; padding:0 4px; }
+  .card { border:1px solid var(--border); border-radius:var(--r-lg); padding:12px; display:flex; flex-direction:column; gap:8px; box-shadow:var(--shadow-sm); }
+  .hist { display:flex; flex-direction:column; gap:6px; }
+  .hitem { border:1px solid var(--border); border-radius:var(--r-md); padding:8px; display:flex; flex-direction:column; gap:4px; }
+  .hitem .top { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+  .set { display:flex; justify-content:space-between; align-items:center; min-height:36px; border-bottom:1px solid var(--border); font-size:13px; gap:8px; }
+  .toast { position:absolute; left:16px; right:16px; bottom:60px; background:#1f2937; color:#fff; border-radius:var(--r-md); padding:8px 12px; font-size:12px; display:none; z-index:5; }
+  /* side panel */
+  .panel { width:420px; display:flex; flex-direction:column; gap:16px; }
+  .box { background:var(--bg); border:1px solid var(--border); border-radius:var(--r-lg); padding:12px 14px; box-shadow:var(--shadow-sm); }
+  .box h3 { margin:0 0 8px; font-size:14px; color:var(--fg-strong); }
+  .grid { display:flex; flex-wrap:wrap; gap:6px; }
+  .grid .btn.on { border-color:var(--primary); color:var(--primary); background:var(--primary-light); }
+  .taskbar { margin-top:10px; height:40px; background:#202020; border-radius:var(--r-md); display:flex; align-items:center; justify-content:flex-end; gap:10px; padding:0 12px; color:#ddd; font-size:12px; position:relative; }
+  .trayicon { width:24px; height:24px; display:grid; place-items:center; cursor:pointer; border-radius:4px; }
+  .trayicon:hover { background:#3a3a3a; }
+  .traymenu { position:absolute; right:40px; bottom:44px; background:#2b2b2b; color:#eee; border-radius:var(--r-md); box-shadow:var(--shadow-md); min-width:200px; display:none; z-index:20; padding:4px 0; }
+  .traymenu div { padding:6px 14px; cursor:pointer; font-size:13px; } .traymenu div:hover { background:#3d3d3d; }
+  .traytip { color:#bbb; }
+  @keyframes pulse { 0%{ transform:scale(1); opacity:1 } 50% { transform:scale(1.35); opacity:.55 } 100% { transform:scale(1); opacity:1 } }
+  .pulse { animation:pulse 1.2s ease-in-out infinite; transform-origin:center; }
+  @media (prefers-reduced-motion: reduce) { .pulse { animation:none; } }
+  /* floating indicator */
+  .indicator { position:fixed; top:24px; right:24px; width:180px; height:36px; border-radius:9999px; background:#fff; border:1px solid #fca5a5; box-shadow:var(--shadow-md); display:none; align-items:center; gap:6px; padding:0 10px; font-size:12px; z-index:30; cursor:grab; user-select:none; }
+  .indicator .dot { width:10px; height:10px; border-radius:50%; background:var(--rec-vivid); flex:none; }
+  .indicator b { color:var(--rec); } .indicator .t { font-family:var(--mono); } .indicator .s { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .indicator .ib { border:0; background:transparent; cursor:pointer; padding:2px; color:var(--muted); font-size:12px; }
+  .indicator.dotonly { width:20px; height:20px; padding:0; justify-content:center; }
+  .indicator.dotonly > :not(.dot) { display:none; }
+  /* onboarding modal */
+  .modal { position:absolute; inset:0; background:#0f172a66; display:none; align-items:center; justify-content:center; z-index:10; }
+  .sheet { width:320px; background:var(--bg); border-radius:var(--r-lg); padding:16px; display:flex; flex-direction:column; gap:10px; box-shadow:var(--shadow-md); }
+  .steps { display:flex; gap:6px; } .steps i { flex:1; height:4px; border-radius:2px; background:var(--border); } .steps i.on { background:var(--primary); }
+  .sheet h2 { margin:0; font-size:16px; color:var(--fg-strong); }
+  .check { color:var(--ok); font-size:13px; }
+</style>
+</head>
+<body>
+<p class="note">Прототип для docs/05-design-spec.md. Окно — 360×520 px. Уровни VU, таймер, сеть и ошибки здесь <b>имитируются</b> кнопками панели «Сценарии»; в приложении VU показывает только реальный сигнал. Внешних запросов нет.</p>
+<div class="page">
+  <div class="frame" aria-label="Окно IronMemo Recorder 360 на 520">
+    <div class="titlebar"><span>IronMemo Recorder</span><button id="btnClose" title="Скрыть в трей" aria-label="Скрыть в трей">×</button></div>
+    <div class="app" id="app">
+      <div class="hdr">
+        <div class="glyph" aria-hidden="true">IM</div>
+        <div class="title">IronMemo Recorder</div>
+        <span class="pill" id="planPill">1 240 кредитов</span>
+      </div>
+      <div class="content" id="view"></div>
+      <div class="footer" id="footer" aria-label="Согласие и запуск записи"></div>
+      <div class="tabs" role="tablist">
+        <button data-tab="rec" class="on" role="tab">Запись</button>
+        <button data-tab="hist" role="tab">История</button>
+        <button data-tab="set" role="tab">Настройки</button>
+      </div>
+      <div class="toast" id="toast" role="status"></div>
+      <div class="modal" id="onb" role="dialog" aria-label="Первый запуск">
+        <div class="sheet" id="onbSheet"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="box">
+      <h3>Трей: 6 состояний</h3>
+      <div class="grid" id="trayStates">
+        <button class="btn" data-tray="idle">Idle</button>
+        <button class="btn" data-tray="recording">Recording</button>
+        <button class="btn" data-tray="paused">Paused</button>
+        <button class="btn" data-tray="uploading">Uploading</button>
+        <button class="btn" data-tray="offline">Offline</button>
+        <button class="btn" data-tray="error">Error</button>
+      </div>
+      <div class="taskbar">
+        <span class="traytip" id="trayTip">IronMemo — готов к записи</span>
+        <div class="trayicon" id="trayIcon" title="Значок IronMemo в трее" role="button" aria-label="Значок в трее"></div>
+        <span>12:41</span>
+        <div class="traymenu" id="trayMenu"></div>
+      </div>
+      <p class="muted">Клик по значку открывает меню трея. Состояние меняется само при старте, паузе, отправке и ошибках.</p>
+    </div>
+    <div class="box">
+      <h3>Сценарии (имитация)</h3>
+      <div class="grid">
+        <button class="btn" id="scBt">Выбрать Bluetooth-микрофон</button>
+        <button class="btn" id="scSilence">Тишина от приложения 20 с</button>
+        <button class="btn" id="scClosed">Приложение закрылось</button>
+        <button class="btn" id="scDrm">Защищённый звук (DRM)</button>
+        <button class="btn" id="scExcl">Эксклюзивный режим</button>
+        <button class="btn" id="scOffline">Нет сети при отправке</button>
+        <button class="btn" id="scWin10">Windows 10 (19045)</button>
+        <button class="btn" id="scFree">Тариф Free</button>
+        <button class="btn" id="scLocal">Локальный режим</button>
+        <button class="btn" id="scLow">Мало кредитов</button>
+        <button class="btn" id="scReset">Сбросить</button>
+      </div>
+    </div>
+    <div class="box">
+      <h3>Онбординг и индикатор</h3>
+      <div class="grid">
+        <button class="btn primary" id="showOnb">Показать onboarding (3 шага)</button>
+        <button class="btn" id="showInd">Показать плавающий индикатор</button>
+      </div>
+      <p class="muted">Индикатор перетаскивается мышью; «•» сворачивает его до точки, скрыть полностью нельзя.</p>
+    </div>
+  </div>
+</div>
+
+<div class="indicator" id="ind" aria-label="Индикатор записи">
+  <span class="dot pulse" id="indDot"></span><b>REC</b><span class="t" id="indT">00:00:00</span><span class="s" id="indS">Zoom</span>
+  <button class="ib" id="indBm" title="Bookmark">🔖</button><button class="ib" id="indStop" title="Стоп">■</button><button class="ib" id="indMin" title="Свернуть до точки">•</button>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var SOURCES = [
+    { id: 'zoom', name: 'Zoom', sub: 'играет звук · 1 процесс', color: '#2d8cff', ini: 'Z', playing: true },
+    { id: 'teams', name: 'Microsoft Teams', sub: 'сейчас без звука · 5 процессов', color: '#5b5fc7', ini: 'T', playing: false },
+    { id: 'chrome', name: 'Google Chrome — все вкладки (Meet)', sub: 'играет звук · 9 процессов', color: '#34a853', ini: 'C', playing: true },
+    { id: 'telegram', name: 'Telegram', sub: 'сейчас без звука', color: '#27a7e7', ini: 'Tg', playing: false },
+    { id: 'whatsapp', name: 'WhatsApp', sub: 'сейчас без звука', color: '#25d366', ini: 'W', playing: false },
+    { id: 'discord', name: 'Discord', sub: 'сейчас без звука · 4 процесса', color: '#5865f2', ini: 'D', playing: false },
+    { id: 'slack', name: 'Slack', sub: 'сейчас без звука · 3 процесса', color: '#611f69', ini: 'S', playing: false },
+    { id: 'all', name: 'Весь звук ПК', sub: 'всё, что играет на устройстве вывода', color: '#6b7280', ini: '∑', playing: true }
+  ];
+  var NOTICE_EN = "Heads-up: I'm recording this call with IronMemo to take notes. If you'd rather not be recorded, tell me now and I'll stop.";
+  var NOTICE_RU = 'Предупреждаю: записываю этот звонок в IronMemo для заметок. Если вы против записи — скажите, и я остановлю.';
+  var PHONE_RU = 'Перед началом: я записываю звонок для заметок. Все согласны?';
+  var S = {};
+  function reset() {
+    S = { tab: 'rec', phase: 'idle', source: 'zoom', mic: 'builtin', consent: false, secs: 0, bookmarks: [], plan: 'paid',
+      credits: 1240, banner: null, tray: 'idle', win10: false, micOn: true, silence: false, offline: false, showAll: false,
+      history: [
+        { when: 'Сегодня 10:02', src: 'Zoom', dur: '00:42:10', st: 'ok', bm: ['00:07:12 — бюджет', '00:31:40 — сроки'] },
+        { when: 'Вчера 16:30', src: 'Telegram', dur: '00:18:03', st: 'queued', bm: [] },
+        { when: 'Вчера 11:15', src: 'Microsoft Teams', dur: '01:05:44', st: 'err', bm: [] },
+        { when: '21.12 09:00', src: 'Весь звук ПК', dur: '00:09:58', st: 'local', bm: [] }
+      ] };
+  }
+  reset();
+  var $ = function (id) { return document.getElementById(id); };
+  var view = $('view'), appEl = $('app'), lastTab = 'rec', lastMe = 0, lastThem = 0;
+  function fmt(t) { var h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60; return [h, m, s].map(function (x) { return String(x).padStart(2, '0'); }).join(':'); }
+  function srcName() { var s = SOURCES.filter(function (x) { return x.id === S.source; })[0]; return s ? s.name.split(' — ')[0] : ''; }
+  function toast(msg) { var t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(toast._t); toast._t = setTimeout(function () { t.style.display = 'none'; }, 2600); }
+  function plural(n, one, few, many) { var a = n % 10, b = n % 100; return a === 1 && b !== 11 ? one : (a >= 2 && a <= 4 && (b < 12 || b > 14) ? few : many); }
+  function credits(n) { return '≈ ' + n + ' ' + plural(n, 'кредит', 'кредита', 'кредитов'); }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+  function planPill() {
+    var p = $('planPill');
+    if (S.plan === 'local') { p.textContent = 'Локальный режим'; p.className = 'pill gray'; }
+    else if (S.plan === 'free') { p.textContent = 'Free · 150'; p.className = 'pill'; }
+    else { p.textContent = S.credits.toLocaleString('ru-RU') + ' кредитов'; p.className = 'pill'; }
+  }
+  function creditsLine() {
+    if (S.plan === 'local') return 'Запись сохранится на этом ПК, отправить можно после входа.';
+    if (S.plan === 'free') return 'Бесплатно обрабатываются первые 10 минут каждой записи.';
+    if (S.credits < 60) return 'Кредитов осталось на ~' + S.credits + ' мин. Запись продолжится, для отправки понадобится пополнение.';
+    return '≈ 1 кредит в минуту · хватит примерно на ' + Math.floor(S.credits / 60) + ' ч.';
+  }
+  function bannerHtml() {
+    var b = S.banner; if (!b) return '';
+    var acts = (b.acts || []).map(function (a, i) { return '<button class="btn' + (i === 0 ? ' primary' : '') + '" data-bact="' + a[1] + '">' + esc(a[0]) + '</button>'; }).join('');
+    return '<div class="banner ' + b.kind + '" role="alert"><div>' + esc(b.text) + '</div>' + (acts ? '<div class="acts">' + acts + '</div>' : '') + '</div>';
+  }
+  function vuHtml() {
+    return '<div><p class="sec-title">Уровни (VU)</p>' +
+      '<div class="vu"><span>Я (микрофон)</span><div class="bar" role="meter" aria-label="Уровень микрофона"><i class="me" id="vuMe"></i></div><span class="muted" id="vuMeDb">−∞ дБ</span></div>' +
+      '<div class="vu" style="margin-top:6px"><span>Собеседники</span><div class="bar" role="meter" aria-label="Уровень собеседников"><i class="them" id="vuThem"></i></div><span class="muted" id="vuThemDb">−∞ дБ</span></div></div>';
+  }
+  function renderRec() {
+    var h = '', footerHtml = '';
+    if (S.phase === 'idle') {
+      h += bannerHtml();
+      h += '<div><p class="sec-title">Что записываем</p><div class="src">';
+      var hidden = 0;
+      SOURCES.forEach(function (s) {
+        if (S.win10 && s.id !== 'all') return;
+        var playing = s.playing && !(S.silence && s.id === S.source);
+        // compact list: apps playing audio, the selected one and "whole PC"; silent apps fold under "show all"
+        if (!S.showAll && !s.playing && s.id !== S.source && s.id !== 'all') { hidden += 1; return; }
+        h += '<div class="row' + (S.source === s.id ? ' sel' : '') + '" tabindex="0" data-src="' + s.id + '" role="radio" aria-checked="' + (S.source === s.id) + '">' +
+          '<span class="ico" style="background:' + s.color + '">' + s.ini + '</span><span class="nm">' + esc(s.name) + '<small>' + esc(playing ? s.sub : s.sub.replace('играет звук', 'сейчас без звука')) + '</small></span>' +
+          (playing ? '<span class="mini"><i data-mini="' + s.id + '"></i></span>' : '') + '</div>';
+      });
+      if (hidden) h += '<button class="more" id="showAll">Показать все приложения (ещё ' + hidden + ', сейчас без звука)</button>';
+      else if (S.showAll && !S.win10) h += '<button class="more" id="showAll">Свернуть список</button>';
+      if (S.win10) h += '<p class="muted">На этой версии Windows (сборка 19045) запись отдельного приложения официально не поддерживается (нужна сборка 20348+). Доступен режим «Весь звук ПК».</p>';
+      h += '</div></div>';
+      h += '<div><p class="sec-title">Микрофон</p><select id="micSel" aria-label="Микрофон"><option value="builtin"' + (S.mic === 'builtin' ? ' selected' : '') + '>Встроенный микрофон (Realtek)</option><option value="bt"' + (S.mic === 'bt' ? ' selected' : '') + '>Гарнитура AirPods Pro (Bluetooth)</option><option value="usb">USB-микрофон</option></select></div>';
+      if (S.mic === 'bt') h += '<div class="banner warn" role="alert"><div>Микрофон Bluetooth-гарнитуры переключит её в режим HFP: звук в наушниках станет телефонного качества. Если звонок уже идёт через микрофон гарнитуры — вреда нет.</div><div class="acts"><button class="btn primary" id="btBuiltin">Встроенный микрофон</button><button class="btn" id="btKeep">Оставить гарнитуру</button></div></div>';
+      h += vuHtml();
+      h += '<p class="muted">' + esc(creditsLine()) + '</p>';
+      // consent + record button live in the pinned footer, always visible without scrolling
+      footerHtml = '<div class="consentrow"><div class="cbox"><label><input type="checkbox" id="consent"' + (S.consent ? ' checked' : '') + '> Я предупредил всех участников и получил согласие на запись</label>' +
+        '<div class="links"><a id="copyNotice" tabindex="0">Уведомление в чат</a><a id="phoneScript" tabindex="0">Что сказать по телефону</a></div>' +
+        '<span class="muted">Калифорния: Penal Code §632 и §632.7 — согласие всех сторон. ' + (S.consent ? 'Ctrl+Alt+Shift+R' : 'Отметьте согласие, чтобы начать') + '</span></div>' +
+        '<button class="recbtn" id="recBtn" aria-label="Начать запись"' + (S.consent ? '' : ' disabled') + '><span></span></button></div>';
+    } else if (S.phase === 'recording' || S.phase === 'paused') {
+      h += bannerHtml();
+      h += '<div class="timer" id="timer">' + fmt(S.secs) + '</div>';
+      h += '<p class="muted" style="text-align:center;margin:0">' + (S.phase === 'paused' ? 'Пауза' : 'Идёт запись') + ' · ' + esc(srcName()) + ' · микрофон ' + (S.micOn ? 'вкл' : 'выкл') + '</p>';
+      h += vuHtml();
+      h += '<div class="ctrls"><button class="btn" id="pauseBtn">' + (S.phase === 'paused' ? 'Дальше' : 'Пауза') + '</button><button class="btn danger" id="stopBtn">Стоп</button>' +
+        '<button class="btn" id="bmBtn" title="Ctrl+Alt+Shift+B">Bookmark ' + (S.bookmarks.length ? '(' + S.bookmarks.length + ')' : '') + '</button><button class="btn" id="micBtn">Микр. ' + (S.micOn ? 'вкл' : 'выкл') + '</button></div>';
+      h += '<p class="muted" id="credLive">' + (S.plan === 'local' ? 'Локальная запись' : credits(Math.max(1, Math.ceil(S.secs / 60)))) + '</p>';
+      h += '<div class="links"><a id="copyNotice" tabindex="0">Скопировать уведомление в чат</a></div>';
+    } else if (S.phase === 'saved') {
+      h += bannerHtml();
+      h += '<div class="card"><b>Запись сохранена</b><span class="muted">' + fmt(S.secs) + ' · ' + S.bookmarks.length + ' ' + plural(S.bookmarks.length, 'закладка', 'закладки', 'закладок') + ' · ' + Math.max(1, Math.round(S.secs * 6 / 1024)) + ' МБ · ' + esc(srcName()) + '</span>' +
+        (S.plan === 'local' ? '<span class="muted">Чтобы отправить в IronMemo, войдите в аккаунт.</span>' : '<button class="btn primary" id="uploadBtn">Отправить в IronMemo</button>') +
+        '<div class="grid"><button class="btn" id="expOpus">Экспорт .opus</button><button class="btn" id="expWav">Экспорт .wav</button><button class="btn" id="openDir">Открыть папку</button></div></div>';
+      h += '<button class="btn" id="newRec">Новая запись</button>';
+    }
+    view.innerHTML = h;
+    $('footer').innerHTML = footerHtml;
+    $('footer').classList.toggle('on', !!footerHtml);
+  }
+  function renderHist() {
+    var map = { ok: ['ok', 'Загружено'], queued: ['gray', 'В очереди'], err: ['err', 'Ошибка'], local: ['gray', 'Сохранено локально'], up: ['blue', 'Загружается 42 %'] };
+    var h = '<p class="sec-title">История</p><div class="hist">';
+    if (!S.history.length) h += '<p class="muted">Здесь появятся ваши записи. Начните с вкладки «Запись».</p>';
+    S.history.forEach(function (r, i) {
+      var m = map[r.st];
+      h += '<div class="hitem"><div class="top"><span><b>' + esc(r.src) + '</b> · ' + esc(r.dur) + '</span><span class="pill ' + m[0] + '">' + m[1] + '</span></div>' +
+        '<span class="muted">' + esc(r.when) + '</span>' +
+        (r.bm.length ? '<span class="muted">Закладки: ' + r.bm.map(esc).join('; ') + '</span>' : '') +
+        '<div class="grid">' + (r.st === 'err' ? '<button class="btn primary" data-retry="' + i + '">Повторить</button>' : '') +
+        (r.st === 'local' || r.st === 'queued' ? '<button class="btn" data-send="' + i + '">Отправить</button>' : '') +
+        '<button class="btn" data-exp="' + i + '">Экспорт</button></div></div>';
+    });
+    view.innerHTML = h + '</div>';
+  }
+  function renderSet() {
+    var rows = [['Микрофон по умолчанию', 'Встроенный'], ['Сжимать паузы при отправке (VAD)', 'вкл'], ['Папка записей', 'D:\\IronMemo'], ['Хранить локальные копии', '30 дней после загрузки'],
+      ['Запускать вместе с Windows', 'выкл'], ['Отправлять автоматически после «Стоп»', 'выкл'], ['Лимит длительности', '4 ч'], ['Язык', 'Русский'], ['Экспорт диагностики', 'без звука и токенов']];
+    view.innerHTML = '<p class="sec-title">Настройки</p>' + rows.map(function (r) { return '<div class="set"><span>' + esc(r[0]) + '</span><span class="muted">' + esc(r[1]) + '</span></div>'; }).join('') +
+      '<button class="btn" id="logoutBtn">' + (S.plan === 'local' ? 'Войти через браузер' : 'Выйти из аккаунта') + '</button>';
+  }
+  function render() {
+    planPill();
+    document.querySelectorAll('.tabs button').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === S.tab); });
+    if (S.tab !== lastTab) { view.scrollTop = 0; lastTab = S.tab; }
+    if (S.tab !== 'rec') { $('footer').innerHTML = ''; $('footer').classList.remove('on'); }
+    if (S.tab === 'rec') renderRec(); else if (S.tab === 'hist') renderHist(); else renderSet();
+    setBar('vuMe', 'vuMeDb', lastMe); setBar('vuThem', 'vuThemDb', lastThem);
+    renderTray();
+    renderIndicator();
+  }
+
+  // ---- tray ----
+  var TRAY = {
+    idle: { tip: 'IronMemo — готов к записи', menu: ['Начать запись…', 'Открыть', 'История', 'Настройки', 'Выход'] },
+    recording: { tip: 'Идёт запись · ', menu: ['Пауза', 'Bookmark', 'Стоп', 'Открыть'] },
+    paused: { tip: 'Пауза · ', menu: ['Продолжить', 'Стоп', 'Открыть'] },
+    uploading: { tip: 'Отправка 42 %', menu: ['Открыть', 'История', 'Выход'] },
+    offline: { tip: 'Нет сети · 2 записи в очереди', menu: ['Повторить сейчас', 'История'] },
+    error: { tip: 'Нет звука от Zoom', menu: ['Открыть'] }
+  };
+  function trayIconSvg(st) {
+    if (st === 'recording') return '<svg width="18" height="18" viewBox="0 0 18 18"><circle class="pulse" cx="9" cy="9" r="6" fill="#fb2c36"/></svg>';
+    if (st === 'paused') return '<svg width="18" height="18" viewBox="0 0 18 18"><rect x="4" y="3" width="3.5" height="12" rx="1" fill="#f59e0b"/><rect x="10.5" y="3" width="3.5" height="12" rx="1" fill="#f59e0b"/></svg>';
+    if (st === 'uploading') return '<svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7.5" fill="none" stroke="#3b82f6" stroke-width="1.5" stroke-dasharray="20 28"/><path d="M9 13V5M5.5 8.5 9 5l3.5 3.5" stroke="#3b82f6" stroke-width="1.8" fill="none"/></svg>';
+    if (st === 'offline') return '<svg width="18" height="18" viewBox="0 0 18 18"><path d="M5 13h8a3 3 0 0 0 0-6 4 4 0 0 0-7.6 1A2.5 2.5 0 0 0 5 13z" fill="none" stroke="#9ca3af" stroke-width="1.5"/><path d="M3 3l12 12" stroke="#9ca3af" stroke-width="1.5"/></svg>';
+    if (st === 'error') return '<svg width="18" height="18" viewBox="0 0 18 18"><path d="M9 2 17 16H1z" fill="#dc2626"/><rect x="8.2" y="6.5" width="1.6" height="5" fill="#fff"/><rect x="8.2" y="12.6" width="1.6" height="1.6" fill="#fff"/></svg>';
+    return '<svg width="18" height="18" viewBox="0 0 18 18"><rect x="6" y="2" width="6" height="9" rx="3" fill="#93c5fd"/><path d="M4 8a5 5 0 0 0 10 0M9 13v3" stroke="#93c5fd" stroke-width="1.5" fill="none"/></svg>';
+  }
+  function renderTray() {
+    var t = TRAY[S.tray];
+    $('trayIcon').innerHTML = trayIconSvg(S.tray);
+    var tip = t.tip;
+    if (S.tray === 'recording' || S.tray === 'paused') tip += srcName() + ' · ' + fmt(S.secs);
+    $('trayTip').textContent = tip;
+    $('trayMenu').innerHTML = t.menu.map(function (m) { return '<div data-menu="' + esc(m) + '">' + esc(m) + '</div>'; }).join('');
+    document.querySelectorAll('#trayStates .btn').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-tray') === S.tray); });
+  }
+  // ---- indicator ----
+  var indForced = false;
+  function renderIndicator() {
+    var ind = $('ind');
+    var show = S.phase === 'recording' || S.phase === 'paused' || indForced;
+    ind.style.display = show ? 'flex' : 'none';
+    $('indT').textContent = fmt(S.secs);
+    $('indS').textContent = srcName();
+    $('indDot').style.background = S.phase === 'paused' ? '#f59e0b' : '';
+    $('indDot').classList.toggle('pulse', S.phase !== 'paused');
+  }
+
+  // ---- actions ----
+  function startRec() {
+    if (!S.consent) return;
+    S.phase = 'recording'; S.secs = 0; S.bookmarks = []; S.tray = 'recording'; S.banner = null; render();
+  }
+  function stopRec() {
+    if (S.secs < 5) { S.phase = 'idle'; S.tray = 'idle'; S.consent = false; render(); toast('Слишком короткая запись (< 5 с) удалена. Отменить можно 10 с.'); return; }
+    S.phase = 'saved'; S.tray = 'idle'; S.banner = null; render();
+  }
+  function addBookmark() {
+    if (S.phase !== 'recording' && S.phase !== 'paused') { toast('Bookmark доступен во время записи'); return; }
+    S.bookmarks.push(fmt(S.secs)); toast('Закладка ' + fmt(S.secs)); render();
+  }
+  function copy(text, msg) {
+    var done = function () { toast(msg); };
+    try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).then(done, done); return; } } catch (e) { /* clipboard is optional in a file:// prototype */ }
+    done();
+  }
+  function upload() {
+    if (S.offline) { S.tray = 'offline'; S.history.unshift({ when: 'Только что', src: srcName(), dur: fmt(S.secs), st: 'queued', bm: S.bookmarks.slice() });
+      S.banner = { kind: 'info', text: 'Нет сети. Запись в очереди, отправим сами, когда сеть появится.', acts: [['Повторить сейчас', 'retry']] }; S.phase = 'idle'; S.consent = false; render(); return; }
+    S.tray = 'uploading'; render(); toast('Отправка… 42 %');
+    setTimeout(function () { S.tray = 'idle'; S.history.unshift({ when: 'Только что', src: srcName(), dur: fmt(S.secs), st: 'ok', bm: S.bookmarks.slice() }); S.phase = 'idle'; S.consent = false; render(); toast('Загружено. Транскрипт появится в IronMemo.'); }, 1500);
+  }
+
+  // ---- event delegation inside the app view ----
+  appEl.addEventListener('click', function (e) {
+    if (e.target.closest('#onb')) return;
+    var el = e.target.closest('[data-src],[data-bact],[data-retry],[data-send],[data-exp],button,a');
+    if (!el) return;
+    if (el.hasAttribute('data-src')) { S.source = el.getAttribute('data-src'); render(); return; }
+    if (el.hasAttribute('data-bact')) { var a = el.getAttribute('data-bact'); S.banner = null;
+      if (a === 'switch') { S.phase = S.phase === 'idle' ? 'idle' : S.phase; S.source = 'all'; S.silence = false; toast('Источник: Весь звук ПК'); }
+      if (a === 'newproc') toast('Продолжаю с новым окном Zoom'); if (a === 'stop') { stopRec(); return; } if (a === 'retry') { S.offline = false; S.tray = 'idle'; toast('Повторяю отправку…'); }
+      render(); return; }
+    if (el.hasAttribute('data-retry') || el.hasAttribute('data-send')) { var i = +(el.getAttribute('data-retry') || el.getAttribute('data-send')); S.history[i].st = 'up'; render(); setTimeout(function () { S.history[i].st = 'ok'; render(); }, 1200); return; }
+    if (el.hasAttribute('data-exp')) { toast('Экспорт: выберите .opus или .wav'); return; }
+    switch (el.id) {
+      case 'recBtn': startRec(); break;
+      case 'stopBtn': stopRec(); break;
+      case 'pauseBtn': S.phase = S.phase === 'paused' ? 'recording' : 'paused'; S.tray = S.phase; render(); break;
+      case 'bmBtn': addBookmark(); break;
+      case 'micBtn': S.micOn = !S.micOn; render(); break;
+      case 'copyNotice': copy(NOTICE_EN + '\n' + NOTICE_RU, 'Текст скопирован. Вставьте его в чат звонка.'); break;
+      case 'phoneScript': copy(PHONE_RU, 'Скажите вслух: «' + PHONE_RU + '» (участники по телефону не видят чат, §632.7)'); break;
+      case 'btBuiltin': S.mic = 'builtin'; render(); break;
+      case 'btKeep': toast('Оставлен микрофон гарнитуры. Частота сегментов будет записана как есть.'); break;
+      case 'uploadBtn': upload(); break;
+      case 'expOpus': toast('Сохранено: meeting.opus (Ogg Opus, стерео)'); break;
+      case 'expWav': toast('Сохранено: meeting.wav (PCM 16 бит, 48 кГц)'); break;
+      case 'openDir': toast('Открыта папка записей'); break;
+      case 'newRec': S.phase = 'idle'; S.consent = false; render(); break;
+      case 'showAll': S.showAll = !S.showAll; render(); break;
+      case 'logoutBtn': S.plan = S.plan === 'local' ? 'paid' : 'local'; render(); break;
+      default: break;
+    }
+  });
+  appEl.addEventListener('change', function (e) {
+    if (e.target.id === 'consent') { S.consent = e.target.checked; render(); }
+    if (e.target.id === 'micSel') { S.mic = e.target.value === 'bt' ? 'bt' : 'builtin'; render(); }
+  });
+  appEl.addEventListener('keydown', function (e) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.hasAttribute && e.target.hasAttribute('data-src')) { e.preventDefault(); S.source = e.target.getAttribute('data-src'); render(); }
+  });
+  document.querySelectorAll('.tabs button').forEach(function (b) { b.addEventListener('click', function () { S.tab = b.getAttribute('data-tab'); render(); }); });
+  document.addEventListener('keydown', function (e) {
+    if (!(e.ctrlKey && e.altKey && e.shiftKey)) return;
+    var k = e.key.toLowerCase();
+    if (k === 'r') { if (S.phase === 'recording' || S.phase === 'paused') stopRec(); else { S.tab = 'rec'; startRec(); } }
+    if (k === 'b') addBookmark();
+    if (k === 'p' && (S.phase === 'recording' || S.phase === 'paused')) { S.phase = S.phase === 'paused' ? 'recording' : 'paused'; S.tray = S.phase; render(); }
+  });
+  $('btnClose').addEventListener('click', function () { toast('Окно скрыто в трей (это не выход). Откройте его кликом по значку.'); });
+
+  // tray panel
+  document.querySelectorAll('#trayStates .btn').forEach(function (b) { b.addEventListener('click', function () { S.tray = b.getAttribute('data-tray'); renderTray(); }); });
+  $('trayIcon').addEventListener('click', function (e) { e.stopPropagation(); var m = $('trayMenu'); m.style.display = m.style.display === 'block' ? 'none' : 'block'; });
+  document.addEventListener('click', function () { $('trayMenu').style.display = 'none'; });
+  $('trayMenu').addEventListener('click', function (e) {
+    var it = e.target.closest('[data-menu]'); if (!it) return;
+    var m = it.getAttribute('data-menu');
+    if (m === 'Начать запись…' || m === 'Открыть') { S.tab = 'rec'; render(); toast(m === 'Открыть' ? 'Окно открыто' : 'Выберите источник и отметьте согласие'); }
+    else if (m === 'Пауза' || m === 'Продолжить') { S.phase = m === 'Пауза' ? 'paused' : 'recording'; S.tray = S.phase; render(); }
+    else if (m === 'Стоп') stopRec();
+    else if (m === 'Bookmark') addBookmark();
+    else if (m === 'История') { S.tab = 'hist'; render(); }
+    else if (m === 'Настройки') { S.tab = 'set'; render(); }
+    else if (m === 'Повторить сейчас') { S.offline = false; S.tray = 'idle'; render(); toast('Повторяю отправку…'); }
+    else if (m === 'Выход') toast(S.phase === 'recording' ? 'Идёт запись: выйти только после подтверждения' : 'Выход из IronMemo');
+  });
+
+  // scenarios
+  function scen(id, fn) { $(id).addEventListener('click', function () { fn(); render(); }); }
+  scen('scBt', function () { S.tab = 'rec'; S.mic = 'bt'; if (S.phase !== 'idle') { S.phase = 'idle'; } });
+  $('scBt').addEventListener('click', function () { var w = document.querySelector('.banner.warn'); if (w) w.scrollIntoView({ block: 'nearest' }); });
+  scen('scSilence', function () { S.silence = true; S.tray = 'error'; S.banner = { kind: 'warn', text: 'Нет звука от ' + srcName() + ' уже 20 с. Возможно, звонок идёт в другом приложении.', acts: [['Весь звук ПК', 'switch'], ['Скрыть', 'hide']] }; if (S.phase === 'idle' || S.phase === 'saved') { S.consent = true; startRec(); S.tray = 'error'; } });
+  scen('scClosed', function () { S.tray = 'error'; S.banner = { kind: 'err', text: srcName() + ' закрыт. Продолжить запись с новым окном ' + srcName() + '?', acts: [['Да', 'newproc'], ['Стоп', 'stop']] }; if (S.phase === 'idle' || S.phase === 'saved') { S.consent = true; startRec(); S.tray = 'error'; } });
+  scen('scDrm', function () { S.tray = 'error'; S.banner = { kind: 'err', text: srcName() + ' воспроизводит защищённый звук — Windows не даёт его записать.', acts: [['Понятно', 'hide']] }; });
+  scen('scExcl', function () { S.tray = 'error'; S.banner = { kind: 'err', text: 'Устройство вывода занято другим приложением в эксклюзивном режиме — звук записать нельзя.', acts: [['Как исправить', 'hide']] }; });
+  scen('scOffline', function () { S.offline = true; S.tray = 'offline'; toast('Сеть пропала: отправка встанет в очередь'); });
+  scen('scWin10', function () { S.win10 = !S.win10; S.source = S.win10 ? 'all' : 'zoom'; S.phase = 'idle'; });
+  scen('scFree', function () { S.plan = 'free'; });
+  scen('scLocal', function () { S.plan = 'local'; });
+  scen('scLow', function () { S.plan = 'paid'; S.credits = 15; });
+  scen('scReset', function () { reset(); indForced = false; });
+
+  // onboarding (3 steps)
+  var onbStep = 1, micTimer = null;
+  function onbRender() {
+    var steps = '<div class="steps"><i class="on"></i><i class="' + (onbStep > 1 ? 'on' : '') + '"></i><i class="' + (onbStep > 2 ? 'on' : '') + '"></i></div>';
+    var h = steps;
+    if (onbStep === 1) h += '<h2>Шаг 1. Вход</h2><p class="muted">Войдите, чтобы отправлять записи в IronMemo. Вход идёт в вашем браузере, пароль приложение не видит.</p><button class="btn primary" id="onbLogin">Войти через браузер</button><button class="btn" id="onbLocal">Продолжить без аккаунта</button>';
+    if (onbStep === 2) h += '<h2>Шаг 2. Проверка звука</h2><p class="muted">5 секунд: скажите пару слов — полоса «Я» должна ожить. Потом приложение проиграет свой WAV-клип и запишет сам себя, без звонка.</p>' + vuHtml() + '<p id="onbStatus" class="muted">Микрофон: не проверен</p><p id="onbStatus2" class="muted">Захват звука приложений: не проверен</p><button class="btn primary" id="onbMic">Проверить микрофон (5 с)</button><button class="btn" id="onbClip">Проверить захват звука (WAV-клип)</button><button class="btn" id="onbNext2">Дальше</button>';
+    if (onbStep === 3) h += '<h2>Шаг 3. Согласие участников</h2><p class="muted">Во многих штатах (например, Калифорния, Penal Code §632 и §632.7) запись разговора требует согласия всех участников. Перед каждой записью мы попросим подтвердить, что вы предупредили участников, и дадим текст для чата.</p><label class="muted"><input type="checkbox" id="onbOk"> Понятно</label><button class="btn primary" id="onbDone" disabled>Готово</button>';
+    $('onbSheet').innerHTML = h;
+  }
+  $('onbSheet').addEventListener('click', function (e) {
+    var id = e.target.id;
+    if (id === 'onbLogin') { S.plan = 'paid'; onbStep = 2; onbRender(); }
+    else if (id === 'onbLocal') { S.plan = 'local'; onbStep = 2; onbRender(); }
+    else if (id === 'onbMic') {
+      var left = 5; $('onbStatus').textContent = 'Говорите… 5';
+      clearInterval(micTimer);
+      micTimer = setInterval(function () { left -= 1; var st = $('onbStatus'); if (!st) { clearInterval(micTimer); return; } st.textContent = left > 0 ? 'Говорите… ' + left : '✓ Микрофон работает'; if (left <= 0) { clearInterval(micTimer); st.className = 'check'; } }, 1000);
+      onbMicActive = 5000; onbMicStart = Date.now();
+    }
+    else if (id === 'onbClip') { onbClipStart = Date.now(); var st2 = $('onbStatus2'); st2.textContent = 'Играет клип…'; setTimeout(function () { var s3 = $('onbStatus2'); if (s3) { s3.textContent = '✓ Захват звука приложений работает'; s3.className = 'check'; } }, 2200); }
+    else if (id === 'onbNext2') { onbStep = 3; onbRender(); }
+    else if (id === 'onbDone') { $('onb').style.display = 'none'; render(); toast('Готово. Выберите источник и начните запись.'); }
+  });
+  $('onbSheet').addEventListener('change', function (e) { if (e.target.id === 'onbOk') $('onbDone').disabled = !e.target.checked; });
+  $('showOnb').addEventListener('click', function () { onbStep = 1; onbRender(); $('onb').style.display = 'flex'; });
+  $('showInd').addEventListener('click', function () { indForced = true; renderIndicator(); });
+
+  // indicator: drag, minimize to dot, bookmark, stop
+  (function () {
+    var ind = $('ind'), drag = null;
+    ind.addEventListener('mousedown', function (e) { if (e.target.closest('.ib')) return; var r = ind.getBoundingClientRect(); drag = { dx: e.clientX - r.left, dy: e.clientY - r.top }; ind.style.cursor = 'grabbing'; });
+    document.addEventListener('mousemove', function (e) { if (!drag) return; ind.style.left = (e.clientX - drag.dx) + 'px'; ind.style.top = (e.clientY - drag.dy) + 'px'; ind.style.right = 'auto'; });
+    document.addEventListener('mouseup', function () { drag = null; ind.style.cursor = 'grab'; });
+    ind.addEventListener('dblclick', function () { if (ind.classList.contains('dotonly')) ind.classList.remove('dotonly'); else { S.tab = 'rec'; render(); toast('Открыто главное окно'); } });
+    $('indMin').addEventListener('click', function () { ind.classList.add('dotonly'); toast('Индикатор свёрнут до точки (двойной клик — развернуть)'); });
+    $('indBm').addEventListener('click', addBookmark);
+    $('indStop').addEventListener('click', function () { if (S.phase === 'recording' || S.phase === 'paused') stopRec(); else { indForced = false; renderIndicator(); } });
+  })();
+
+  // simulated meters + timer (prototype only)
+  var onbMicActive = 0, onbMicStart = 0, onbClipStart = 0, tick = 0;
+  function setBar(id, dbId, lvl) { var b = $(id); if (!b) return; b.style.width = Math.round(lvl * 100) + '%'; var d = $(dbId); if (d) d.textContent = lvl < 0.01 ? '−∞ дБ' : Math.round(20 * Math.log10(lvl)) + ' дБ'; }
+  setInterval(function () {
+    tick += 1;
+    var now = Date.now();
+    var speaking = (Math.sin(tick / 7) + 1) / 2;
+    var recActive = S.phase === 'recording';
+    var srcObj = SOURCES.filter(function (x) { return x.id === S.source; })[0] || SOURCES[0];
+    var me = (recActive && S.micOn) || (S.phase === 'idle' && S.tab === 'rec') ? 0.15 + 0.55 * speaking * Math.random() : 0;
+    var them = (recActive || S.phase === 'idle') && srcObj.playing && !S.silence ? 0.1 + 0.6 * (1 - speaking) * Math.random() : 0;
+    if ($('onb').style.display === 'flex') { me = now - onbMicStart < onbMicActive ? 0.2 + 0.6 * Math.random() : 0; them = now - onbClipStart < 2200 ? 0.3 + 0.5 * Math.random() : 0; }
+    lastMe = me; lastThem = them;
+    setBar('vuMe', 'vuMeDb', me); setBar('vuThem', 'vuThemDb', them);
+    document.querySelectorAll('[data-mini]').forEach(function (m) { m.style.width = Math.round((0.2 + 0.7 * Math.random()) * 100) + '%'; });
+  }, 66);
+  setInterval(function () {
+    if (S.phase !== 'recording') return;
+    S.secs += 1;
+    var t = $('timer'); if (t) t.textContent = fmt(S.secs);
+    var c = $('credLive'); if (c && S.plan !== 'local') c.textContent = credits(Math.max(1, Math.ceil(S.secs / 60)));
+    $('indT').textContent = fmt(S.secs);
+    if (S.tray === 'recording') $('trayTip').textContent = 'Идёт запись · ' + srcName() + ' · ' + fmt(S.secs);
+  }, 1000);
+
+  render();
+})();
+</script>
+</body>
+</html>

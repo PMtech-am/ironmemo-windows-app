@@ -35,7 +35,11 @@ try {
 }
 
 const missing = tokens.filter((t) => !text.includes(t));
-const present = forbid.filter((t) => text.toLowerCase().includes(t.toLowerCase()));
+// Forbidden tokens: a token that starts/ends with a word character only matches at word boundaries,
+// so "TBD" flags a placeholder but not the acronym "JTBD"; punctuation tokens ("TODO:", "<<<") stay substrings.
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const forbidRe = (t) => new RegExp(`${/^\w/.test(t) ? '(?<![\\w])' : ''}${esc(t)}${/\w$/.test(t) ? '(?![\\w])' : ''}`, 'i');
+const present = forbid.filter((t) => forbidRe(t).test(text));
 if (missing.length) console.error(`FAIL: missing tokens: ${missing.join(' | ')}`);
 if (present.length) console.error(`FAIL: forbidden tokens present: ${present.join(' | ')}`);
 if (missing.length || present.length) process.exit(1);

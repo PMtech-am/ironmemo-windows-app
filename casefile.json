@@ -1,0 +1,71 @@
+{
+  "_doc": "Configuration for the krokai legal-citation toolkit. Paths are relative to this file.",
+  "_sources": "Folders holding PRIMARY SOURCES ONLY - statutes, regulations, decisions, agency manuals as published. 🔴 Never put your own analysis here: a quotation copied out of your own memo would then verify against your own memo, and a mistake made once would validate itself forever.",
+  "sources": [
+    "law"
+  ],
+  "_drafts": "Your own writing, in tiers by what it costs to be wrong. Tier A is what gets filed. The tiers are reported separately so that noise in research notes can never flatter or alarm the numbers for the document that leaves the building.",
+  "drafts": [
+    {
+      "tier": "A",
+      "label": "product docs (PRD, architecture, legal UX)",
+      "path": "docs"
+    },
+    {
+      "tier": "A",
+      "label": "filed, and what it rests on",
+      "path": "case"
+    },
+    {
+      "tier": "B",
+      "label": "guides and checklists",
+      "path": "guides"
+    },
+    {
+      "tier": "C",
+      "label": "research and outside reviews",
+      "path": "research"
+    }
+  ],
+  "_bank": "The quote bank: every quotation you have personally opened and confirmed.",
+  "bank": "case/QUOTE-BANK.md",
+  "_queue": "Written by the stop hook. A to-do list of quotations that appeared in an answer and are not in the bank yet. NOT a second bank - the decision stays yours.",
+  "queue": "case/QUOTE-QUEUE.md",
+  "_fabrication_register": "Confirmed fabrications, with which model produced each. Include your own errors or the file is advertising, not statistics.",
+  "fabrication_register": "case/FABRICATION-REGISTER.md",
+  "_library_index": "One line per downloaded source. Checked BEFORE any web search.",
+  "library_index": "law/INDEX.md",
+  "_citation_packs": "Which bodies of law you cite. Run `krokai packs` to list what ships.",
+  "citation_packs": [
+    "us-federal"
+  ],
+  "_surnames": "🔴 The family names the outbound gate must never send. NO PATTERN CAN TELL A SURNAME FROM A GIVEN NAME, and one that guesses cuts the wrong token in a document full of judges', agencies' and statutes' names - so this is the one piece of redaction you configure by hand, here, where the matter is already identified. Given names, streets and cities are kept on purpose: a reviewer who sees `Maria [SURNAME], Studio City, 91604` can still reason about jurisdiction and local rules; one who sees `[NAME], [ADDRESS]` answers the general question instead of yours. LEAVING THIS EMPTY IS A CHOICE, and `krokai gate` prints that no surname was looked for - it used to print `clean` instead, which is how the feature stayed unimplemented for five releases.",
+  "surnames": [],
+  "language": "en",
+  "min_quote_length": 45,
+  "_drop_cyrillic_quotes": "Set true when you work in Russian but the law is in English: it stops your own commentary being checked against a corpus of US statutes.",
+  "drop_cyrillic_quotes": false,
+  "cache_dir": null,
+  "skip_dirs": [
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".playwright-mcp",
+    "archive",
+    "_archive"
+  ],
+  "_guard_watch": "Folders the PostToolUse hook watches. Keep it to what actually gets filed: a guard that fires on scratch notes gets ignored, and then it guards nothing.",
+  "guard_watch": [
+    "case",
+    "guides"
+  ],
+  "guard_ignore": [
+    "research",
+    "archive",
+    "_archive",
+    ".claude",
+    "answers"
+  ]
+}
