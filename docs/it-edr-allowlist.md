@@ -41,8 +41,8 @@ browser (sign-in, website links) and File Explorer ("Open folder").
 
 Child processes: `msedgewebview2.exe` (Microsoft Edge WebView2 Runtime, signed by Microsoft) for the window.
 
-Data (all builds): app data `%LOCALAPPDATA%\IronMemo Recorder\` (journal `outbox.sqlite3`, logs, `settings.json`);
-WebView2 profile `%LOCALAPPDATA%\com.ironmemo.recorder\`; recordings `Documents\IronMemo Recordings\` (one
+Data (all builds): `%LOCALAPPDATA%\com.ironmemo.recorder\` holds the app data (journal `outbox.sqlite3`, logs,
+`settings.json`) and the WebView2 profile; it is not the NSIS install folder. Recordings `Documents\IronMemo Recordings\` (one
 folder per recording with 30–60 s `seg-*.opus` files; exports and the diagnostics zip in `exports\`). For the
 MSIX, Windows redirects newly created AppData files into a private per-user, per-package location and removes it
 on uninstall. Uninstalling never deletes recordings.
@@ -65,10 +65,18 @@ with the product ID from the Store page). Removal: `Get-AppxPackage *IronMemoRec
 The `*_test.msix` + `.cer` from CI are signed with a throwaway self-signed certificate: internal testers only,
 never for a fleet.
 
-- Exit code 0 means success (`/S` install and uninstall are exercised by `packaging/tests/silent-install-test.ps1`).
+- Installer exit code 0 means success; for the uninstaller see below (`/S` install and uninstall are exercised by
+  `packaging/tests/silent-install-test.ps1`).
 - In silent mode the NSIS installer and uninstaller close a running IronMemo Recorder through the Restart Manager
   (exact exe path, forced). Do not push updates while people record: the recording is cut, and the crash journal
   is designed to restore it on the next start minus the last few seconds.
+- `uninstall.exe /S` returns 0 at once: the NSIS uninstaller copies itself to `%TEMP%` as `Un.exe`, starts the copy
+  and exits; the copy does the work. If at that moment a process the uninstaller may not close has the exe open, the
+  copy stops before deleting anything (the Tauri script calls `Abort`; NSIS documents exit code 2 for that).
+  Measured on Windows 11: the system service Inventory and Compatibility Appraisal (`svchost.exe`, session 0) reads a
+  freshly run exe for about a second after the app exits; antivirus scans can do the same. In scripts, wait about
+  5 s after the app has exited, run the uninstaller, then check that
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\IronMemo Recorder` is gone, and run it again if not.
 - Newer MSI versions replace older ones; downgrades are refused.
 - Use one installer type per machine: the MSI looks up the folder of an earlier NSIS install in
   `HKCU\Software\Oxford Construction LLC\IronMemo Recorder` and reuses it when found.
