@@ -1,9 +1,23 @@
 //! capture-win — Windows (WASAPI) implementation of `audio_pipeline::AudioPlatform` / `CaptureSource`.
 //!
-//! At the contract freeze this crate holds the OS build probe used for capability detection. The capture
-//! implementation (per-process loopback by root PID tree, device-loopback fallback, microphones, Bluetooth
-//! detection, session meters for the silent-capture detector, explicit exclusive-mode/DRM errors) is added
-//! by the capture leaf against the frozen traits.
+//! - [`WindowsAudioPlatform`]: per-process loopback by root PID tree (build-gated, PID-reuse checked),
+//!   device loopback of an output device ("system output"), microphones with Bluetooth / built-in flags
+//!   read from device properties, session meters for the "plays but capture is silent" detector, explicit
+//!   exclusive-mode and device-lost errors, keep-awake, free disk space and a test tone.
+//! - Pure, OS-independent logic (unit-tested without audio hardware): [`apps`] (root-process grouping),
+//!   [`classify`] (microphone classes), [`convert`] (sample formats), [`detect`] (silent-capture
+//!   detector), [`hresult`] (HRESULT to error mapping).
+
+pub mod apps;
+pub mod classify;
+pub mod convert;
+pub mod detect;
+pub mod hresult;
+#[cfg(windows)]
+mod win;
+
+#[cfg(windows)]
+pub use win::{process_start_time_ms, render, WindowsAudioPlatform};
 
 use audio_pipeline::ipc::ProcessCaptureSupport;
 use audio_pipeline::{PROCESS_CAPTURE_MIN_BUILD_EXPERIMENTAL, PROCESS_CAPTURE_MIN_BUILD_OFFICIAL};
