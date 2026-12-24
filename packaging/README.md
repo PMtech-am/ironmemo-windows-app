@@ -1,0 +1,187 @@
+# packaging/ — сборка установщиков IronMemo Recorder
+
+Каналы и правила — в `PACKAGING.md` и `docs/04-windows-tech-architecture.md` §13–§15. Здесь — как собрать
+каждый артефакт руками и в CI и что из этого только для тестов.
+Документы для людей вне разработки: `docs/ms-store-submission-pack.md` (Partner Center, каналы A и B),
+`docs/it-edr-allowlist.md` (одна страница для корпоративного ИТ и EDR), `docs/manual-test-checklist.md`
+(ручная проверка на реальных звонках за 5 минут).
+
+Главное различие: `tauri build` собирает **только** NSIS `*-setup.exe` и MSI. MSIX он не собирает (issue
+tauri #4818); MSIX делает отдельный скрипт `packaging/msix/build-msix.ps1` через `makeappx`.
+
+## Что где лежит
+
+| Путь | Что это |
+|---|---|
+| `src-tauri/tauri.windows.conf.json` | Windows-часть конфига Tauri (сливается поверх `tauri.conf.json`): NSIS `installMode: currentUser`, языки NSIS English + Russian, WebView2 `embedBootstrapper`, WiX `en-US` и закреплённый `upgradeCode`, `allowDowngrades: false`. Подписи здесь нет — она только в CI |
+| `packaging/nsis/tauri.microsoftstore.conf.json` | вариант для Store-листинга EXE/MSI (канал A): WebView2 `offlineInstaller`, автономный установщик (+≈127 МБ по документации Tauri) |
+| `packaging/nsis/ci-signing.ps1` | помощник CI: секреты окружения `release-windows` → merge-конфиг подписи для `tauri bundle` |
+| `packaging/msix/AppxManifest.xml` | шаблон манифеста MSIX (каналы B и C) |
+| `packaging/msix/Assets/*.png` | 25 картинок с квалификаторами `scale-100/200/400`, `targetsize-16…256`, `altform-unplated` |
+| `packaging/msix/make-assets.py` | генератор этих картинок из `packaging/icon-source/ironmemo-recorder-1024.png` (Pillow) |
+| `packaging/msix/build-msix.ps1` | сборка MSIX: staging → `makepri` → `makeappx pack` → подпись тестовым сертификатом |
+| `packaging/tests/silent-install-test.ps1` | тест тихой установки NSIS, запуска и тихого удаления |
+| `.github/workflows/release-windows.yml` | CI-конвейер релиза |
+
+## 1. NSIS и MSI локально
+
+```bash
+# Git Bash, из корня репозитория
+export PATH="/c/Users/user/.cargo/bin:$PATH"
+export npm_config_cache="D:/CLAUDE PROJECT/Temp/ironmemo-win/npm-cache"
+# Только на ПК с Kaspersky: см. «Известные проблемы», п. 1
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_DEBUG_ASSERTIONS=true
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OVERFLOW_CHECKS=true
+npm run tauri build
+node scripts/gates/verify-artifacts.mjs
+```
+
+Результат: `target/release/bundle/nsis/IronMemo Recorder_<версия>_x64-setup.exe` и
+`target/release/bundle/msi/IronMemo Recorder_<версия>_x64_en-US.msi`. При первой сборке Tauri скачивает NSIS,
+`nsis_tauri_utils`, WiX 3.14 и загрузчик WebView2 (нужен доступ к github.com и go.microsoft.com). Для MSI на
+машине должен быть компонент Windows VBSCRIPT (на этом ПК есть, MSI собрался).
+
+Что настроено в `tauri.windows.conf.json` и почему:
+
+- `nsis.installMode: currentUser` — установка без прав администратора в `%LOCALAPPDATA%\IronMemo Recorder`,
+  ключи в HKCU. MSI у Tauri всегда per-machine (нужен администратор) — это канал для ИТ.
+- `webviewInstallMode: embedBootstrapper` — загрузчик WebView2 (≈1,8 МБ) внутри установщика; на Windows 11 и
+  на машинах с WebView2 он не запускается. `downloadBootstrapper` (по умолчанию у Tauri) не берём: он качает
+  загрузчик через PowerShell, что не любят EDR и прокси.
+- `nsis.languages: ["English", "Russian"]` — язык установщика выбирается по языку Windows (интерфейс
+  приложения тоже RU/EN). MSI один, `en-US`.
+- `wix.upgradeCode` закреплён значением, которое Tauri сейчас выводит из productName
+  (`npx tauri inspect wix-upgrade-code`). Так переименование продукта не сломает обновление MSI. Менять нельзя.
+- `allowDowngrades: false` — тихая установка не ставит старую версию поверх новой (у журнала SQLite есть
+  миграции схемы; старая версия не обязана читать новую схему).
+
+Тихая установка и удаление (для ИТ): `"<setup>.exe" /S`, удаление
+`"%LOCALAPPDATA%\IronMemo Recorder\uninstall.exe" /S`; MSI — `msiexec /i "<файл>.msi" /quiet /norestart` и
+`msiexec /x "<файл>.msi" /quiet /norestart`. Удалятор NSIS без `/DELETEAPPDATA` оставляет данные приложения и
+ключ `HKCU\Software\Oxford Construction LLC\IronMemo Recorder` (запомненная папка установки).
+
+Store-листинг EXE/MSI (канал A) требует автономного установщика:
+
+```bash
+npm run tauri build -- --config packaging/nsis/tauri.microsoftstore.conf.json
+```
+
+Файлы получаются с теми же именами, что и обычные, поэтому собирайте этот вариант отдельно (в отдельном
+клоне или после копирования обычных артефактов). Подпись Authenticode для канала A обязательна (политика
+Store 10.2.9) — это делает CI.
+
+## 2. MSIX (каналы B и C)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps1 -OutDir "D:\CLAUDE PROJECT\Temp\ironmemo-win\msix-out"
+```
+
+Нужен уже собранный `target\release\ironmemo-recorder.exe` (п. 1), иначе скрипт падает с понятным сообщением.
+`-OutDir` обязан лежать вне репозитория. Скрипт:
+
+1. находит `makeappx.exe`, `makepri.exe`, `signtool.exe` в
+   `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\` (или в новейшем SDK, или в `-SdkBinDir`);
+2. проверяет, что exe — PE для выбранной архитектуры (`-Arch x64` по умолчанию), что в `tauri.conf.json` нет
+   `bundle.resources` / `externalBin` (MSIX несёт только exe), что картинки на месте и нужного размера;
+3. собирает `<OutDir>\layout-x64` (exe + `Assets\` + манифест с вписанными через XML DOM `Identity`:
+   версия из `tauri.conf.json` как `a.b.c.0`, Publisher, Name, архитектура);
+4. строит `resources.pri` (`makepri`), чтобы `Assets\Square44x44Logo.png` и другие ссылки манифеста
+   разрешались в файлы нужного масштаба;
+5. `makeappx pack /h SHA256 /d <layout> /p <out>.msix`;
+6. канал Test: создаёт временный самоподписанный сертификат `CN=Oxford Construction LLC TEST` в
+   `Cert:\CurrentUser\My` (ключ неэкспортируемый), подписывает `signtool sign /fd SHA256 /sha1 <отпечаток> /s My`,
+   кладёт рядом только публичную часть (`.cer`) и **всегда** удаляет сертификат вместе с ключом в блоке
+   `finally` (проверяет, что контейнера ключа больше нет). PFX не создаётся, в Root / TrustedPeople и в хранилища
+   LocalMachine ничего не добавляется;
+7. печатает `MSIX BUILT <полный путь>.msix <размер> bytes` (или `MSIX BUILD FAILED: …` и код 1).
+
+**Только для тестов (канал C):** такой MSIX подписан одноразовым сертификатом, которого больше нет; каждая
+сборка — новый сертификат. Чтобы поставить его на машину тестера, администратор этой машины сам
+импортирует `.cer` этой сборки в `Cert:\LocalMachine\TrustedPeople` (это изменение настроек безопасности —
+ручной шаг человека, скрипты его не делают) и ставит `Add-AppxPackage <файл>.msix`. Без доверия к
+сертификату на машине с режимом разработчика можно зарегистрировать распакованный layout:
+`Add-AppxPackage -Register <OutDir>\layout-x64\AppxManifest.xml`.
+
+Канал B (Store): `-Channel Store -IdentityName <Name> -Publisher <CN=…>` — значения со страницы Product
+identity в Partner Center. Пакет не подписывается: Store подписывает его сам после сертификации.
+
+Особенности MSIX, которые надо помнить: записи HKCU изнутри пакета виртуализуются (поэтому deep link
+`ironmemo` и автозапуск объявлены в манифесте; автозапуск `Enabled="false"`); удаление пакета стирает его
+AppData; апдейтер приложения в MSIX выключен (обновляет Store); `MinVersion` = Windows 11 (10.0.22000.0),
+потому что MSIX не может нести установщик WebView2, а в Windows 11 он встроен.
+
+Картинки: `python -I packaging/msix/make-assets.py` перегенерирует `Assets\` из иконки 1024 px;
+`--check` сравнивает с закоммиченными по пикселям и падает, если они устарели. PNG закоммичены, поэтому
+скрипту сборки и CI Python не нужен.
+
+## 3. Тест тихой установки
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1
+```
+
+Берёт новейший `target\release\bundle\nsis\*-setup.exe`, записывает состояние ДО и **прерывается, ничего не
+меняя**, если найдёт установку или её части (папку установки, ключ удаления, запись удаления с тем же
+DisplayName в HKCU/HKLM, ключ `HKCU\Software\Oxford Construction LLC\IronMemo Recorder`, ключ схемы
+`ironmemo`, ярлыки, значение автозапуска, которое удалятор стирает по имени). Дальше: `setup.exe /S` в Job
+Object → ожидание по дескриптору → запуск установленного exe с `IRONMEMO_DATA_DIR` (по умолчанию
+`D:\CLAUDE PROJECT\Temp\ironmemo-win\silent-install-data`) и `WEBVIEW2_USER_DATA_FOLDER` внутри неё →
+PID жив все 10 с (`-AliveSeconds`, как в TEST.md §6) → остановка `TerminateProcess` по сохранённому дескриптору (никогда по имени образа) →
+`uninstall.exe /S` в Job Object (job дожидается и копии удалятора, которую NSIS запускает из TEMP) → проверка,
+что папка, ключ удаления, ключ схемы и ярлыки исчезли → удаление только того, что создал сам тест.
+Итог — строка `SILENT INSTALL OK` (или `SILENT INSTALL FAILED` / `ABORTED` с причинами и кодом 1).
+`/DELETEAPPDATA` тест не передаёт, чтобы удалятор не стёр папки `%APPDATA%\com.ironmemo.recorder` /
+`%LOCALAPPDATA%\com.ironmemo.recorder`, которые тест не создавал; в `%APPDATA%` тест не заглядывает.
+
+## 4. CI: `.github/workflows/release-windows.yml`
+
+Запуск: тег `v*` или вручную (`workflow_dispatch`). Все job'ы — `windows-latest` (Windows Server 2025; NSIS
+в образе нет, Tauri скачивает его сам). Права по умолчанию `contents: read`, `contents: write` — только у
+job'а черновика релиза. Actions закреплены полными SHA коммитов.
+
+| Job | Что делает |
+|---|---|
+| `checks` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace --locked`, сборка UI, гейты: `check-ipc-sync --handlers`, `check-freeze`, `check-os-agnostic`, `verify-workspace`, `verify-layout`, `scan-trackers`, `scan-token-logging`, `check-msix-manifest`, `scan-placeholders`, `check-workflow` |
+| `build` (Environment `release-windows`) | `scan-secrets`; `npm ci`; `tauri build --no-bundle` (без секретов); `ci-signing.ps1`; `tauri bundle` NSIS + MSI (подпись, если есть секреты); тестовый MSIX (канал C) и, если заданы переменные Partner Center, Store-MSIX (канал B); `verify-artifacts`; `SHA256SUMS.txt`; загрузка артефактов; тест тихой установки на чистом раннере |
+| `release` (только теги `v*`) | черновик GitHub Release со всеми файлами и `SHA256SUMS.txt` |
+
+Секреты и переменные окружения `release-windows` (всё необязательно; без них сборка просто не подписана):
+
+| Имя | Тип | Зачем |
+|---|---|---|
+| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | secrets | Azure Artifact Signing (Basic $9.99 в месяц) через `artifact-signing-cli` в `signCommand` |
+| `ARTIFACT_SIGNING_ENDPOINT`, `ARTIFACT_SIGNING_ACCOUNT`, `ARTIFACT_SIGNING_PROFILE` | variables | адрес, аккаунт и профиль сертификата Artifact Signing |
+| `WINDOWS_CERTIFICATE_PFX_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` | secrets | OV-сертификат файлом .pfx (такие выдавали до 2023-06-01; новые OV-ключи живут в железе или облачном HSM) |
+| `WINDOWS_TIMESTAMP_URL` | variable | RFC 3161 TSA для PFX-пути (по умолчанию `http://timestamp.digicert.com`) |
+| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secrets | подпись артефактов апдейтера (`.sig`); ключ живёт только здесь, никогда на рабочем ПК |
+| `MSIX_STORE_IDENTITY_NAME`, `MSIX_STORE_PUBLISHER` | variables | Identity из Partner Center для Store-MSIX |
+
+EV-сертификат не нужен: с 2024 года он не даёт преимущества в SmartScreen; варианты — OV Authenticode или
+Azure Artifact Signing.
+
+Ограничение GitHub: на тарифе Free секреты окружений и required reviewers доступны только в публичных
+репозиториях; на Pro/Team reviewers в приватных репозиториях тоже недоступны. В приватном репозитории на Free
+сборка пойдёт без подписи. Варианты (docs/04 §15): отдельный публичный репозиторий релизов; GitHub Enterprise;
+приватный репозиторий с защищёнными тегами `v*` и минимумом коллабораторов.
+
+Артефакты в `SHA256SUMS.txt` и в релизе переименованы без пробелов (`IronMemo-Recorder_<версия>_x64-setup.exe`),
+потому что GitHub всё равно заменяет пробелы в именах файлов релиза.
+
+## 5. Известные проблемы и непроверенное
+
+1. **Kaspersky на этом ПК блокирует release-сборку.** Сборочные скрипты `tauri-runtime` и
+   `tauri-runtime-wry`, слинкованные с профилем release (`strip = true`, без debug-assertions), антивирус удаляет
+   или не даёт запустить (`os error 5`, повтор не помогает). Обход без изменения настроек антивируса — три
+   переменные `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_*` из п. 1: они меняют только сборку build-скриптов и
+   proc-macro, а сам exe собирается прежним release-профилем. Постоянное решение — секция
+   `[profile.release.build-override]` (`strip = false`, `debug-assertions = true`, `overflow-checks = true`) в
+   корневом `Cargo.toml` (файл ведёт драйвер). В CI антивируса нет, переменные не нужны.
+2. Работает ли deep link `ironmemo://…` внутри MSIX через argv (как в NSIS/MSI), не проверено: манифест
+   объявляет `uap:Protocol`, а передача URL в командную строку упакованного full-trust приложения
+   документацией Microsoft явно описана только для `uap3:Protocol Parameters="&quot;%1&quot;"`. Проверить на
+   канале C; если URL не приходит, перейти на `uap3:Protocol` (сейчас гейт требует именно `uap:Protocol`).
+3. Подпись в CI (Artifact Signing и PFX) не запускалась: секретов ещё нет. Без секретов путь «без подписи»
+   проверен локально.
+4. Установщики, собранные в этом листе, содержат каркас приложения (скрытое главное окно без логики);
+   драйвер пересоберёт их после интеграции теми же командами.
