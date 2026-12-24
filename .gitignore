@@ -22,6 +22,8 @@ secrets/
 *.log
 # test artefacts
 tests-e2e/out/
+# delivered installers copied by scripts/collect-artifacts.ps1 (hashes in docs/08-build-report.md)
+artifacts/
 # krokai tool output (regenerable)
 reports/
 
