@@ -24,7 +24,8 @@ the app runs, and fails on a non-zero Un.exe exit code.
 ## Git
 main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-checks) -> 58c858a (D21) -> c4dd80c
 (docs/07) -> a90213a (docs/08) -> e69edbb (silent-install test, D22) -> 72d9cbf (D22 docs, IT note, data folder per
-D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> root-result commit. No remote, not
+D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> launch tests remove the empty default
+data folder (this commit). No remote, not
 pushed. The four wave-3 worktrees were removed on 2026-12-24 (branches leaf/1.3.1..1.3.4 kept, all merged into main);
 their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-unlazy\.
 
@@ -61,6 +62,8 @@ judges Un.exe (QUESTIONS.md, open question 7 for the stock Tauri behaviour).
 - The permission classifier refused (Undermining Oversight): MSIX registration (Add-AppxPackage -Register, D20), a
   read-only process/registry state query, and a standalone script compiling the Restart Manager probe for a control
   run. Diagnostics therefore live inside the committed tests (silent-install-test.ps1: probe + positive control).
+- Every app start creates an empty %LOCALAPPDATA%\com.ironmemo.recorder even with IRONMEMO_DATA_DIR and
+  WEBVIEW2_USER_DATA_FOLDER set (0 files, isolation holds); the launch tests remove it if it was absent before.
 - Thresholds: AUDIO-POLICY.md "Пороги и эвристики".
 
 ## Open bugs

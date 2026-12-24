@@ -7,6 +7,28 @@
 
 Add-Type -Path (Join-Path $PSScriptRoot 'install\InstallTestNative.cs')
 
+# Tauri creates the app's default data folder %LOCALAPPDATA%\<identifier> at every start even when IRONMEMO_DATA_DIR
+# and WEBVIEW2_USER_DATA_FOLDER point elsewhere; it stays empty (measured 2026-12-24: 0 files). Remembered when this
+# file is dot-sourced, before any launch; Remove-DefaultDataDirIfCreated deletes it afterwards only if it was absent
+# before and is still empty, so a measurement leaves the user's profile as it found it.
+$script:ImDefaultDataDir = Join-Path $env:LOCALAPPDATA ((Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json).identifier)
+$script:ImDefaultDataDirExisted = Test-Path -LiteralPath $script:ImDefaultDataDir
+
+function Remove-DefaultDataDirIfCreated {
+    # Returns a note for the log.
+    $dir = $script:ImDefaultDataDir
+    if ($script:ImDefaultDataDirExisted) { return "$dir existed before the test; left as it was" }
+    if (-not (Test-Path -LiteralPath $dir)) { return "$dir not created" }
+    $files = @(Get-ChildItem -LiteralPath $dir -Recurse -Force -File -ErrorAction SilentlyContinue).Count
+    if ($files -gt 0) { return "WARNING: the app created $dir with $files file(s) despite IRONMEMO_DATA_DIR; left in place" }
+    for ($attempt = 1; $attempt -le 8 -and (Test-Path -LiteralPath $dir); $attempt++) {
+        if ($attempt -gt 1) { Start-Sleep -Milliseconds 500 }
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $dir) { return "WARNING: could not remove the empty $dir" }
+    return "removed the empty $dir that the app created"
+}
+
 function Start-AppInJob {
     # Starts <Exe> with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER pointed into <DataDir> (so the app writes
     # nothing to the user's profile) inside a new Job Object. Returns the JobProcess.

@@ -45,6 +45,11 @@ $failures = New-Object System.Collections.Generic.List[string]
 $proc = $null
 $summary = ''
 $workFull = [System.IO.Path]::GetFullPath($WorkDir)
+# Tauri creates the app's default data folder %LOCALAPPDATA%\<identifier> at every start even when IRONMEMO_DATA_DIR
+# and WEBVIEW2_USER_DATA_FOLDER point elsewhere; it stays empty. Removed afterwards only if it was absent before and
+# is still empty.
+$defaultDataDir = Join-Path $env:LOCALAPPDATA ((Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json).identifier)
+$defaultDataDirExisted = Test-Path -LiteralPath $defaultDataDir
 
 function Remove-WorkDir {
     if (-not (Test-Path -LiteralPath $workFull)) { return }
@@ -160,6 +165,16 @@ try {
     }
     Remove-Item Env:\IRONMEMO_DATA_DIR -ErrorAction SilentlyContinue
     Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+    if (-not $defaultDataDirExisted -and (Test-Path -LiteralPath $defaultDataDir)) {
+        $files = @(Get-ChildItem -LiteralPath $defaultDataDir -Recurse -Force -File -ErrorAction SilentlyContinue).Count
+        if ($files -eq 0) {
+            Remove-Item -LiteralPath $defaultDataDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $defaultDataDir) { Write-Step "WARNING: could not remove the empty $defaultDataDir" }
+            else { Write-Step "cleanup     : removed the empty $defaultDataDir that the app created" }
+        } else {
+            Write-Step "WARNING: the app created $defaultDataDir with $files file(s) despite IRONMEMO_DATA_DIR; left in place"
+        }
+    }
     if (-not $Keep) {
         try { Remove-WorkDir; Write-Step "cleanup     : removed $workFull" } catch { $failures.Add("cleanup: $($_.Exception.Message)") }
     } else {

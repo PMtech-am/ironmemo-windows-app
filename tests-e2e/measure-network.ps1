@@ -84,6 +84,7 @@ try {
 } finally {
     $note = Stop-AppJob $job
     Write-Output "  cleanup: $note"
+    Write-Output "  cleanup: $(Remove-DefaultDataDirIfCreated)"
 }
 
 if ($exited) {
