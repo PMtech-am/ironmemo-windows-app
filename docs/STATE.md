@@ -1,11 +1,11 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 ~02:05 local (UTC-05:00).
+Updated: 2026-12-24 01:57 local (UTC-05:00).
 
 ## Last finished stage
 Stage 7 complete on the driver's side: code integrated (node-1.3 ALL MET 7/7), E2E tests and real measurements
 (leaf-1.4.1 ALL MET 9/9, docs/07-test-report.md), installers built and checked (leaf-1.4.2 ALL MET 6/6,
-docs/08-build-report.md), node-1.4 ALL MET 3/3 (second run, 01:45-02:00; the first run at 01:23 failed on the silent
+docs/08-build-report.md), node-1.4 ALL MET 3/3 (second run, finished 01:53:55; the first run at 01:23 failed on the silent
 uninstall, decision D22), delivered copies in artifacts/ (hashes in docs/08, root R7). docs/FINAL-REPORT.md written.
 D21: WebView2 background traffic off (0 outbound connections in 150 s and 300 s).
 D22: the stock Tauri uninstaller asks the Restart Manager who uses the exe and, in silent mode, aborts without removing
