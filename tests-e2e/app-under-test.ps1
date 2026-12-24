@@ -1,0 +1,73 @@
+# Shared helpers for the measurement scripts (dot-sourced): start the app under test inside its own Job Object,
+# list its process tree safely, and stop exactly what was started.
+#
+# Safety rules (TEST.md, K11): nothing is ever stopped by image name or by a PID read from a process listing.
+# The app and everything it spawns live in one Job Object (KILL_ON_JOB_CLOSE); stopping means TerminateProcess on
+# the saved handle of the app and, if descendants linger, TerminateJobObject on that job only.
+
+Add-Type -Path (Join-Path $PSScriptRoot 'install\InstallTestNative.cs')
+
+function Start-AppInJob {
+    # Starts <Exe> with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER pointed into <DataDir> (so the app writes
+    # nothing to the user's profile) inside a new Job Object. Returns the JobProcess.
+    param([Parameter(Mandatory = $true)][string]$Exe, [string]$ArgLine = '', [Parameter(Mandatory = $true)][string]$DataDir)
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    $previousData = $env:IRONMEMO_DATA_DIR
+    $previousWebView = $env:WEBVIEW2_USER_DATA_FOLDER
+    $env:IRONMEMO_DATA_DIR = $DataDir
+    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $DataDir 'webview2'
+    try {
+        return [IronMemoInstallTests.JobProcess]::Start($Exe, $ArgLine, (Split-Path -Parent $Exe))
+    } finally {
+        $env:IRONMEMO_DATA_DIR = $previousData
+        $env:WEBVIEW2_USER_DATA_FOLDER = $previousWebView
+    }
+}
+
+function Get-AppTree {
+    # The root and its descendants from ONE process snapshot. A child joins only if it was created at or after the
+    # parent it hangs off: an unrelated older process whose recorded parent PID was later recycled for our app is
+    # therefore never counted (it was created before our app existed).
+    param([Parameter(Mandatory = $true)][int]$RootId)
+    $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate)
+    $root = $all | Where-Object { [int]$_.ProcessId -eq $RootId } | Select-Object -First 1
+    if ($null -eq $root) { return , @() }
+    $tree = New-Object System.Collections.Generic.List[object]
+    $tree.Add($root)
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue($root)
+    $seen = @{ $RootId = $true }
+    while ($queue.Count -gt 0) {
+        $parent = $queue.Dequeue()
+        foreach ($p in $all) {
+            $id = [int]$p.ProcessId
+            if ($seen.ContainsKey($id) -or [int]$p.ParentProcessId -ne [int]$parent.ProcessId) { continue }
+            if ($null -eq $p.CreationDate -or $null -eq $parent.CreationDate -or $p.CreationDate -lt $parent.CreationDate) { continue }
+            $seen[$id] = $true
+            $tree.Add($p)
+            $queue.Enqueue($p)
+        }
+    }
+    return , $tree.ToArray()
+}
+
+function Stop-AppJob {
+    # TerminateProcess on the app's saved handle, then wait for its descendants to leave the job; terminate the job
+    # (only processes this script started) if they linger. Returns a short note for the log.
+    param([Parameter(Mandatory = $true)]$Job)
+    $note = 'stopped by handle'
+    try {
+        if (-not $Job.HasExited) {
+            $Job.Kill()
+            [void]$Job.WaitForExit(10000)
+        }
+        if (-not $Job.WaitForJobEmpty(15000)) {
+            $Job.TerminateJob()
+            [void]$Job.WaitForJobEmpty(10000)
+            $note = 'stopped by handle; lingering descendants ended with the job'
+        }
+    } finally {
+        $Job.Dispose()
+    }
+    return $note
+}

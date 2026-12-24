@@ -50,7 +50,8 @@ keyring = { workspace = true }
 # Enabled by the Tauri CLI for production builds (assets served from the bundle, not the dev server).
 custom-protocol = ["tauri/custom-protocol"]
 # Real audio engine wiring (src/wiring.rs): WASAPI capture, recording engine, SQLite outbox, uploader and
-# local export, constructed with the names in docs/06.5 section 3. Off by default in the ui-and-tray leaf:
-# those implementations land in parallel leaves and the driver switches this on at integration. Without it
-# every engine-backed command answers "audio engine not linked in this build".
+# local export, constructed with the names in docs/06.5 section 3. On by default since integration (node 1.3);
+# `--no-default-features` builds the shell without the engine, where every engine-backed command answers
+# "audio engine not linked in this build".
+default = ["integrated"]
 integrated = []

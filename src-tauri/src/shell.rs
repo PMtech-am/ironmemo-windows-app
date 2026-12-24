@@ -78,7 +78,11 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         "IronMemo Recorder starting"
     );
 
-    let recordings_default = paths::default_recordings_dir(app.path().document_dir().ok(), &paths.data_dir);
+    let recordings_default = paths::default_recordings_dir_for_run(
+        std::env::var_os(paths::DATA_DIR_ENV).as_deref(),
+        app.path().document_dir().ok(),
+        &paths.data_dir,
+    );
     let store = SettingsStore::open(paths.settings_file(), &settings::default_settings(&recordings_default));
     let current = store.get();
 
@@ -322,6 +326,9 @@ pub fn update_settings(app: &AppHandle, state: &AppState, patch: &SettingsPatch)
         }
     };
     drop(guard);
+    if let Ok(services) = state.services() {
+        crate::services::apply_live_settings(services, &current, &saved);
+    }
     if saved.language != current.language {
         state.reactor.language_changed();
     }

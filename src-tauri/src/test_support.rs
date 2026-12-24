@@ -419,6 +419,10 @@ impl UploadQueue for FakeUploads {
         lock(&self.log).push("kick".into());
     }
 
+    fn set_vad_compaction(&self, enabled: bool) {
+        lock(&self.log).push(format!("vad_compaction {enabled}"));
+    }
+
     fn shutdown(&self) {
         lock(&self.log).push("shutdown".into());
     }

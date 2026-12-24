@@ -4,9 +4,9 @@
 //!
 //! One SQLite connection per component (`SqliteOutbox::open` per user): the engine, the uploader, history,
 //! the upload queue and the exporter each get their own. `recover()` runs once here at startup; engines
-//! rebuilt later for changed settings skip it. The `vadCompaction` setting has no slot in
-//! `Uploader::spawn(outbox, backends, events)`; the uploader decides compaction when it assembles the upload
-//! copy (`assemble_upload_copy`). A changed `apiBaseUrl` takes effect at the next app start.
+//! rebuilt later for changed settings skip it. The `vadCompaction` setting goes to the uploader through
+//! `UploaderHandle::set_vad_compaction` (at startup and on every change); the uploader applies it when it
+//! assembles the upload copy. A changed `apiBaseUrl` takes effect at the next app start.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -95,20 +95,26 @@ impl UploadQueue for UploaderQueue {
 
     fn cancel(&self, id: &str) -> PipelineResult<()> {
         if let Some(handle) = lock(&self.handle).as_ref() {
-            let _ = handle.cancel(id);
+            handle.cancel(id);
         }
         Ok(())
     }
 
     fn kick(&self) {
         if let Some(handle) = lock(&self.handle).as_ref() {
-            let _ = handle.kick();
+            handle.kick();
+        }
+    }
+
+    fn set_vad_compaction(&self, enabled: bool) {
+        if let Some(handle) = lock(&self.handle).as_ref() {
+            handle.set_vad_compaction(enabled);
         }
     }
 
     fn shutdown(&self) {
         if let Some(handle) = lock(&self.handle).take() {
-            let _ = handle.shutdown();
+            handle.shutdown();
         }
     }
 }
@@ -141,6 +147,7 @@ pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
     let backends: Vec<Arc<dyn UploadBackend>> =
         vec![ironmemo.clone() as Arc<dyn UploadBackend>, Arc::new(LocalExportBackend::new(exports))];
     let handle = Uploader::spawn(Box::new(SqliteOutbox::open(&database)?), backends, ctx.events.clone());
+    handle.set_vad_compaction(ctx.settings.vad_compaction);
     Ok(Services {
         platform,
         recorder: Mutex::new(recorder),

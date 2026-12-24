@@ -1,10 +1,13 @@
 # Watches every TCP connection owned by IronMemo Recorder's process tree (our exe + WebView2 children) for
-# -Seconds and checks them against an allowlist of host suffixes. Loopback is ignored. In local mode (not logged
-# in) the expected result is zero remote connections. Stops only what it started (saved handle / saved PIDs).
+# -Seconds and checks each remote endpoint against an allowlist of host suffixes. A connection is allowed when its
+# reverse-DNS name ends with an allowed suffix or its address is one the allowed hosts resolve to (CDN-hosted names
+# rarely have a matching PTR record). Loopback is ignored; UDP sockets of the tree are reported (their peers are not
+# visible). In local mode (not signed in) the expected result is zero remote connections. The app runs in its own
+# Job Object with its data in -DataDir and is stopped only through that job (tests-e2e/app-under-test.ps1).
 #
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests-e2e/measure-network.ps1 -Exe <path> [-Seconds 60]
-#        [-AllowHosts app.ironmemo.com,...]
-# Prints:  NETWORK ALLOWLIST OK (remote=<n>, hosts=<list or none>)   or   FAIL: ... with the offending endpoints.
+#          [-ExeArgLine "..."] [-AllowHosts app.ironmemo.com,ironmemo.com]
+# Prints:  NETWORK ALLOWLIST OK (remote=<n>, udp=<n>, hosts=<list or none>)   or   FAIL: ... with the endpoints.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [string]$ExeArgLine = '',
@@ -12,98 +15,78 @@ param(
     [string[]]$AllowHosts = @(),
     [string]$DataDir = 'D:\CLAUDE PROJECT\Temp\ironmemo-win\e2e-network-data'
 )
+Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
-
-function Get-TreeIds([int]$RootId) {
-    $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CreationDate)
-    $ids = New-Object System.Collections.Generic.List[int]
-    $ids.Add($RootId)
-    $grew = $true
-    while ($grew) {
-        $grew = $false
-        foreach ($p in $all) {
-            if ($ids.Contains([int]$p.ParentProcessId) -and -not $ids.Contains([int]$p.ProcessId)) {
-                $ids.Add([int]$p.ProcessId)
-                $grew = $true
-            }
-        }
-    }
-    return ,@($all | Where-Object { $ids.Contains([int]$_.ProcessId) })
-}
+. (Join-Path $PSScriptRoot 'app-under-test.ps1')
 
 function Test-Loopback([string]$Addr) {
-    return ($Addr -eq '127.0.0.1' -or $Addr -eq '::1' -or $Addr -like '127.*' -or $Addr -eq '0.0.0.0' -or $Addr -eq '::')
+    return ($Addr -eq '::1' -or $Addr -like '127.*' -or $Addr -eq '0.0.0.0' -or $Addr -eq '::' -or $Addr -like '::ffff:127.*')
+}
+
+function Resolve-Allowed([string[]]$Hosts) {
+    $ips = @{}
+    foreach ($h in $Hosts) {
+        try { foreach ($a in [System.Net.Dns]::GetHostAddresses($h)) { $ips[$a.ToString()] = $h } } catch { }
+    }
+    return $ips
 }
 
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
-New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $exePath
-$psi.Arguments = $ExeArgLine
-$psi.UseShellExecute = $false
-$psi.EnvironmentVariables['IRONMEMO_DATA_DIR'] = $DataDir
-$proc = [System.Diagnostics.Process]::Start($psi)
-
+$allowedIps = Resolve-Allowed $AllowHosts
 $seen = @{}
-$treeSeen = @{}
+$udp = @{}
+$exited = $false
+$exitCode = $null
+$job = Start-AppInJob -Exe $exePath -ArgLine $ExeArgLine -DataDir $DataDir
 try {
     for ($i = 0; $i -lt $Seconds; $i++) {
         Start-Sleep -Seconds 1
-        if ($proc.HasExited) { break }
-        $tree = Get-TreeIds $proc.Id
-        foreach ($p in $tree) { $treeSeen[[int]$p.ProcessId] = $p }
-        $ids = @($tree | ForEach-Object { [int]$_.ProcessId })
-        $conns = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $ids -contains [int]$_.OwningProcess })
-        foreach ($c in $conns) {
+        if ($job.HasExited) { $exited = $true; $exitCode = $job.ExitCode; break }
+        $tree = @(Get-AppTree -RootId $job.Id)
+        $names = @{}
+        foreach ($p in $tree) { $names[[int]$p.ProcessId] = [string]$p.Name }
+        foreach ($c in @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $names.ContainsKey([int]$_.OwningProcess) })) {
             if (Test-Loopback $c.RemoteAddress) { continue }
             if ($c.State -eq 'Listen' -or $c.State -eq 'Bound') { continue }
-            $name = ($tree | Where-Object { [int]$_.ProcessId -eq [int]$c.OwningProcess } | Select-Object -First 1).Name
-            $key = '{0}|{1}:{2}' -f $name, $c.RemoteAddress, $c.RemotePort
-            if (-not $seen.ContainsKey($key)) { $seen[$key] = $c.State }
+            $key = '{0}|{1}|{2}' -f $names[[int]$c.OwningProcess], $c.RemoteAddress, $c.RemotePort
+            if (-not $seen.ContainsKey($key)) { $seen[$key] = [string]$c.State }
+        }
+        foreach ($u in @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $names.ContainsKey([int]$_.OwningProcess) })) {
+            if (Test-Loopback $u.LocalAddress) { continue }
+            $udp['{0}|{1}:{2}' -f $names[[int]$u.OwningProcess], $u.LocalAddress, $u.LocalPort] = $true
         }
     }
-    $exited = $proc.HasExited
-}
-finally {
-    if (-not $proc.HasExited) {
-        $proc.Kill()
-        [void]$proc.WaitForExit(10000)
-    }
-    Start-Sleep -Seconds 3
-    foreach ($p in $treeSeen.Values) {
-        if ([int]$p.ProcessId -eq $proc.Id) { continue }
-        $still = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $p.ProcessId) -ErrorAction SilentlyContinue
-        if ($null -ne $still -and $still.Name -eq $p.Name -and $still.CreationDate -eq $p.CreationDate) {
-            Stop-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-        }
-    }
+    # The allowed names may rotate addresses while the app runs: resolve them again at the end.
+    foreach ($kv in (Resolve-Allowed $AllowHosts).GetEnumerator()) { $allowedIps[$kv.Key] = $kv.Value }
+} finally {
+    $note = Stop-AppJob $job
+    Write-Output "  cleanup: $note"
 }
 
 if ($exited) {
-    Write-Output "FAIL: the app exited before the observation window ended (code $($proc.ExitCode))"
+    Write-Output "FAIL: the app exited before the observation window ended (code $exitCode)"
     exit 1
 }
 $bad = @()
-$hosts = @()
+$lines = @()
 foreach ($key in $seen.Keys) {
-    $parts = $key.Split('|')
-    $endpoint = $parts[1]
-    $ip = $endpoint.Substring(0, $endpoint.LastIndexOf(':'))
+    $process, $ip, $port = $key.Split('|')
     $hostName = '?'
     try { $hostName = [System.Net.Dns]::GetHostEntry($ip).HostName } catch { $hostName = '?' }
-    $allowed = $false
+    $allowed = $allowedIps.ContainsKey($ip)
     foreach ($h in $AllowHosts) {
         if ($hostName -eq $h -or $hostName.EndsWith('.' + $h)) { $allowed = $true }
     }
-    $line = '{0} -> {1} ({2}) state={3}' -f $parts[0], $endpoint, $hostName, $seen[$key]
-    $hosts += $line
+    $line = '{0} -> {1}:{2} ({3}) state={4}{5}' -f $process, $ip, $port, $hostName, $seen[$key], $(if ($allowedIps.ContainsKey($ip)) { " = $($allowedIps[$ip])" } else { '' })
+    $lines += $line
     if (-not $allowed) { $bad += $line }
 }
-$hosts | ForEach-Object { Write-Output "  $_" }
+$lines | ForEach-Object { Write-Output "  tcp: $_" }
+$udp.Keys | ForEach-Object { Write-Output "  udp socket: $_" }
 if ($bad.Count -gt 0) {
     Write-Output ("FAIL: {0} remote endpoint(s) outside the allowlist:" -f $bad.Count)
     $bad | ForEach-Object { Write-Output "  $_" }
     exit 1
 }
-$list = if ($hosts.Count -gt 0) { ($hosts -join '; ') } else { 'none' }
-Write-Output ("NETWORK ALLOWLIST OK (remote={0}, hosts={1})" -f $hosts.Count, $list)
+$list = if ($lines.Count -gt 0) { ($lines -join '; ') } else { 'none' }
+Write-Output ("NETWORK ALLOWLIST OK (remote={0}, udp={1}, hosts={2})" -f $lines.Count, $udp.Count, $list)

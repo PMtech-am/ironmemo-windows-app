@@ -77,7 +77,7 @@
   туда ставит программу NSIS в режиме per-user, а данные внутри папки установки путают удаление (D17).
   Для тестов и «портативного» режима — переменная `IRONMEMO_DATA_DIR` (тесты пишут только в
   `D:\CLAUDE PROJECT\Temp\ironmemo-win\…`).
-- Записи: `recordingsDir` (по умолчанию `Документы\IronMemo Recordings`) → папка `YYYY-MM-DD_HHMMSS_<id8>` →
+- Записи: `recordingsDir` (по умолчанию `Документы\IronMemo Recordings`; при заданной `IRONMEMO_DATA_DIR` — `<папка данных>\recordings`, чтобы тестовый запуск ничего не писал в «Документы») → папка `YYYY-MM-DD_HHMMSS_<id8>` →
   `seg-00000.opus`, `seg-00001.opus`, …; экспорт — `recordingsDir\exports\<название>.opus|.wav`.
 - Журнал SQLite: WAL, `synchronous=FULL`, `busy_timeout` 5 с, таблица `schema_version` для миграций.
 

@@ -13,10 +13,15 @@ use std::sync::{Arc, Mutex};
 use audio_pipeline::ipc::{ExportFormat, ExportResult, IpcError, Settings};
 use audio_pipeline::{
     AccountApi, AudioPlatform, EngineConfig, EventSink, Recorder, RecordingInfo, Result as PipelineResult, TokenProvider,
-    OPUS_BITRATE_DEFAULT, MIN_KEEP_SECONDS, SILENCE_WATCHDOG_SECS,
+    MIN_KEEP_SECONDS, SILENCE_WATCHDOG_SECS,
 };
 
 use crate::paths::Paths;
+
+/// Recording bitrate (decision D19, QUESTIONS.md): the Opus stereo coder keeps the microphone (L) and the meeting
+/// (R) apart only from about 64 kbit/s (inter-channel leakage -14.6 dB at 48 kbit/s, about -47 dB at 64 kbit/s).
+/// `OPUS_BITRATE_DEFAULT` (48 kbit/s) stays the codec default of the audio crate.
+pub const RECORDING_OPUS_BITRATE: u32 = 64_000;
 
 /// Stored recordings (the outbox rows).
 pub trait HistoryStore: Send + Sync {
@@ -42,6 +47,8 @@ pub trait UploadQueue: Send + Sync {
     fn cancel(&self, id: &str) -> PipelineResult<()>;
     /// Retry due jobs now ("Повторить сейчас").
     fn kick(&self);
+    /// "Compress pauses when uploading": applies to upload copies assembled from now on.
+    fn set_vad_compaction(&self, enabled: bool);
     /// Stop the worker (quit).
     fn shutdown(&self);
 }
@@ -96,11 +103,18 @@ pub fn engine_config(paths: &Paths, settings: &Settings) -> EngineConfig {
         recordings_dir: PathBuf::from(&settings.recordings_dir),
         database_path: paths.outbox_file(),
         segment_seconds: settings.segment_seconds,
-        opus_bitrate: OPUS_BITRATE_DEFAULT,
+        opus_bitrate: RECORDING_OPUS_BITRATE,
         max_duration_minutes: settings.max_duration_minutes,
         silence_watchdog_secs: SILENCE_WATCHDOG_SECS,
         min_keep_seconds: MIN_KEEP_SECONDS,
         vad_enabled: true,
+    }
+}
+
+/// Settings that act on running services at once (the others apply at the next recording or app start).
+pub fn apply_live_settings(services: &Services, before: &Settings, after: &Settings) {
+    if after.vad_compaction != before.vad_compaction {
+        services.uploads.set_vad_compaction(after.vad_compaction);
     }
 }
 
@@ -133,6 +147,20 @@ mod tests {
         assert_eq!(config.segment_seconds, 45);
         assert_eq!(config.max_duration_minutes, 90);
         assert!(config.vad_enabled, "the VAD speech map always runs; compaction only shapes the upload copy");
+        assert_eq!(config.opus_bitrate, 64_000, "recordings are encoded at 64 kbit/s (D19)");
+    }
+
+    #[test]
+    fn pause_compression_reaches_the_uploader_at_once() {
+        let harness = crate::test_support::Harness::with_engine();
+        let services = harness.state.services().expect("fake engine");
+        let before = default_settings(Path::new(r"D:\Rec"));
+        let mut after = before.clone();
+        apply_live_settings(services, &before, &after);
+        assert!(harness.calls().iter().all(|c| !c.starts_with("vad_compaction")), "nothing changed, nothing sent");
+        after.vad_compaction = !before.vad_compaction;
+        apply_live_settings(services, &before, &after);
+        assert_eq!(harness.calls().last().map(String::as_str), Some(if after.vad_compaction { "vad_compaction true" } else { "vad_compaction false" }));
     }
 
     #[cfg(not(feature = "integrated"))]

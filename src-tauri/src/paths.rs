@@ -4,10 +4,11 @@
 //! runs), otherwise Tauri's `app_local_data_dir()` = `%LOCALAPPDATA%\com.ironmemo.recorder\` (identifier
 //! based; WebView2 data lives there too). Not `%LOCALAPPDATA%\IronMemo Recorder\`: the per-user NSIS
 //! installer puts the program files there, and data must not live inside the install folder. Recordings go
-//! to `Settings.recordings_dir` (default `Documents\IronMemo Recordings`). Only our own folders are created
-//! or written; nothing else under the profile is read.
+//! to `Settings.recordings_dir` (default `Documents\IronMemo Recordings`; with `IRONMEMO_DATA_DIR` set the
+//! default is `<data>\recordings`, so a test or portable run writes nothing to the user's Documents). Only our
+//! own folders are created or written; nothing else under the profile is read.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Environment override of the data folder.
@@ -65,6 +66,13 @@ pub fn default_recordings_dir(documents: Option<PathBuf>, data_dir: &Path) -> Pa
         .unwrap_or_else(|| data_dir.join("recordings"))
 }
 
+/// Default recordings folder for this run: with a non-empty data-folder override (tests, portable runs) it stays
+/// inside that folder (`<data>\recordings`); otherwise `Documents\IronMemo Recordings`.
+pub fn default_recordings_dir_for_run(env_override: Option<&OsStr>, documents: Option<PathBuf>, data_dir: &Path) -> PathBuf {
+    let overridden = env_override.is_some_and(|v| !v.is_empty());
+    default_recordings_dir(if overridden { None } else { documents }, data_dir)
+}
+
 /// Exports and diagnostics bundles go to `<recordings dir>\exports`.
 pub fn exports_dir(recordings_dir: &Path) -> PathBuf {
     recordings_dir.join("exports")
@@ -100,5 +108,24 @@ mod tests {
             PathBuf::from(r"D:\Docs").join(RECORDINGS_DIR_NAME)
         );
         assert_eq!(exports_dir(Path::new(r"D:\Rec")), PathBuf::from(r"D:\Rec").join("exports"));
+    }
+
+    #[test]
+    fn a_data_override_keeps_recordings_out_of_documents() {
+        let data = Path::new(r"D:\Data");
+        let docs = Some(PathBuf::from(r"C:\Users\U\Documents"));
+        assert_eq!(
+            default_recordings_dir_for_run(Some(OsStr::new(r"D:\Data")), docs.clone(), data),
+            data.join("recordings")
+        );
+        assert_eq!(
+            default_recordings_dir_for_run(Some(OsStr::new("")), docs.clone(), data),
+            PathBuf::from(r"C:\Users\U\Documents").join(RECORDINGS_DIR_NAME)
+        );
+        assert_eq!(
+            default_recordings_dir_for_run(None, docs, data),
+            PathBuf::from(r"C:\Users\U\Documents").join(RECORDINGS_DIR_NAME)
+        );
+        assert_eq!(default_recordings_dir_for_run(None, None, data), data.join("recordings"));
     }
 }
