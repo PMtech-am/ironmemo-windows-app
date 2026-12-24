@@ -21,7 +21,7 @@ const PATTERNS = [
   { name: 'supabase-service-role', re: /service_role["']?\s*[:=]\s*["']eyJ/ },
 ];
 const SKIP_DIRS = new Set(['node_modules', 'target', '.git', 'dist', 'fixtures', '.unlazy']);
-const TEXT_EXT = new Set(['.md', '.txt', '.json', '.ts', '.tsx', '.js', '.mjs', '.rs', '.toml', '.yml', '.yaml', '.html', '.css', '.ps1', '.nsi', '.nsh', '.wxs', '.xml', '.log', '']);
+const TEXT_EXT = new Set(['.md', '.txt', '.json', '.ts', '.tsx', '.js', '.mjs', '.cjs', '.py', '.rs', '.toml', '.yml', '.yaml', '.html', '.css', '.ps1', '.psm1', '.bat', '.cmd', '.nsi', '.nsh', '.wxs', '.xml', '.log', '.conf', '.ini', '.env', '']);
 
 const roots = process.argv.slice(2);
 if (!roots.length) { console.error('usage: scan-secrets.mjs <path>...'); process.exit(2); }
