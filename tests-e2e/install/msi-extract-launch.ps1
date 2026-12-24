@@ -59,6 +59,8 @@ function Remove-WorkDir {
 
 try {
     # 0. Inputs.
+    $others = [IronMemoInstallTests.InstanceGuard]::Describe([System.IO.Path]::GetFileNameWithoutExtension($ExeName))
+    if ($others) { throw "a copy of the app is already running ($others): its single-instance guard would make the extracted copy exit at once; close it and rerun" }
     $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
     if (-not $Msi) { $Msi = Find-NewestMsi $repoRoot }
     $msiFull = [System.IO.Path]::GetFullPath($Msi)

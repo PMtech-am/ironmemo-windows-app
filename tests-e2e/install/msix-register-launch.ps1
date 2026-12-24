@@ -153,6 +153,11 @@ try {
         $aborted = $true
         throw "a package named $identityName is already registered for this user ($($existing[0].PackageFullName)); this test does not touch a package it did not register"
     }
+    $others = [IronMemoInstallTests.InstanceGuard]::Describe([System.IO.Path]::GetFileNameWithoutExtension($exeName))
+    if ($others) {
+        $aborted = $true
+        throw "a copy of the app is already running ($others): its single-instance guard would make the packaged copy exit at once; close it and rerun"
+    }
 
     # 3. Register the layout.
     Write-Step "registering : Add-AppxPackage -Register $manifestPath"

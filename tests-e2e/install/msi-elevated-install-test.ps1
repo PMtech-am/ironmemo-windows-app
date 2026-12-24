@@ -86,6 +86,11 @@ try {
         $aborted = $true
         throw "an IronMemo Recorder MSI is already installed ($($existing -join ', ')); this test does not touch it"
     }
+    $others = [IronMemoInstallTests.InstanceGuard]::Describe('ironmemo-recorder')
+    if ($others) {
+        $aborted = $true
+        throw "a copy of the app is already running ($others): its single-instance guard would make the installed copy exit at once; close it and rerun"
+    }
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
     # 1. Silent install.

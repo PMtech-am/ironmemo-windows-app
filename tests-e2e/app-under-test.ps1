@@ -11,6 +11,8 @@ function Start-AppInJob {
     # Starts <Exe> with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER pointed into <DataDir> (so the app writes
     # nothing to the user's profile) inside a new Job Object. Returns the JobProcess.
     param([Parameter(Mandatory = $true)][string]$Exe, [string]$ArgLine = '', [Parameter(Mandatory = $true)][string]$DataDir)
+    $others = [IronMemoInstallTests.InstanceGuard]::Describe([System.IO.Path]::GetFileNameWithoutExtension($Exe))
+    if ($others) { throw "another copy of the app is already running ($others): its single-instance guard would make the launch under test exit at once; close it and rerun" }
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $previousData = $env:IRONMEMO_DATA_DIR
     $previousWebView = $env:WEBVIEW2_USER_DATA_FOLDER

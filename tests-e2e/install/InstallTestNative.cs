@@ -340,6 +340,25 @@ namespace IronMemoInstallTests
         }
     }
 
+    /// The app uses tauri-plugin-single-instance: while any copy of it runs, a new launch hands its arguments to that
+    /// copy and exits at once, which a launch test would misread as a crash. Detection only; nothing is stopped here.
+    public static class InstanceGuard
+    {
+        /// "PID n (path)" for every running process with this image name (without ".exe"); empty when none.
+        public static string Describe(string imageName)
+        {
+            List<string> found = new List<string>();
+            foreach (Process p in Process.GetProcessesByName(imageName))
+            {
+                string path = "?";
+                try { path = p.MainModule.FileName; } catch (Exception) { }
+                found.Add("PID " + p.Id + " (" + path + ")");
+                p.Dispose();
+            }
+            return string.Join(", ", found.ToArray());
+        }
+    }
+
     [Flags]
     public enum ActivateOptions
     {

@@ -370,6 +370,10 @@ try {
     if (Test-Path -LiteralPath $desktopLnk) { $blockers += "desktop shortcut exists: $desktopLnk" }
     if (Test-Path -LiteralPath $startLnk) { $blockers += "Start menu shortcut '$productName.lnk' exists" }
     if ($null -ne (Get-RegistryDefault $runKey $productName)) { $blockers += "autostart value '$productName' exists under $runKey (the uninstaller deletes it by name)" }
+    # tauri-plugin-single-instance: while any copy runs, the installed copy would hand over to it and exit at once.
+    foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$mainBinary.exe'" -ErrorAction SilentlyContinue)) {
+        $blockers += "a copy of the app is running (PID $($p.ProcessId), $($p.ExecutablePath)); its single-instance guard would make the installed copy exit at once"
+    }
     if ($blockers.Count -gt 0) {
         $aborted = $true
         throw ("an existing IronMemo Recorder installation or part of one was found; nothing was changed:`n  - " + ($blockers -join "`n  - "))
