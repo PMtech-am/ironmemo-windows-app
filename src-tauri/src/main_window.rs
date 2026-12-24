@@ -17,6 +17,15 @@ use crate::state::AppState;
 pub const MAIN_WINDOW: &str = "main";
 /// Gap between the window and the work-area edges (physical pixels).
 const EDGE_MARGIN: i32 = 12;
+/// WebView2 switches for every window of the app (decision D21). An explicit value replaces wry's default
+/// `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`, so it repeats those three features in the one
+/// `--disable-features` list Chromium honours, and turns off the runtime's own background traffic: the component
+/// updater (measured: `edge.microsoft.com:443` within 150 s of an idle start) and configuration fetches, domain
+/// reliability reports and hyperlink pings. The UI is local (bundled assets on Tauri's own protocol, CSP
+/// `connect-src` IPC only) and needs none of them. Windows sharing one WebView2 data folder must pass identical
+/// switches, so the indicator uses this constant too. Measured by `tests-e2e/measure-network.ps1` (docs/07).
+pub const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+     --disable-background-networking --disable-component-update --disable-domain-reliability --no-pings";
 
 /// Show (or create) the main window, optionally on a given screen.
 pub fn show(app: &AppHandle, state: &AppState, view: Option<View>) -> Result<(), IpcError> {
@@ -46,6 +55,7 @@ pub fn show(app: &AppHandle, state: &AppState, view: Option<View>) -> Result<(),
     let view_json = serde_json::to_string(&initial).map_err(|e| internal(e.to_string()))?;
     let window = WebviewWindowBuilder::from_config(app, &config)
         .map_err(|e| runtime("the main window could not be prepared", &e))?
+        .additional_browser_args(WEBVIEW2_BROWSER_ARGS)
         .initialization_script(format!("window.__IRONMEMO_INITIAL_VIEW__ = {view_json};"))
         .build()
         .map_err(|e| runtime("the main window could not be created", &e))?;
@@ -74,5 +84,24 @@ fn place_bottom_right(app: &AppHandle, window: &WebviewWindow) {
     let y = area.position.y + area.size.height as i32 - size.height as i32 - EDGE_MARGIN;
     if let Err(err) = window.set_position(PhysicalPosition::new(x.max(area.position.x), y.max(area.position.y))) {
         tracing::debug!(error = %err, "main window could not be placed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WEBVIEW2_BROWSER_ARGS;
+
+    #[test]
+    fn webview2_switches_keep_the_wry_defaults_and_stop_background_traffic() {
+        let switches: Vec<&str> = WEBVIEW2_BROWSER_ARGS.split_whitespace().collect();
+        let lists: Vec<&str> = switches.iter().filter_map(|s| s.strip_prefix("--disable-features=")).collect();
+        assert_eq!(lists.len(), 1, "Chromium honours only the last --disable-features list: keep one");
+        for feature in ["msWebOOUI", "msPdfOOUI", "msSmartScreenProtection"] {
+            assert!(lists[0].split(',').any(|f| f == feature), "{feature} must stay disabled (wry default)");
+        }
+        for switch in ["--disable-background-networking", "--disable-component-update", "--disable-domain-reliability", "--no-pings"] {
+            assert!(switches.contains(&switch), "{switch} is missing");
+        }
+        assert_eq!(WEBVIEW2_BROWSER_ARGS.split(' ').count(), switches.len(), "single spaces between switches");
     }
 }

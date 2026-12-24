@@ -298,41 +298,84 @@ namespace IronMemoInstallTests
         }
     }
 
-    /// Top-level windows of a process (used to press a window's close button the way the user does: WM_CLOSE).
+    /// Top-level windows of a process. A Tauri app also owns helper windows (event loop, tray icon, WebView2 hosts)
+    /// that may carry WS_VISIBLE while being off-screen or zero-sized, so the user-facing window is picked by its
+    /// exact title, and only that window ever gets WM_CLOSE (what its close button sends).
     public static class WindowTools
     {
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int maxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, StringBuilder name, int maxCount);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
         private const uint WM_CLOSE = 0x0010;
 
-        private static List<IntPtr> VisibleWindows(uint processId)
+        private static List<IntPtr> Windows(uint processId)
         {
             List<IntPtr> found = new List<IntPtr>();
             EnumWindows(delegate (IntPtr hWnd, IntPtr lParam)
             {
                 uint owner;
                 GetWindowThreadProcessId(hWnd, out owner);
-                if (owner == processId && IsWindowVisible(hWnd)) found.Add(hWnd);
+                if (owner == processId) found.Add(hWnd);
                 return true;
             }, IntPtr.Zero);
             return found;
         }
 
-        /// Number of visible top-level windows of the process.
-        public static int CountVisible(uint processId) { return VisibleWindows(processId).Count; }
+        private static string Title(IntPtr hWnd)
+        {
+            StringBuilder text = new StringBuilder(512);
+            GetWindowTextW(hWnd, text, text.Capacity);
+            return text.ToString();
+        }
 
-        /// Posts WM_CLOSE to every visible top-level window of the process; returns how many were asked to close.
-        public static int CloseVisible(uint processId)
+        private static List<IntPtr> VisibleTitled(uint processId, string title)
+        {
+            List<IntPtr> found = new List<IntPtr>();
+            foreach (IntPtr hWnd in Windows(processId))
+            {
+                if (IsWindowVisible(hWnd) && string.Equals(Title(hWnd), title, StringComparison.Ordinal)) found.Add(hWnd);
+            }
+            return found;
+        }
+
+        /// One line per top-level window of the process: handle, class, title, visibility and rectangle (diagnostics).
+        public static string[] Describe(uint processId)
+        {
+            List<string> lines = new List<string>();
+            foreach (IntPtr hWnd in Windows(processId))
+            {
+                StringBuilder cls = new StringBuilder(256);
+                GetClassNameW(hWnd, cls, cls.Capacity);
+                RECT r;
+                GetWindowRect(hWnd, out r);
+                lines.Add(string.Format("0x{0:X} class='{1}' title='{2}' visible={3} rect=({4},{5})-({6},{7})",
+                    hWnd.ToInt64(), cls, Title(hWnd), IsWindowVisible(hWnd), r.Left, r.Top, r.Right, r.Bottom));
+            }
+            return lines.ToArray();
+        }
+
+        /// Number of visible top-level windows of the process with exactly this title.
+        public static int CountVisibleTitled(uint processId, string title) { return VisibleTitled(processId, title).Count; }
+
+        /// Posts WM_CLOSE (the close button's message) to the visible windows with exactly this title; returns how many.
+        public static int CloseVisibleTitled(uint processId, string title)
         {
             int posted = 0;
-            foreach (IntPtr hWnd in VisibleWindows(processId))
+            foreach (IntPtr hWnd in VisibleTitled(processId, title))
             {
                 if (PostMessageW(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero)) posted++;
             }

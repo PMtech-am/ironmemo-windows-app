@@ -3,11 +3,16 @@
 # reverse-DNS name ends with an allowed suffix or its address is one the allowed hosts resolve to (CDN-hosted names
 # rarely have a matching PTR record). Loopback is ignored; UDP sockets of the tree are reported (their peers are not
 # visible). In local mode (not signed in) the expected result is zero remote connections. The app runs in its own
-# Job Object with its data in -DataDir and is stopped only through that job (tests-e2e/app-under-test.ps1).
+# Job Object with its data in a fresh -DataDir (cleared per run, so WebView2 starts with a first-run profile, the
+# busiest case for its own background traffic) and is stopped only through that job (tests-e2e/app-under-test.ps1).
+# Sockets are sampled in a loop with a 250 ms pause (a sample itself takes a few hundred ms, about 2 samples per
+# second on the test PC; the process tree is refreshed every 2 s). A connection that opens and closes between two
+# samples can be missed, so the output states how many samples were taken.
 #
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests-e2e/measure-network.ps1 -Exe <path> [-Seconds 60]
-#          [-ExeArgLine "..."] [-AllowHosts app.ironmemo.com,ironmemo.com]
-# Prints:  NETWORK ALLOWLIST OK (remote=<n>, udp=<n>, hosts=<list or none>)   or   FAIL: ... with the endpoints.
+#          [-ExeArgLine "..."] [-AllowHosts app.ironmemo.com,ironmemo.com] [-DataDir <dir>]
+# Prints:  NETWORK ALLOWLIST OK (remote=<n>, udp=<n>, samples=<n>, seconds=<n>, hosts=<list or none>)
+#          or FAIL: ... with the endpoints.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [string]$ExeArgLine = '',
@@ -32,19 +37,37 @@ function Resolve-Allowed([string[]]$Hosts) {
 }
 
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
+$marker = '.ironmemo-test-data'
+$dataFull = [System.IO.Path]::GetFullPath($DataDir)
+if (Test-Path -LiteralPath $dataFull) {
+    if (-not (Test-Path -LiteralPath (Join-Path $dataFull $marker) -PathType Leaf) -and @(Get-ChildItem -LiteralPath $dataFull -Force).Count -gt 0) {
+        throw "$dataFull is not empty and has no $marker marker; refusing to clear a folder this script did not create"
+    }
+    Remove-Item -LiteralPath $dataFull -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $dataFull | Out-Null
+Set-Content -LiteralPath (Join-Path $dataFull $marker) -Value 'created by tests-e2e/measure-network.ps1' -Encoding ASCII
+
 $allowedIps = Resolve-Allowed $AllowHosts
 $seen = @{}
 $udp = @{}
 $exited = $false
 $exitCode = $null
-$job = Start-AppInJob -Exe $exePath -ArgLine $ExeArgLine -DataDir $DataDir
+$samples = 0
+$job = Start-AppInJob -Exe $exePath -ArgLine $ExeArgLine -DataDir $dataFull
 try {
-    for ($i = 0; $i -lt $Seconds; $i++) {
-        Start-Sleep -Seconds 1
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $names = @{}
+    $treeAt = -1000000
+    while ($watch.Elapsed.TotalSeconds -lt $Seconds) {
+        Start-Sleep -Milliseconds 250
         if ($job.HasExited) { $exited = $true; $exitCode = $job.ExitCode; break }
-        $tree = @(Get-AppTree -RootId $job.Id)
-        $names = @{}
-        foreach ($p in $tree) { $names[[int]$p.ProcessId] = [string]$p.Name }
+        if ($watch.ElapsedMilliseconds - $treeAt -ge 2000) {
+            $names = @{}
+            foreach ($p in @(Get-AppTree -RootId $job.Id)) { $names[[int]$p.ProcessId] = [string]$p.Name }
+            $treeAt = $watch.ElapsedMilliseconds
+        }
+        $samples++
         foreach ($c in @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $names.ContainsKey([int]$_.OwningProcess) })) {
             if (Test-Loopback $c.RemoteAddress) { continue }
             if ($c.State -eq 'Listen' -or $c.State -eq 'Bound') { continue }
@@ -89,4 +112,4 @@ if ($bad.Count -gt 0) {
     exit 1
 }
 $list = if ($lines.Count -gt 0) { ($lines -join '; ') } else { 'none' }
-Write-Output ("NETWORK ALLOWLIST OK (remote={0}, udp={1}, hosts={2})" -f $lines.Count, $udp.Count, $list)
+Write-Output ("NETWORK ALLOWLIST OK (remote={0}, udp={1}, samples={2}, seconds={3}, hosts={4})" -f $lines.Count, $udp.Count, $samples, $Seconds, $list)

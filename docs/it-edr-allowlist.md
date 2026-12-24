@@ -91,6 +91,13 @@ Outbound HTTPS (TCP 443) only; nothing inbound.
 No analytics, trackers, crash reporters, third-party fonts or CDNs; WebView2 loads only files bundled in the
 app (CSP `default-src 'self'`). Local recording and export work fully offline.
 
+The Edge WebView2 Runtime's own background traffic is switched off as well: the app starts every WebView2 window with
+`--disable-background-networking --disable-component-update --disable-domain-reliability --no-pings` (plus Tauri's
+default `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`). Measured on Windows 11 with a fresh
+profile and the main window open: without these switches the runtime opened `edge.microsoft.com:443` (component
+updater) and a second Microsoft address within 150 s of idle; with them, no outbound connection from the app's
+process tree in 300 s (414 socket samples; `tests-e2e/measure-network.ps1`, docs/07-test-report.md).
+
 ## 5. Verify a download (SHA256 and signature)
 
 Every release has `SHA256SUMS.txt` (lines `<sha256>  <file name>`).

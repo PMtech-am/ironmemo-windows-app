@@ -9,17 +9,25 @@
 #   mode=tray    -TrayOnly: started with --autostart (how Windows starts it at login): tray only, no window;
 #   mode=closed  -CloseWindow: started normally, then the window's close button is pressed (WM_CLOSE, as the user
 #                does); the app destroys its webview and stays in the tray; measured after -SettleSeconds.
+# The main window is found by its exact title (-MainTitle): the app also owns helper windows (single-instance
+# listener, event-loop target) that carry WS_VISIBLE at 14x14 px and must never get WM_CLOSE. tray=present means
+# the tray icon's window still exists when the numbers are taken.
 #
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests-e2e/measure-idle-ram.ps1 -Exe <path>
-#          [-TrayOnly | -CloseWindow] [-WarmupSeconds 20] [-SettleSeconds 15] [-DataDir <dir>]
-# Prints:  IDLE WS MEASURED mode=<m> own=<MB> MB tree=<MB> MB processes=<n> job=<n> window=<visible|hidden> engine=<ready|unavailable|unknown>
+#          [-TrayOnly | -CloseWindow] [-WarmupSeconds 30] [-SettleSeconds 15] [-DataDir <dir>] [-MainTitle <title>]
+# Prints:  IDLE WS MEASURED mode=<m> own=<MB> MB tree=<MB> MB private_own=<MB> MB private_tree=<MB> MB processes=<n>
+#          job=<n> tray=<present|missing> [reopen=<ok|failed>, mode closed only] window=<visible|hidden>
+#          engine=<ready|unavailable|unknown>
+# (Working Set = RAM pages resident now; Private Bytes = memory committed for the process alone, TEST.md section 5;
+#  the 30 s idle default follows TEST.md section 5.)
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [switch]$TrayOnly,
     [switch]$CloseWindow,
-    [int]$WarmupSeconds = 20,
+    [int]$WarmupSeconds = 30,
     [int]$SettleSeconds = 15,
-    [string]$DataDir = 'D:\CLAUDE PROJECT\Temp\ironmemo-win\e2e-idle-data'
+    [string]$DataDir = 'D:\CLAUDE PROJECT\Temp\ironmemo-win\e2e-idle-data',
+    [string]$MainTitle = 'IronMemo Recorder'
 )
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
@@ -48,33 +56,57 @@ try {
     Start-Sleep -Seconds $WarmupSeconds
     if ($job.HasExited) { throw "app exited during warm-up with code $($job.ExitCode)" }
     if ($CloseWindow) {
-        $before = [IronMemoInstallTests.WindowTools]::CountVisible([uint32]$job.Id)
-        $posted = [IronMemoInstallTests.WindowTools]::CloseVisible([uint32]$job.Id)
-        Write-Output "  close button: $posted of $before visible window(s) asked to close (WM_CLOSE); settling $SettleSeconds s"
+        $before = [IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$job.Id, $MainTitle)
+        $posted = [IronMemoInstallTests.WindowTools]::CloseVisibleTitled([uint32]$job.Id, $MainTitle)
+        Write-Output "  close button: WM_CLOSE posted to $posted of $before visible '$MainTitle' window(s); settling $SettleSeconds s"
         if ($posted -lt 1) { throw 'no visible window to close' }
         Start-Sleep -Seconds $SettleSeconds
         if ($job.HasExited) { throw "the app exited after its window was closed (code $($job.ExitCode)); it must stay in the tray" }
-        $left = [IronMemoInstallTests.WindowTools]::CountVisible([uint32]$job.Id)
+        $left = [IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$job.Id, $MainTitle)
         if ($left -gt 0) { throw "$left window(s) still visible after the close button" }
     }
     $tree = @(Get-AppTree -RootId $job.Id)
     if ($tree.Count -eq 0) { throw "pid $($job.Id) is not in the process list" }
     $own = 0.0
     $sum = 0.0
+    $ownPrivate = 0.0
+    $sumPrivate = 0.0
     $counted = 0
     foreach ($p in $tree) {
         $gp = Get-Process -Id ([int]$p.ProcessId) -ErrorAction SilentlyContinue
         if ($null -eq $gp) { continue }
         $counted++
         $sum += $gp.WorkingSet64
-        if ([int]$p.ProcessId -eq $job.Id) { $own = $gp.WorkingSet64 }
-        Write-Output ([string]::Format($inv, "  pid={0} name={1} ws={2:0.0} MB", $p.ProcessId, $p.Name, ($gp.WorkingSet64 / 1MB)))
+        $sumPrivate += $gp.PrivateMemorySize64
+        if ([int]$p.ProcessId -eq $job.Id) { $own = $gp.WorkingSet64; $ownPrivate = $gp.PrivateMemorySize64 }
+        Write-Output ([string]::Format($inv, "  pid={0} name={1} ws={2:0.0} MB private={3:0.0} MB", $p.ProcessId, $p.Name, ($gp.WorkingSet64 / 1MB), ($gp.PrivateMemorySize64 / 1MB)))
     }
-    $main = Get-Process -Id $job.Id -ErrorAction SilentlyContinue
-    $window = if ($null -ne $main -and $main.MainWindowHandle -ne [IntPtr]::Zero) { 'visible' } else { 'hidden' }
+    $window = if ([IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$job.Id, $MainTitle) -gt 0) { 'visible' } else { 'hidden' }
+    $windows = @([IronMemoInstallTests.WindowTools]::Describe([uint32]$job.Id))
+    $windows | ForEach-Object { Write-Output "  window: $_" }
+    $tray = if (@($windows | Where-Object { $_ -match "class='tray_icon_app'" }).Count -gt 0) { 'present' } else { 'missing' }
     if ($own -le 0) { throw 'own Working Set could not be read' }
-    $measured = [string]::Format($inv, "IDLE WS MEASURED mode={0} own={1:0.0} MB tree={2:0.0} MB processes={3} job={4} window={5}",
-        $mode, ($own / 1MB), ($sum / 1MB), $counted, $job.ActiveProcesses, $window)
+    $jobActive = $job.ActiveProcesses
+    $reopen = ''
+    if ($CloseWindow) {
+        # Lifecycle check, after the numbers are taken: a second launch (a second click on the shortcut) must hand
+        # over to this copy and exit, and the main window must come back with a new webview.
+        $second = Start-AppInJob -Exe $exePath -DataDir $dataFull -SecondInstance
+        $handedOver = $second.WaitForExit(15000)
+        $secondCode = if ($handedOver) { $second.ExitCode } else { 'running' }
+        $secondNote = Stop-AppJob $second
+        $back = $false
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            if ([IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$job.Id, $MainTitle) -gt 0) { $back = $true; break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($job.HasExited) { $back = $false }
+        Write-Output "  reopen: second launch exited=$handedOver (code $secondCode; $secondNote); main window back=$back"
+        $reopen = if ($handedOver -and $back) { ' reopen=ok' } else { ' reopen=failed' }
+    }
+    $measured = [string]::Format($inv, "IDLE WS MEASURED mode={0} own={1:0.0} MB tree={2:0.0} MB private_own={3:0.0} MB private_tree={4:0.0} MB processes={5} job={6} tray={7}{8} window={9}",
+        $mode, ($own / 1MB), ($sum / 1MB), ($ownPrivate / 1MB), ($sumPrivate / 1MB), $counted, $jobActive, $tray, $reopen, $window)
 } finally {
     $note = Stop-AppJob $job
     Write-Output "  cleanup: $note"

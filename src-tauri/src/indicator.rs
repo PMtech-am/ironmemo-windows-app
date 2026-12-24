@@ -39,6 +39,7 @@ pub fn open(app: &AppHandle, state: &Arc<AppState>) -> Result<(), IpcError> {
     state.indicator.dot.store(false, Ordering::SeqCst);
     let title_state = state.clone();
     let window = WebviewWindowBuilder::new(app, INDICATOR_WINDOW, WebviewUrl::App("indicator.html".into()))
+        .additional_browser_args(crate::main_window::WEBVIEW2_BROWSER_ARGS)
         .title(FULL_TITLE)
         .inner_size(FULL_SIZE.0, FULL_SIZE.1)
         .resizable(false)

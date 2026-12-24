@@ -10,9 +10,12 @@ Add-Type -Path (Join-Path $PSScriptRoot 'install\InstallTestNative.cs')
 function Start-AppInJob {
     # Starts <Exe> with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER pointed into <DataDir> (so the app writes
     # nothing to the user's profile) inside a new Job Object. Returns the JobProcess.
-    param([Parameter(Mandatory = $true)][string]$Exe, [string]$ArgLine = '', [Parameter(Mandatory = $true)][string]$DataDir)
+    # -SecondInstance launches a further copy on purpose (the single-instance hand-over test): it skips the check
+    # that no copy is running and expects the new process to hand its arguments over and exit.
+    param([Parameter(Mandatory = $true)][string]$Exe, [string]$ArgLine = '', [Parameter(Mandatory = $true)][string]$DataDir,
+        [switch]$SecondInstance)
     $others = [IronMemoInstallTests.InstanceGuard]::Describe([System.IO.Path]::GetFileNameWithoutExtension($Exe))
-    if ($others) { throw "another copy of the app is already running ($others): its single-instance guard would make the launch under test exit at once; close it and rerun" }
+    if ($others -and -not $SecondInstance) { throw "another copy of the app is already running ($others): its single-instance guard would make the launch under test exit at once; close it and rerun" }
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $previousData = $env:IRONMEMO_DATA_DIR
     $previousWebView = $env:WEBVIEW2_USER_DATA_FOLDER
@@ -30,10 +33,11 @@ function Get-AppTree {
     # The root and its descendants from ONE process snapshot. A child joins only if it was created at or after the
     # parent it hangs off: an unrelated older process whose recorded parent PID was later recycled for our app is
     # therefore never counted (it was created before our app existed).
+    # Emits the processes one by one (callers collect them with @(...)): nothing when the root is gone.
     param([Parameter(Mandatory = $true)][int]$RootId)
     $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate)
     $root = $all | Where-Object { [int]$_.ProcessId -eq $RootId } | Select-Object -First 1
-    if ($null -eq $root) { return , @() }
+    if ($null -eq $root) { return }
     $tree = New-Object System.Collections.Generic.List[object]
     $tree.Add($root)
     $queue = New-Object System.Collections.Generic.Queue[object]
@@ -50,7 +54,7 @@ function Get-AppTree {
             $queue.Enqueue($p)
         }
     }
-    return , $tree.ToArray()
+    return $tree.ToArray()
 }
 
 function Stop-AppJob {
