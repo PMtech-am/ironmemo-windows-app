@@ -1,0 +1,829 @@
+//! Scripted [`AudioPlatform`] for engine tests and the crash harness — no audio hardware involved.
+//!
+//! Every source is a script: a signal (silence, sine, noise, speech from a WAV fixture, or a sequence of
+//! those), a sample rate and channel count, plus optional events at virtual times: "the captured process
+//! exited", "the device was lost" (with a gap before the reopened device delivers again), arbitrary health
+//! reports, a failing `open`. Free disk space follows a schedule.
+//!
+//! Time is virtual. All sources share one clock; block timestamps are `EPOCH_NS + t`. Two pacings:
+//! * [`Pacing::RealTime`] — blocks of 10 ms are delivered when the wall clock reaches their end (the
+//!   crash harness);
+//! * [`Pacing::Unpaced`] — blocks are delivered as fast as the engine reads them. Sources stay within
+//!   [`LOCKSTEP`] of each other; with a *gate* ([`SyntheticPlatform::advance_to`]) they stop at the gate,
+//!   and [`AudioPlatform::now_ns`] reports the gate, so a test can place pauses, bookmarks and stops at
+//!   exact positions and the whole run is deterministic and much faster than real time.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::{
+    AppSource, AudioBlock, AudioPlatform, BlockFlags, CaptureSource, MicrophoneInfo, PipelineError,
+    PlatformCapabilities, Result, SourceHealth, SourceKind, SourceSpec, StreamFormat,
+};
+use crate::ipc::ProcessCaptureSupport;
+
+/// Virtual time zero as a monotonic timestamp (non-zero so that "0" never looks like a valid time).
+pub const EPOCH_NS: u64 = 1_000_000_000;
+/// Block length delivered by every synthetic source.
+pub const BLOCK: Duration = Duration::from_millis(10);
+/// Unpaced sources never run further than this ahead of the slowest open source.
+pub const LOCKSTEP: Duration = Duration::from_millis(500);
+/// Free disk space reported when no schedule is given (100 GiB).
+pub const DEFAULT_FREE_DISK: u64 = 100 * 1024 * 1024 * 1024;
+
+const NANOS: u64 = 1_000_000_000;
+
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// How blocks are paced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pacing {
+    /// Deliver each block when the wall clock reaches its end.
+    RealTime,
+    /// Deliver as fast as the reader asks (bounded by the lockstep window and an optional gate).
+    Unpaced,
+}
+
+/// Mono speech clip (looped by [`Signal::Speech`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeechClip {
+    samples: Vec<f32>,
+    rate: u32,
+}
+
+impl SpeechClip {
+    /// Load a PCM WAV file (any channel count is mixed down to mono).
+    pub fn from_wav(path: &Path) -> Result<Self> {
+        let mut reader = hound::WavReader::open(path).map_err(|e| PipelineError::Format(format!("speech fixture: {e}")))?;
+        let spec = reader.spec();
+        let channels = usize::from(spec.channels.max(1));
+        let interleaved: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => reader
+                .samples::<f32>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| PipelineError::Format(format!("speech fixture: {e}")))?,
+            hound::SampleFormat::Int => {
+                let scale = (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
+                reader
+                    .samples::<i32>()
+                    .map(|s| s.map(|v| v as f32 / scale))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| PipelineError::Format(format!("speech fixture: {e}")))?
+            }
+        };
+        let samples = interleaved.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect();
+        Ok(Self::from_samples(samples, spec.sample_rate))
+    }
+
+    /// Clip from mono samples at `rate`.
+    pub fn from_samples(samples: Vec<f32>, rate: u32) -> Self {
+        Self { samples, rate: rate.max(1) }
+    }
+
+    /// Clip length.
+    pub fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.samples.len() as f64 / f64::from(self.rate))
+    }
+
+    /// Linear interpolation at `t` seconds, looping.
+    fn sample_at(&self, t: f64) -> f32 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let len = self.samples.len();
+        let pos = (t * f64::from(self.rate)).rem_euclid(len as f64);
+        let i = pos.floor() as usize % len;
+        let frac = (pos - pos.floor()) as f32;
+        let a = self.samples[i];
+        let b = self.samples[(i + 1) % len];
+        a + (b - a) * frac
+    }
+}
+
+/// Scripted waveform. Times are virtual seconds; a [`Signal::Sequence`] evaluates each part in its own
+/// local time (a speech part starts at the beginning of its clip).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Signal {
+    /// Digital silence.
+    Silence,
+    /// Sine tone.
+    Sine {
+        /// Frequency in Hz.
+        freq_hz: f32,
+        /// Peak amplitude (0..1).
+        amplitude: f32,
+    },
+    /// Deterministic white noise.
+    Noise {
+        /// Peak amplitude (0..1).
+        amplitude: f32,
+        /// Generator seed.
+        seed: u64,
+    },
+    /// A speech clip, looped.
+    Speech {
+        /// The clip.
+        clip: Arc<SpeechClip>,
+        /// Linear gain.
+        gain: f32,
+    },
+    /// Consecutive parts; the last part lasts forever.
+    Sequence(Vec<(Duration, Signal)>),
+}
+
+impl Signal {
+    /// Value at virtual time `t` seconds; `n` is the absolute sample index (noise seed position).
+    fn value(&self, t: f64, n: u64) -> f32 {
+        match self {
+            Signal::Silence => 0.0,
+            Signal::Sine { freq_hz, amplitude } => {
+                (amplitude * (2.0 * std::f64::consts::PI * f64::from(*freq_hz) * t).sin() as f32).clamp(-1.0, 1.0)
+            }
+            Signal::Noise { amplitude, seed } => {
+                let mut x = seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                x ^= x >> 33;
+                x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                x ^= x >> 33;
+                x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+                x ^= x >> 33;
+                let unit = (x >> 40) as f32 / (1u64 << 24) as f32;
+                (unit * 2.0 - 1.0) * amplitude
+            }
+            Signal::Speech { clip, gain } => (clip.sample_at(t) * gain).clamp(-1.0, 1.0),
+            Signal::Sequence(parts) => {
+                let mut start = 0.0f64;
+                for (i, (len, part)) in parts.iter().enumerate() {
+                    let end = start + len.as_secs_f64();
+                    if t < end || i + 1 == parts.len() {
+                        return part.value(t - start, n);
+                    }
+                    start = end;
+                }
+                0.0
+            }
+        }
+    }
+}
+
+/// Script of one source kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceScript {
+    /// Waveform (the same on every channel).
+    pub signal: Signal,
+    /// Delivered sample rate.
+    pub sample_rate: u32,
+    /// Delivered channel count.
+    pub channels: u16,
+    /// The captured process exits at this virtual time: zeros afterwards, health `TargetExited`.
+    pub exit_at: Option<Duration>,
+    /// The device is lost at this virtual time (once per platform): `read` fails, health `DeviceLost`.
+    pub device_lost_at: Option<Duration>,
+    /// After a loss, the reopened device delivers from `device_lost_at + reopen_gap`.
+    pub reopen_gap: Duration,
+    /// Health reports from a virtual time on (the latest one applies).
+    pub health_events: Vec<(Duration, SourceHealth)>,
+    /// `open` fails with [`PipelineError::SourceUnavailable`] and this text.
+    pub open_error: Option<String>,
+}
+
+impl SourceScript {
+    /// A healthy source with `signal` at `sample_rate` / `channels`.
+    pub fn new(signal: Signal, sample_rate: u32, channels: u16) -> Self {
+        Self {
+            signal,
+            sample_rate,
+            channels,
+            exit_at: None,
+            device_lost_at: None,
+            reopen_gap: Duration::ZERO,
+            health_events: Vec::new(),
+            open_error: None,
+        }
+    }
+
+    /// The captured process exits at `t`.
+    pub fn exit_at(mut self, t: Duration) -> Self {
+        self.exit_at = Some(t);
+        self
+    }
+
+    /// The device is lost at `t`; the reopened device starts delivering `gap` later.
+    pub fn device_lost_at(mut self, t: Duration, gap: Duration) -> Self {
+        self.device_lost_at = Some(t);
+        self.reopen_gap = gap;
+        self
+    }
+
+    /// Report `health` from `t` on.
+    pub fn health_at(mut self, t: Duration, health: SourceHealth) -> Self {
+        self.health_events.push((t, health));
+        self.health_events.sort_by_key(|(t, _)| *t);
+        self
+    }
+
+    /// `open` fails with `message`.
+    pub fn open_error(mut self, message: impl Into<String>) -> Self {
+        self.open_error = Some(message.into());
+        self
+    }
+}
+
+#[derive(Default)]
+struct ClockState {
+    gate: Option<u64>,
+    cursors: BTreeMap<u64, u64>,
+    last_now: u64,
+    next_id: u64,
+    loss_fired: HashSet<SourceKind>,
+    resume_at: HashMap<SourceKind, u64>,
+    opens: Vec<SourceSpec>,
+}
+
+impl ClockState {
+    fn min_cursor(&self) -> Option<u64> {
+        self.cursors.values().copied().min()
+    }
+}
+
+struct Inner {
+    pacing: Pacing,
+    created: Instant,
+    scripts: HashMap<SourceKind, SourceScript>,
+    microphones: Vec<MicrophoneInfo>,
+    apps: Vec<AppSource>,
+    disk: Vec<(Duration, u64)>,
+    state: Mutex<ClockState>,
+    cond: Condvar,
+    keep_awake: AtomicBool,
+    keep_awake_calls: AtomicU32,
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, ClockState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Virtual nanoseconds since [`EPOCH_NS`].
+    fn now_virtual(&self, st: &ClockState) -> u64 {
+        match self.pacing {
+            Pacing::RealTime => ns(self.created.elapsed()),
+            Pacing::Unpaced => match st.gate {
+                Some(g) => g,
+                None => st.min_cursor().unwrap_or(st.last_now),
+            },
+        }
+    }
+}
+
+/// Builder of a [`SyntheticPlatform`].
+pub struct SyntheticPlatformBuilder {
+    pacing: Pacing,
+    gated: bool,
+    scripts: HashMap<SourceKind, SourceScript>,
+    disk: Vec<(Duration, u64)>,
+}
+
+impl SyntheticPlatformBuilder {
+    /// Deliver as fast as possible.
+    pub fn unpaced(mut self) -> Self {
+        self.pacing = Pacing::Unpaced;
+        self
+    }
+
+    /// Deliver in real time.
+    pub fn real_time(mut self) -> Self {
+        self.pacing = Pacing::RealTime;
+        self
+    }
+
+    /// Start with a gate at virtual time 0 (unpaced only): nothing is delivered before
+    /// [`SyntheticPlatform::advance_to`].
+    pub fn gated(mut self) -> Self {
+        self.gated = true;
+        self
+    }
+
+    /// Microphone script.
+    pub fn microphone(mut self, script: SourceScript) -> Self {
+        self.scripts.insert(SourceKind::Microphone, script);
+        self
+    }
+
+    /// Application (process tree) script.
+    pub fn app(mut self, script: SourceScript) -> Self {
+        self.scripts.insert(SourceKind::ProcessTree, script);
+        self
+    }
+
+    /// System output script.
+    pub fn system_output(mut self, script: SourceScript) -> Self {
+        self.scripts.insert(SourceKind::SystemOutput, script);
+        self
+    }
+
+    /// Free disk space from each virtual time on (the latest entry applies).
+    pub fn free_disk_schedule(mut self, schedule: Vec<(Duration, u64)>) -> Self {
+        self.disk = schedule;
+        self.disk.sort_by_key(|(t, _)| *t);
+        self
+    }
+
+    /// Build the platform.
+    pub fn build(self) -> SyntheticPlatform {
+        let microphones = self
+            .scripts
+            .get(&SourceKind::Microphone)
+            .map(|s| {
+                vec![MicrophoneInfo {
+                    device_id: SYNTHETIC_MIC_ID.to_string(),
+                    name: "Synthetic Microphone".to_string(),
+                    is_default: true,
+                    is_builtin: true,
+                    is_bluetooth: false,
+                    is_hands_free: false,
+                    sample_rate: s.sample_rate,
+                    channels: s.channels,
+                }]
+            })
+            .unwrap_or_default();
+        let apps = if self.scripts.contains_key(&SourceKind::ProcessTree) {
+            vec![AppSource {
+                root_pid: SYNTHETIC_APP_PID,
+                root_started_at_ms: None,
+                exe_name: "Synthetic.exe".to_string(),
+                label: "Synthetic App".to_string(),
+                known_app: None,
+                process_count: 1,
+                has_audio_session: true,
+                playing: true,
+                notes: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        let state = ClockState { gate: if self.gated && self.pacing == Pacing::Unpaced { Some(0) } else { None }, ..Default::default() };
+        SyntheticPlatform {
+            inner: Arc::new(Inner {
+                pacing: self.pacing,
+                created: Instant::now(),
+                scripts: self.scripts,
+                microphones,
+                apps,
+                disk: self.disk,
+                state: Mutex::new(state),
+                cond: Condvar::new(),
+                keep_awake: AtomicBool::new(false),
+                keep_awake_calls: AtomicU32::new(0),
+            }),
+        }
+    }
+}
+
+/// Device id of the scripted microphone.
+pub const SYNTHETIC_MIC_ID: &str = "synthetic-mic";
+/// Root PID of the scripted application.
+pub const SYNTHETIC_APP_PID: u32 = 4242;
+
+/// The scripted platform (see the module documentation).
+#[derive(Clone)]
+pub struct SyntheticPlatform {
+    inner: Arc<Inner>,
+}
+
+impl SyntheticPlatform {
+    /// Start building (unpaced, ungated, no sources).
+    pub fn builder() -> SyntheticPlatformBuilder {
+        SyntheticPlatformBuilder { pacing: Pacing::Unpaced, gated: false, scripts: HashMap::new(), disk: Vec::new() }
+    }
+
+    /// Spec of the scripted application.
+    pub fn app_spec() -> SourceSpec {
+        SourceSpec::ProcessTree {
+            root_pid: SYNTHETIC_APP_PID,
+            root_started_at_ms: None,
+            exe_name: "Synthetic.exe".to_string(),
+            label: "Synthetic App".to_string(),
+        }
+    }
+
+    /// Spec of the scripted system output.
+    pub fn system_output_spec() -> SourceSpec {
+        SourceSpec::SystemOutput { device_id: None, label: "System output".to_string() }
+    }
+
+    /// Let unpaced sources deliver up to virtual time `t` (sets or moves the gate).
+    pub fn advance_to(&self, t: Duration) {
+        let mut st = self.inner.lock();
+        st.gate = Some(ns(t));
+        drop(st);
+        self.inner.cond.notify_all();
+    }
+
+    /// Remove the gate: unpaced sources run freely (still in lockstep with each other).
+    pub fn release(&self) {
+        let mut st = self.inner.lock();
+        if let Some(g) = st.gate.take() {
+            st.last_now = st.last_now.max(g);
+        }
+        drop(st);
+        self.inner.cond.notify_all();
+    }
+
+    /// Wait until every open, running source has delivered audio up to virtual time `t`.
+    pub fn wait_delivered(&self, t: Duration, timeout: Duration) -> bool {
+        let target = ns(t);
+        let deadline = Instant::now() + timeout;
+        let mut st = self.inner.lock();
+        loop {
+            if st.cursors.values().all(|&c| c >= target) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            st = self.inner.cond.wait_timeout(st, deadline - now).map(|(g, _)| g).unwrap_or_else(|p| p.into_inner().0);
+        }
+    }
+
+    /// Current virtual time.
+    pub fn virtual_now(&self) -> Duration {
+        let st = self.inner.lock();
+        Duration::from_nanos(self.inner.now_virtual(&st))
+    }
+
+    /// Every spec passed to `open`, in order.
+    pub fn opens(&self) -> Vec<SourceSpec> {
+        self.inner.lock().opens.clone()
+    }
+
+    /// Sources currently started and delivering.
+    pub fn running_sources(&self) -> usize {
+        self.inner.lock().cursors.len()
+    }
+
+    /// Last value passed to `set_keep_awake`.
+    pub fn keep_awake_active(&self) -> bool {
+        self.inner.keep_awake.load(Ordering::SeqCst)
+    }
+
+    /// Number of `set_keep_awake` calls.
+    pub fn keep_awake_calls(&self) -> u32 {
+        self.inner.keep_awake_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl AudioPlatform for SyntheticPlatform {
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            os_build: 26_100,
+            process_capture: ProcessCaptureSupport::Official,
+            system_output_capture: self.inner.scripts.contains_key(&SourceKind::SystemOutput),
+        }
+    }
+
+    fn list_app_sources(&self) -> Result<Vec<AppSource>> {
+        Ok(self.inner.apps.clone())
+    }
+
+    fn list_microphones(&self) -> Result<Vec<MicrophoneInfo>> {
+        Ok(self.inner.microphones.clone())
+    }
+
+    fn open(&self, spec: &SourceSpec) -> Result<Box<dyn CaptureSource>> {
+        let kind = spec.kind();
+        let script = self
+            .inner
+            .scripts
+            .get(&kind)
+            .cloned()
+            .ok_or_else(|| PipelineError::SourceUnavailable(format!("no scripted {kind:?} source")))?;
+        let mut st = self.inner.lock();
+        st.opens.push(spec.clone());
+        if let Some(message) = &script.open_error {
+            return Err(PipelineError::SourceUnavailable(message.clone()));
+        }
+        if script.sample_rate == 0 || script.channels == 0 {
+            return Err(PipelineError::Format("scripted source has no format".into()));
+        }
+        let start = match st.resume_at.remove(&kind) {
+            Some(t) => t,
+            None => self.inner.now_virtual(&st),
+        };
+        let id = st.next_id;
+        st.next_id += 1;
+        drop(st);
+        let rate = u64::from(script.sample_rate);
+        let next_frame = (u128::from(start) * u128::from(rate)).div_ceil(u128::from(NANOS)) as u64;
+        Ok(Box::new(SyntheticSource {
+            inner: Arc::clone(&self.inner),
+            spec: spec.clone(),
+            kind,
+            script,
+            id,
+            next_frame,
+            started: false,
+            stopped: false,
+            dead: false,
+        }))
+    }
+
+    fn now_ns(&self) -> u64 {
+        let st = self.inner.lock();
+        EPOCH_NS + self.inner.now_virtual(&st)
+    }
+
+    fn free_disk_bytes(&self, _path: &Path) -> Result<u64> {
+        let now = self.virtual_now();
+        Ok(self.inner.disk.iter().rev().find(|(t, _)| *t <= now).map(|(_, b)| *b).unwrap_or(DEFAULT_FREE_DISK))
+    }
+
+    fn set_keep_awake(&self, active: bool) -> Result<()> {
+        self.inner.keep_awake.store(active, Ordering::SeqCst);
+        self.inner.keep_awake_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn play_test_tone(&self, _frequency_hz: f32, duration: Duration, _amplitude: f32) -> Result<()> {
+        if self.inner.pacing == Pacing::RealTime {
+            std::thread::sleep(duration);
+        }
+        Ok(())
+    }
+}
+
+/// One scripted capture stream.
+struct SyntheticSource {
+    inner: Arc<Inner>,
+    spec: SourceSpec,
+    kind: SourceKind,
+    script: SourceScript,
+    id: u64,
+    next_frame: u64,
+    started: bool,
+    stopped: bool,
+    dead: bool,
+}
+
+impl SyntheticSource {
+    fn rate(&self) -> u64 {
+        u64::from(self.script.sample_rate)
+    }
+
+    /// Virtual ns of frame `n`.
+    fn frame_ns(&self, n: u64) -> u64 {
+        (u128::from(n) * u128::from(NANOS) / u128::from(self.rate())) as u64
+    }
+
+    fn block_frames(&self) -> u64 {
+        (self.rate() * ns(BLOCK) / NANOS).max(1)
+    }
+
+    fn cursor(&self) -> u64 {
+        self.frame_ns(self.next_frame)
+    }
+
+    fn unregister(&mut self) {
+        let mut st = self.inner.lock();
+        st.cursors.remove(&self.id);
+        if let Some(c) = st.cursors.values().copied().min() {
+            st.last_now = st.last_now.max(c);
+        }
+        drop(st);
+        self.inner.cond.notify_all();
+    }
+
+    fn generate(&self, frames: u64) -> AudioBlock {
+        let channels = usize::from(self.script.channels);
+        let rate = self.rate() as f64;
+        let exit_ns = self.script.exit_at.map(ns);
+        let mut samples = Vec::with_capacity(frames as usize * channels);
+        let mut all_zero = true;
+        for i in 0..frames {
+            let n = self.next_frame + i;
+            let t_ns = self.frame_ns(n);
+            let v = if exit_ns.is_some_and(|e| t_ns >= e) { 0.0 } else { self.script.signal.value(n as f64 / rate, n) };
+            if v != 0.0 {
+                all_zero = false;
+            }
+            for _ in 0..channels {
+                samples.push(v);
+            }
+        }
+        AudioBlock {
+            samples,
+            channels: self.script.channels,
+            sample_rate: self.script.sample_rate,
+            timestamp_ns: EPOCH_NS + self.cursor(),
+            flags: BlockFlags { discontinuity: false, silent: all_zero, timestamp_error: false },
+        }
+    }
+}
+
+impl CaptureSource for SyntheticSource {
+    fn spec(&self) -> &SourceSpec {
+        &self.spec
+    }
+
+    fn format(&self) -> StreamFormat {
+        StreamFormat { sample_rate: self.script.sample_rate, channels: self.script.channels }
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.stopped || self.dead {
+            return Err(PipelineError::InvalidState("synthetic source already closed".into()));
+        }
+        if !self.started {
+            self.started = true;
+            let cursor = self.cursor();
+            let mut st = self.inner.lock();
+            st.cursors.insert(self.id, cursor);
+            drop(st);
+            self.inner.cond.notify_all();
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, timeout: Duration) -> Result<Option<AudioBlock>> {
+        if self.dead {
+            return Err(PipelineError::DeviceInvalidated);
+        }
+        if !self.started || self.stopped {
+            return Err(PipelineError::InvalidState("synthetic source is not running".into()));
+        }
+        let frames = self.block_frames();
+        let start_ns = self.cursor();
+        let end_ns = self.frame_ns(self.next_frame + frames);
+        if let Some(lost) = self.script.device_lost_at.map(ns) {
+            if start_ns >= lost {
+                let mut st = self.inner.lock();
+                if st.loss_fired.insert(self.kind) {
+                    st.resume_at.insert(self.kind, lost + ns(self.script.reopen_gap));
+                    drop(st);
+                    self.dead = true;
+                    self.unregister();
+                    return Err(PipelineError::DeviceInvalidated);
+                }
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        match self.inner.pacing {
+            Pacing::RealTime => loop {
+                let now = ns(self.inner.created.elapsed());
+                if now >= end_ns {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_nanos(end_ns - now).min(left).min(Duration::from_millis(5)));
+            },
+            Pacing::Unpaced => {
+                let mut st = self.inner.lock();
+                loop {
+                    let allowed = match st.gate {
+                        Some(g) => end_ns <= g,
+                        None => st.min_cursor().is_none_or(|m| start_ns <= m + ns(LOCKSTEP)),
+                    };
+                    if allowed {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    st = self
+                        .inner
+                        .cond
+                        .wait_timeout(st, deadline - now)
+                        .map(|(g, _)| g)
+                        .unwrap_or_else(|p| p.into_inner().0);
+                }
+            }
+        }
+        let block = self.generate(frames);
+        self.next_frame += frames;
+        let cursor = self.cursor();
+        let mut st = self.inner.lock();
+        st.cursors.insert(self.id, cursor);
+        drop(st);
+        self.inner.cond.notify_all();
+        Ok(Some(block))
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if !self.stopped {
+            self.stopped = true;
+            if self.started && !self.dead {
+                self.unregister();
+            }
+        }
+        Ok(())
+    }
+
+    fn health(&mut self) -> SourceHealth {
+        if self.dead {
+            return SourceHealth::DeviceLost;
+        }
+        let now = Duration::from_nanos(self.cursor());
+        if self.script.exit_at.is_some_and(|e| now >= e) {
+            return SourceHealth::TargetExited;
+        }
+        self.script
+            .health_events
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= now)
+            .map(|(_, h)| h.clone())
+            .unwrap_or(SourceHealth::Ok)
+    }
+}
+
+impl Drop for SyntheticSource {
+    fn drop(&mut self) {
+        if self.started && !self.stopped && !self.dead {
+            self.unregister();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gated_sources_stop_at_the_gate_and_the_clock_follows_it() {
+        let p = SyntheticPlatform::builder()
+            .unpaced()
+            .gated()
+            .microphone(SourceScript::new(Signal::Sine { freq_hz: 440.0, amplitude: 0.5 }, 16_000, 1))
+            .build();
+        assert_eq!(p.now_ns(), EPOCH_NS);
+        let spec = SourceSpec::Microphone { device_id: None, label: "m".into() };
+        let mut s = p.open(&spec).expect("open");
+        s.start().expect("start");
+        assert!(s.read(Duration::from_millis(5)).expect("read").is_none(), "gate at 0 blocks delivery");
+        p.advance_to(Duration::from_millis(30));
+        let mut frames = 0;
+        while let Some(b) = s.read(Duration::from_millis(5)).expect("read") {
+            assert_eq!(b.timestamp_ns, EPOCH_NS + frames as u64 * 1_000_000_000 / 16_000);
+            frames += b.frames();
+        }
+        assert_eq!(frames, 480);
+        assert_eq!(p.now_ns(), EPOCH_NS + 30_000_000);
+        assert!(p.wait_delivered(Duration::from_millis(30), Duration::from_millis(10)));
+        s.stop().expect("stop");
+        assert_eq!(p.running_sources(), 0);
+    }
+
+    #[test]
+    fn device_loss_fires_once_and_the_reopened_source_resumes_after_the_gap() {
+        let p = SyntheticPlatform::builder()
+            .unpaced()
+            .microphone(
+                SourceScript::new(Signal::Silence, 48_000, 1)
+                    .device_lost_at(Duration::from_millis(20), Duration::from_millis(100)),
+            )
+            .build();
+        let spec = SourceSpec::Microphone { device_id: None, label: "m".into() };
+        let mut s = p.open(&spec).expect("open");
+        s.start().expect("start");
+        assert!(s.read(Duration::from_millis(5)).expect("read").is_some());
+        assert!(s.read(Duration::from_millis(5)).expect("read").is_some());
+        assert!(matches!(s.read(Duration::from_millis(5)), Err(PipelineError::DeviceInvalidated)));
+        assert_eq!(s.health(), SourceHealth::DeviceLost);
+        let mut again = p.open(&spec).expect("reopen");
+        again.start().expect("start");
+        let b = again.read(Duration::from_millis(5)).expect("read").expect("block");
+        assert_eq!(b.timestamp_ns, EPOCH_NS + 120_000_000);
+        assert!(again.read(Duration::from_millis(5)).expect("read").is_some(), "loss happens only once");
+        assert_eq!(p.opens().len(), 2);
+    }
+
+    #[test]
+    fn sequence_parts_use_local_time_and_exit_zeroes_the_signal() {
+        let seq = Signal::Sequence(vec![
+            (Duration::from_secs(1), Signal::Silence),
+            (Duration::from_secs(1), Signal::Sine { freq_hz: 1.0, amplitude: 1.0 }),
+        ]);
+        assert_eq!(seq.value(0.5, 0), 0.0);
+        assert!((seq.value(1.25, 0) - 1.0).abs() < 1e-6, "quarter period of the local sine");
+        let p = SyntheticPlatform::builder()
+            .unpaced()
+            .app(SourceScript::new(Signal::Sine { freq_hz: 100.0, amplitude: 0.5 }, 48_000, 2).exit_at(Duration::from_millis(10)))
+            .build();
+        let mut s = p.open(&SyntheticPlatform::app_spec()).expect("open");
+        s.start().expect("start");
+        let first = s.read(Duration::from_millis(5)).expect("read").expect("block");
+        assert!(first.samples.iter().any(|v| *v != 0.0));
+        let second = s.read(Duration::from_millis(5)).expect("read").expect("block");
+        assert!(second.flags.silent && second.samples.iter().all(|v| *v == 0.0));
+        assert_eq!(s.health(), SourceHealth::TargetExited);
+    }
+}
