@@ -88,7 +88,7 @@
 | контейнер | Ogg, один логический поток на файл, случайный serial (`getrandom`) |
 | `OpusHead` | 19 байт: версия 1, каналы 2, pre-skip из `OPUS_GET_LOOKAHEAD`, input rate 48 000, gain 0, mapping family 0 |
 | `OpusTags` | vendor `IronMemo Recorder <версия> / unsafe-libopus 1.3.1`; `IRONMEMO_RECORDING_ID`, `IRONMEMO_SEGMENT_INDEX`, `IRONMEMO_START_SAMPLE`, `IRONMEMO_MIC_RATE`, `IRONMEMO_REMOTE_RATE`, `IRONMEMO_CHANNELS=L:mic,R:remote` |
-| пакеты | Opus 20 мс, 48 кбит/с, VOIP, сигнал «голос», complexity 9 |
+| пакеты | Opus 20 мс, 64 кбит/с (D19), VOIP, сигнал «голос», complexity 9 |
 | granule | число сэмплов 48 кГц с учётом pre-skip |
 | сброс страниц | не реже раза в 1 с (`PAGE_FLUSH_INTERVAL`) |
 | закрытие | страница EOS, длительность/размер/sha256 → `Outbox::seal_segment` |
