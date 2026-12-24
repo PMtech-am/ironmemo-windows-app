@@ -1,6 +1,6 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-23 ~22:00 local (wave 3 dispatched)
+Updated: 2026-12-23 ~23:20 local (wave 3: 1.3.1 and 1.3.4 merged; 1.3.2 and 1.3.3 running)
 
 ## Finished and verified (gate-check --reverify, ALL MET)
 - node-1.1 (docs 01-05 + prototype): leaves 1.1.1-1.1.5 VERIFIED; docs/04 = 118 KB (subagent), driver fixes:
@@ -12,10 +12,10 @@ Updated: 2026-12-23 ~22:00 local (wave 3 dispatched)
 ## In flight — wave 3 (opus subagents, dispatch wave 3 SEALED 4/4)
 | Leaf | Worktree (branch) | Ledger copy |
 |---|---|---|
-| 1.3.1 capture-win | D:/CLAUDE PROJECT/ironmemo-wt/capture-win (leaf/1.3.1-capture-win) | .unlazy/ironmemo-win/gates/leaf-1.3.1.md |
+| 1.3.1 capture-win | MERGED 933826d (driver reverify: G1/G3/G5/G6 PASS; G2 split, G2b waits for unmuted speakers D18; G4 waits for 1.3.2 opus.rs fix) | leaf-1.3.1.md |
 | 1.3.2 audio-pipeline | D:/CLAUDE PROJECT/ironmemo-wt/audio-pipeline (leaf/1.3.2-audio-pipeline) | leaf-1.3.2.md |
 | 1.3.3 ui-and-tray | D:/CLAUDE PROJECT/ironmemo-wt/ui-and-tray (leaf/1.3.3-ui-and-tray) | leaf-1.3.3.md |
-| 1.3.4 packaging | D:/CLAUDE PROJECT/ironmemo-wt/packaging (leaf/1.3.4-packaging) | leaf-1.3.4.md |
+| 1.3.4 packaging | MERGED 07a1db3 (driver reverify G1-G8 PASS, G9 manual recorded) | leaf-1.3.4.md |
 Briefs: D:/CLAUDE PROJECT/Temp/ironmemo-win/briefs/ (common-rules.md + one per leaf). All worktrees from c8ba871.
 
 ## When a leaf returns
