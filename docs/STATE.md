@@ -1,10 +1,10 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-24 02:20 local (UTC-05:00).
+Updated: 2026-12-24 03:06 local (UTC-05:00).
 
 ## Last finished stage
-Stage 7 complete on the driver's side. Root ledger 6/7 (run 01:56-02:18, log
-D:\CLAUDE PROJECT\Temp\ironmemo-win\root-run.log): R1 layout, R2 secrets, R3 FINAL-REPORT, R4 this file, R5 nested
+Stage 7 complete on the driver's side. Root ledger 6/7 in three runs (01:56-02:18, 02:22-02:40, 02:41-03:05 on
+df1aaed; logs D:\CLAUDE PROJECT\Temp\ironmemo-win\root-run-1.log, root-run-2.log, root-run.log): R1 layout, R2 secrets, R3 FINAL-REPORT, R4 this file, R5 nested
 reverify of nodes 1.1-1.4 (all 13 leaves ALL MET), R7 artifacts/ byte for byte vs docs/08 — met; R6 (node-1.5, the
 founder's hands-on checks F1-F3) unmet by design until the founder runs them.
 Code integrated (node-1.3 7/7), E2E tests and real measurements (leaf-1.4.1 9/9, docs/07-test-report.md), installers
@@ -14,7 +14,7 @@ D21: WebView2 background traffic off (0 outbound connections in 150 s and 300 s)
 D22: the stock Tauri uninstaller asks the Restart Manager who uses the exe and, in silent mode, aborts without removing
 anything when a process it may not close has it open; uninstall.exe itself still returns 0 (the NSIS copy Un.exe does
 the work). The probe caught the Windows 11 service Inventory and Compatibility Appraisal (InventorySvc, svchost,
-session 0) holding the freshly run exe for 1-2 s after the app stopped, twice (direct run, root run).
+session 0) holding the freshly run exe for 1-2 s after the app stopped, three times (a direct run, two root runs).
 packaging/tests/silent-install-test.ps1 waits until the exe is free for 10 checks (5 s), with a positive control while
 the app runs, and fails on a non-zero Un.exe exit code.
 
@@ -24,8 +24,9 @@ the app runs, and fails on a non-zero Un.exe exit code.
 ## Git
 main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-checks) -> 58c858a (D21) -> c4dd80c
 (docs/07) -> a90213a (docs/08) -> e69edbb (silent-install test, D22) -> 72d9cbf (D22 docs, IT note, data folder per
-D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> launch tests remove the empty default
-data folder (this commit). No remote, not
+D17) -> f3827d9 (packaging README) -> 4515d9d (STATE + FINAL-REPORT) -> b1dabc4 -> fee368f (root result) -> df1aaed (launch tests remove the empty default
+data folder) -> final docs commit. After the third root run the folder was absent: the gates leave no trace in
+the profile. No remote, not
 pushed. The four wave-3 worktrees were removed on 2026-12-24 (branches leaf/1.3.1..1.3.4 kept, all merged into main);
 their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-unlazy\.
 
