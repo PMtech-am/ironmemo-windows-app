@@ -34,6 +34,16 @@ $ErrorActionPreference = 'Stop'
 
 function Write-Step([string]$Text) { Write-Host "[msi-elevated] $Text" }
 
+function Format-Failure($ErrorRecord) {
+    # The exception text may be localized and arrive garbled through cmd.exe; the error id and the line are ASCII.
+    $where = $ErrorRecord.InvocationInfo
+    $file = if ($where -and $where.ScriptName) { Split-Path -Leaf $where.ScriptName } else { '?' }
+    $line = if ($where) { $where.ScriptLineNumber } else { 0 }
+    $id = [string]$ErrorRecord.FullyQualifiedErrorId
+    if ($id -eq $ErrorRecord.Exception.Message) { $id = 'throw' }
+    return ('{0} [{1} at {2}:{3}]' -f $ErrorRecord.Exception.Message, $id, $file, $line)
+}
+
 Add-Type -Path (Join-Path $PSScriptRoot 'InstallTestNative.cs')
 . (Join-Path $PSScriptRoot 'msi-common.ps1')
 
@@ -128,7 +138,7 @@ try {
     }
     $summary = "version=$version installdir=$location alive=${AliveSeconds}s processes=$processes"
 } catch {
-    $failures.Add($_.Exception.Message)
+    $failures.Add((Format-Failure $_))
 } finally {
     # 3. Silent uninstall of what this run installed.
     if ($installed) {
@@ -138,7 +148,7 @@ try {
             if ($exe -and (Test-Path -LiteralPath $exe)) { $failures.Add("$exe still exists after msiexec /x") }
             else { Write-Step 'removed     : product unregistered, exe gone' }
         } catch {
-            $failures.Add("uninstall: $($_.Exception.Message)")
+            $failures.Add("uninstall: $(Format-Failure $_)")
         }
     }
 }

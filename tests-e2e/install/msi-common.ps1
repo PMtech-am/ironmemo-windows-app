@@ -3,7 +3,9 @@
 
 function Invoke-MsiCom($Object, [string]$Member, [string]$Kind, [object[]]$Arguments) {
     $flags = [System.Reflection.BindingFlags]::$Kind
-    return $Object.GetType().InvokeMember($Member, $flags, $null, $Object, $Arguments)
+    # The unary comma keeps a returned collection whole (the StringList of RelatedProducts): PowerShell would unroll
+    # it on output, and an empty one would arrive as $null.
+    return , ($Object.GetType().InvokeMember($Member, $flags, $null, $Object, $Arguments))
 }
 
 function Get-MsiProperties([string]$Path, [string[]]$Names) {
@@ -41,7 +43,9 @@ function Get-RelatedProducts([string]$UpgradeCode) {
         $codes = @()
         $count = Invoke-MsiCom $list 'Count' 'GetProperty' $null
         for ($i = 0; $i -lt $count; $i++) { $codes += [string](Invoke-MsiCom $list 'Item' 'GetProperty' @($i)) }
-        return , $codes
+        # One string per product on the output; callers collect them with @(...). (A comma here would hand @(...) one
+        # nested array: Count 1 and -contains false whatever is installed.)
+        return $codes
     } finally {
         [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
     }
