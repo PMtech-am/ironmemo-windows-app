@@ -131,7 +131,7 @@ msedgewebview2.exe × N  — процессы WebView2 для окон main и i
 - Режим — `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` (0): цель и её потомки; `…EXCLUDE…` (1) — всё, кроме дерева [S2]. Дерево динамическое: внук, запущенный после старта захвата, тоже пишется [L, тест E].
 - В `wasapi` 0.28.0 это `AudioClient::new_application_loopback_client(process_id, include_tree)`. **`include_tree = false` означает EXCLUDE**, а не «только процесс»: комментарий в rustdoc ошибается, код отображает `false` в `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`; даже пример из rustdoc захватывает свой PID с `false` [S32, L-src]. Всегда передаём `true`.
 - Захват не привязан к устройству вывода: пишутся потоки цели независимо от endpoint'а [S4; подсказка OBS #7922, T4]. Значит, смена наушников в приложении звонка не рвёт process loopback (вывод, проверить на стенде).
-- Инициализация: `Direction::Capture`, `ShareMode::Shared`, явный `WaveFormat`, autoconvert; `StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 }`, как в `examples/record_application.rs` [S32, L].
+- Инициализация: `Direction::Capture`, `ShareMode::Shared`, явный `WaveFormat`, autoconvert; `StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 2_000_000 }` (буфер 200 мс, константа `BUFFER_HNS` в `crates/capture-win/src/win/source.rs`; в примере `examples/record_application.rs` стоит 0) [S32, L].
 - В этом режиме не работают `get_mixformat`, `is_supported`, `get_device_period`, `get_current_padding`, `get_audioclock`, `get_audiosessioncontrol`; `get_buffer_size` возвращает мусор без ошибки [S32, L-src]. Следствие: событий сессии у своего клиента нет — их берём у сессии цели через менеджер сессий (§4.5).
 
 ### 4.2 Версия Windows и самотест

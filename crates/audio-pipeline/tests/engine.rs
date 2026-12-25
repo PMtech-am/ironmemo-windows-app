@@ -715,3 +715,37 @@ fn recover_truncates_torn_page_and_marks_interrupted() {
     assert!(engine.recover().expect("second run").is_empty(), "nothing left to repair");
     assert!(events.count(|e| matches!(e, AppEvent::RecordingsChanged)) >= 1);
 }
+
+/// docs/11 notes (D65): a microphone that delivers digital silence for 120 s raises `microphoneSilent` (until now a
+/// test only checked that it stays quiet otherwise); a microphone with a faint noise floor never does.
+#[test]
+fn engine_warns_when_the_microphone_delivers_digital_silence() {
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(Signal::Silence, 48_000, 1))
+        .app(SourceScript::new(Signal::Noise { amplitude: 0.05, seed: 7 }, 48_000, 2));
+    let mut rig = Rig::new(builder, "mic-silent");
+    rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(115.0));
+    assert!(rig.events.raised(WarningCode::MicrophoneSilent).is_empty(), "not before 120 s");
+    rig.run_to(secs(125.0));
+    let seen = wait_until(Duration::from_secs(30), || !rig.events.raised(WarningCode::MicrophoneSilent).is_empty());
+    assert!(seen, "raised after 120 s of digital silence");
+    let raised = rig.events.raised(WarningCode::MicrophoneSilent);
+    assert_eq!(raised.len(), 1, "raised once");
+    assert!((120_000..=120_300).contains(&raised[0].at_ms), "raised at {} ms", raised[0].at_ms);
+    rig.engine.stop().expect("stop");
+
+    // Control: a faint noise floor (an open microphone in a quiet room, about -85 dBFS) is not silence.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(Signal::Noise { amplitude: 1e-4, seed: 8 }, 48_000, 1))
+        .app(SourceScript::new(Signal::Noise { amplitude: 0.05, seed: 9 }, 48_000, 2));
+    let mut control = Rig::new(builder, "mic-silent-control");
+    control.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    control.run_to(secs(125.0));
+    control.engine.stop().expect("stop");
+    assert!(control.events.raised(WarningCode::MicrophoneSilent).is_empty(), "a noise floor is not silence");
+}
