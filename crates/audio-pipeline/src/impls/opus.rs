@@ -342,4 +342,81 @@ mod tests {
         let rc = unsafe { unsafe_ffi::opus_encoder_ctl!(enc.st, unsafe_ffi::OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST, &mut disabled) };
         assert_eq!((rc, disabled), (unsafe_ffi::OPUS_OK, 1), "our encoder disables phase inversion");
     }
+
+    /// A crude voice: 25 harmonics of a gliding pitch under a syllable envelope, with a little breath noise.
+    fn voice(seed: u64, n: usize, f0: f64, syllables_hz: f64, phase: f64) -> Vec<f32> {
+        use std::f64::consts::PI as PI64;
+        let rate = f64::from(PIPELINE_SAMPLE_RATE);
+        let breath = noise(seed, n, 1.0);
+        let mut ph = 0.0f64;
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / rate;
+                ph += 2.0 * PI64 * f0 * (1.0 + 0.08 * (2.0 * PI64 * 0.7 * t + phase).sin()) / rate;
+                let v: f64 = (1..=25).map(|k| (ph * f64::from(k)).sin() / f64::from(k)).sum();
+                let env = (0.5 + 0.5 * (2.0 * PI64 * syllables_hz * t + phase).sin()).powi(3);
+                ((0.25 * v + 0.05 * f64::from(breath[i])) * env) as f32
+            })
+            .collect()
+    }
+
+    /// Share of each input found in the other channel after an Opus round trip at `bitrate`: least squares of every
+    /// 100 ms output window on both inputs at once (so the chance correlation of the inputs does not count), over the
+    /// windows where both inputs are clearly present. One value per channel and window.
+    fn stereo_leaks(a: &[f32], b: &[f32], bitrate: u32) -> Vec<f64> {
+        let mut enc = LibopusEncoder::new(2, bitrate).expect("encoder");
+        let mut dec = LibopusDecoder::new(2).expect("decoder");
+        let (mut decoded, mut packet) = (Vec::new(), Vec::new());
+        for f in 0..a.len() / OPUS_FRAME_SAMPLES {
+            let pcm: Vec<f32> = (f * OPUS_FRAME_SAMPLES..(f + 1) * OPUS_FRAME_SAMPLES).flat_map(|i| [a[i], b[i]]).collect();
+            enc.encode_frame(&pcm, &mut packet).expect("encode");
+            dec.decode(&packet, &mut decoded).expect("decode");
+        }
+        let skip = usize::from(enc.pre_skip());
+        let (dl, dr) = (channel(&decoded, 0), channel(&decoded, 1));
+        let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| f64::from(*p) * f64::from(*q)).sum::<f64>();
+        let w = 4_800;
+        let mut leaks = Vec::new();
+        let mut s = 2 * w;
+        while s + w + skip <= dl.len().min(a.len()) {
+            let (sa, sb) = (&a[s..s + w], &b[s..s + w]);
+            let (ol, or) = (&dl[s + skip..s + skip + w], &dr[s + skip..s + skip + w]);
+            let (ea, eb, eab) = (dot(sa, sa), dot(sb, sb), dot(sa, sb));
+            let det = ea * eb - eab * eab;
+            if ea > 10.0 && eb > 10.0 && det > 1e-9 {
+                leaks.push(((dot(or, sa) * eb - dot(or, sb) * eab) / det).abs());
+                leaks.push(((dot(ol, sb) * ea - dot(ol, sa) * eab) / det).abs());
+            }
+            s += w;
+        }
+        leaks
+    }
+
+    #[test]
+    fn independent_voices_stay_in_their_own_channels_at_the_recording_bitrate() {
+        // The app records at 64 kbit/s (src-tauri services.rs RECORDING_OPUS_BITRATE, D19): two people talking at the
+        // same time, and two unrelated steady tones, must come back each in its own channel (D64).
+        let n = OPUS_FRAME_SAMPLES * 500;
+        let tone = |f: f64| -> Vec<f32> {
+            (0..n).map(|i| (0.5 * (2.0 * std::f64::consts::PI * f * i as f64 / f64::from(PIPELINE_SAMPLE_RATE)).sin()) as f32).collect()
+        };
+        let (t440, t1000) = (tone(440.0), tone(1_000.0));
+        let (me, them) = (voice(3, n, 110.0, 4.0, 0.0), voice(4, n, 190.0, 3.3, 1.3));
+        let stats = |v: &[f64]| {
+            let mut s = v.to_vec();
+            s.sort_by(f64::total_cmp);
+            (s[s.len() / 2], s[s.len() * 95 / 100], s[s.len() - 1], s.len())
+        };
+        let (median, p95, worst, windows) = stats(&stereo_leaks(&t440, &t1000, 64_000));
+        println!("D64 tones at 64 kbit/s: leak median {median:.3}, 95 % {p95:.3}, worst {worst:.3} ({windows} values)");
+        assert!(worst < 0.05, "steady tones leak into the other channel: worst {worst:.3}");
+        let (median, p95, worst, windows) = stats(&stereo_leaks(&me, &them, 64_000));
+        println!("D64 voices at 64 kbit/s: leak median {median:.3}, 95 % {p95:.3}, worst {worst:.3} ({windows} values)");
+        assert!(median < 0.05 && p95 < 0.1 && worst < 0.2, "voices leak: median {median:.3}, 95 % {p95:.3}, worst {worst:.3}");
+        // Control: at the crate default of 48 kbit/s the same tones are coded as mid only for whole stretches, which is
+        // why the engine tests use the recording bitrate.
+        let (median, _, worst, _) = stats(&stereo_leaks(&t440, &t1000, crate::OPUS_BITRATE_DEFAULT));
+        println!("D64 tones at 48 kbit/s: leak median {median:.3}, worst {worst:.3}");
+        assert!(worst > 0.3, "control: mid-only stretches at 48 kbit/s (worst {worst:.3})");
+    }
 }

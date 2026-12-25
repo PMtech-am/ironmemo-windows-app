@@ -69,11 +69,17 @@ pub fn default_platform() -> SyntheticPlatformBuilder {
     ))
 }
 
+/// Engine settings for tests: the bitrate is the one the app records at (src-tauri services.rs
+/// `RECORDING_OPUS_BITRATE`, D19), not the crate default of 48 kbit/s. At 48 kbit/s the Opus encoder codes two
+/// unrelated steady signals as mid only for whole stretches (measured on 2026-12-24: a 440 Hz microphone and a 1 kHz
+/// application came back in both channels at half level for 0.3 s at a time), so a test that looks at one channel
+/// would check the codec's stereo decision instead of the engine (D64).
 pub fn config(dir: &Path) -> EngineConfig {
     EngineConfig {
         recordings_dir: dir.join("recordings"),
         database_path: dir.join("outbox.sqlite3"),
         segment_seconds: 10,
+        opus_bitrate: 64_000,
         ..EngineConfig::default()
     }
 }

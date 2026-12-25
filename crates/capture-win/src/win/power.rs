@@ -1,4 +1,4 @@
-//! Keep-awake power request and free disk space.
+//! Keep-awake power request, high quality of service while recording, and free disk space.
 
 use std::io;
 use std::iter::once;
@@ -11,7 +11,11 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Power::{PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest};
-use windows::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessInformation, ProcessPowerThrottling, SetProcessInformation, POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, REASON_CONTEXT,
+    REASON_CONTEXT_0,
+};
 
 /// `POWER_REQUEST_CONTEXT_VERSION` (winnt.h; the `windows` crate files it under SystemServices).
 const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
@@ -59,6 +63,77 @@ impl Drop for PowerRequest {
     }
 }
 
+/// The process tagged high quality of service while a recording runs (D62): `ProcessPowerThrottling` with
+/// `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` controlled and off ("HighQoS" in Microsoft's `SetProcessInformation`
+/// documentation). Without it a tray process whose windows are hidden counts as "not visible or audible" (Low QoS: on
+/// battery the most efficient CPU frequency and the efficient cores, Microsoft Learn "Quality of Service"); MMCSS lifts
+/// only the capture threads, while the mixer, resampler, encoder and analysis threads follow the process, and a capture
+/// queue of about 2.5 s is all that absorbs them falling behind. Dropping it restores the state found before (normally
+/// "managed by the system"; an efficiency mode the person chose comes back after the recording).
+#[derive(Debug)]
+pub(crate) struct HighQos {
+    previous: PROCESS_POWER_THROTTLING_STATE,
+}
+
+impl HighQos {
+    pub(crate) fn enter() -> Result<Self> {
+        let previous = power_throttling().unwrap_or(PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        });
+        // Only the execution-speed bit changes; a timer-resolution setting found here stays as it was.
+        let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        set_power_throttling(previous.ControlMask | speed, previous.StateMask & !speed)?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for HighQos {
+    fn drop(&mut self) {
+        if let Err(e) = set_power_throttling(self.previous.ControlMask, self.previous.StateMask) {
+            tracing::warn!("restoring the process power throttling failed: {e}");
+        }
+    }
+}
+
+fn set_power_throttling(control: u32, state: u32) -> Result<()> {
+    let value =
+        PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: control, StateMask: state };
+    // SAFETY: `value` is a live PROCESS_POWER_THROTTLING_STATE of exactly the size passed; the pseudo handle of the
+    // current process needs no closing.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&value).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .map_err(|e| PipelineError::Io(io::Error::other(format!("SetProcessInformation(ProcessPowerThrottling) failed: {e}"))))
+}
+
+/// The power-throttling state of the current process.
+pub(crate) fn power_throttling() -> Result<PROCESS_POWER_THROTTLING_STATE> {
+    let mut value = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
+    // SAFETY: the out pointer refers to a local PROCESS_POWER_THROTTLING_STATE of exactly the size passed; the pseudo
+    // handle of the current process needs no closing.
+    unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_mut(&mut value).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .map_err(|e| PipelineError::Io(io::Error::other(format!("GetProcessInformation(ProcessPowerThrottling) failed: {e}"))))?;
+    Ok(value)
+}
+
+/// Tests that change the process's power throttling run one at a time (the test threads share the process).
+#[cfg(test)]
+pub(crate) static QOS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The path itself or its nearest existing ancestor directory (the recordings folder may not exist yet).
 fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
@@ -95,5 +170,38 @@ mod tests {
     fn keep_awake_request_can_be_set_and_cleared() {
         let request = PowerRequest::system_required().expect("power request");
         drop(request);
+    }
+
+    #[test]
+    fn recording_marks_the_process_high_qos_and_restores_the_previous_state() {
+        let _serial = QOS_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = power_throttling().expect("read the state");
+        {
+            let _qos = HighQos::enter().expect("high QoS");
+            let during = power_throttling().expect("read the state");
+            let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            assert_eq!(during.ControlMask & speed, speed, "execution speed is under the process's control: {during:?}");
+            assert_eq!(during.StateMask & speed, 0, "and not throttled: {during:?}");
+        }
+        let after = power_throttling().expect("read the state");
+        assert_eq!((after.ControlMask, after.StateMask), (before.ControlMask, before.StateMask), "the previous state is back");
+    }
+
+    #[test]
+    fn high_qos_changes_only_the_execution_speed() {
+        use windows::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER;
+        let _serial = QOS_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original = power_throttling().expect("read the state");
+        let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        // An efficiency mode chosen before the recording: both kinds of throttling on.
+        set_power_throttling(TIMER | speed, TIMER | speed).expect("efficiency mode");
+        let during = {
+            let _qos = HighQos::enter().expect("high QoS");
+            power_throttling().expect("read the state")
+        };
+        let after = power_throttling().expect("read the state");
+        set_power_throttling(original.ControlMask, original.StateMask).expect("restore the test process");
+        assert_eq!((during.ControlMask, during.StateMask), (TIMER | speed, TIMER), "only the speed bit changed: {during:?}");
+        assert_eq!((after.ControlMask, after.StateMask), (TIMER | speed, TIMER | speed), "the efficiency mode is back: {after:?}");
     }
 }

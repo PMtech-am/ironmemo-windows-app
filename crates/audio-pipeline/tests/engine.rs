@@ -359,6 +359,55 @@ fn engine_names_exclusive_mode_when_another_app_takes_the_microphone() {
 }
 
 #[test]
+fn engine_keeps_an_application_while_the_audio_service_restarts() {
+    // D61: an audio-service restart (some antivirus products restart it when their microphone protection starts)
+    // gave the application up after the quick reopen and told the person it had closed. Now the capture is retried
+    // while the failures come from the audio side and comes back by itself.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2).service_down_between(secs(2.0), secs(7.0)));
+    let mut rig = Rig::new(builder, "app-service-restart");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(6.0));
+    // 2 opens at the start, 7 in the quick reopen, then the slow retries.
+    assert!(wait_until(Duration::from_secs(15), || rig.platform.opens().len() >= 10), "the application is still being retried");
+    assert!(rig.events.raised(WarningCode::SourceExited).is_empty(), "no 'application closed' while its process runs");
+    assert_eq!(rig.engine.status().phase, Phase::Recording);
+    rig.run_to(secs(8.0));
+    assert!(wait_until(Duration::from_secs(10), || rig.platform.running_sources() == 2), "the application came back");
+    rig.run_to(secs(11.0));
+    assert!(rig.events.raised(WarningCode::SourceExited).is_empty());
+    assert_eq!(rig.events.raised(WarningCode::DeviceChanged).len(), 1, "the return is reported once");
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 11_000);
+    let pcm = decode_recording(&rig.outbox(), &info.id).expect("decode");
+    let (l, r) = (channel(&pcm, 0), channel(&pcm, 1));
+    assert!(tone(window(&r, 0.5, 1.9), 1_000.0, 48_000.0) > 0.3, "before the restart");
+    assert!(tone(window(&r, 2.1, 6.9), 1_000.0, 48_000.0) < 0.02, "the outage is silence");
+    assert!(tone(window(&r, 8.0, 10.9), 1_000.0, 48_000.0) > 0.3, "recorded again after the restart");
+    assert!(tone(window(&l, 0.5, 10.9), 440.0, 48_000.0) > 0.3, "the microphone never stopped");
+
+    // Control: the process is gone by the time the service is back - given up, "application closed" as before.
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(sine(440.0), 16_000, 1)).app(
+        SourceScript::new(sine(1_000.0), 48_000, 2).service_down_between(secs(2.0), secs(30.0)).unavailable_between(secs(4.0), secs(60.0)),
+    );
+    let mut gone = Rig::new(builder, "app-service-restart-gone");
+    gone.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    gone.run_to(secs(3.0));
+    assert!(wait_until(Duration::from_secs(15), || gone.platform.opens().len() >= 10), "retried while the service is down");
+    assert!(gone.events.raised(WarningCode::SourceExited).is_empty());
+    gone.run_to(secs(6.0));
+    assert!(
+        wait_until(Duration::from_secs(15), || !gone.events.raised(WarningCode::SourceExited).is_empty()),
+        "given up once the process is gone"
+    );
+    assert_eq!(gone.events.raised(WarningCode::SourceExited).len(), 1);
+    gone.engine.stop().expect("stop");
+}
+
+#[test]
 fn engine_returns_to_the_chosen_microphone_after_the_default_stood_in() {
     // D59: the chosen headset failed at 2 s and was back at 8 s; the recording stayed on the default microphone
     // until the end. Now it tries the headset again while the default keeps recording and moves back.

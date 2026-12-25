@@ -761,14 +761,14 @@ impl Mixer {
                     self.device_changed_until = Some(at.max(self.recorded) + DEVICE_CHANGED_HOLD);
                 }
             }
-            MixerMsg::Retrying { role, gen, reason, at_ns } => {
+            MixerMsg::Retrying { role, gen, reason, at_ns, warn } => {
                 let emitted = self.f;
                 if let Some(track) = self.track_mut(role, gen) {
                     track.last_msg = Instant::now();
                     track.mark_lost(emitted);
                 }
                 tracing::warn!(role = ?role, reason = %reason, "capture device lost; retrying until it is back");
-                if self.is_current(role, gen) {
+                if warn && self.is_current(role, gen) {
                     let at = samples_to_ms(self.recorded_at_ns(at_ns));
                     let message = match role {
                         Role::Mic => "The microphone disappeared; the remote side keeps recording until it is back.",

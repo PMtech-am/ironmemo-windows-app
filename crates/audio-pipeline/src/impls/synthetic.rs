@@ -232,6 +232,10 @@ pub struct SourceScript {
     /// once, like a loss) and `open` with an explicit id fails until the second time; the default device (no id)
     /// keeps working and delivers from the first time on.
     pub chosen_device_gone: Option<(Duration, Duration)>,
+    /// The audio service restarts in `[from, until)`: `read` fails once with [`PipelineError::DeviceInvalidated`]
+    /// (like a loss) and `open` fails with it in between, unless [`Self::unavailable`] already refuses the open (a
+    /// process that is gone); the reopened source delivers from the second time.
+    pub service_down: Option<(Duration, Duration)>,
 }
 
 impl SourceScript {
@@ -251,7 +255,14 @@ impl SourceScript {
             channel_gains: Vec::new(),
             exclusive: None,
             chosen_device_gone: None,
+            service_down: None,
         }
+    }
+
+    /// The audio service restarts in `[from, until)`.
+    pub fn service_down_between(mut self, from: Duration, until: Duration) -> Self {
+        self.service_down = Some((from, until));
+        self
     }
 
     /// The device chosen by id is gone in `[from, until)`; the default device keeps working.
@@ -593,6 +604,9 @@ impl AudioPlatform for SyntheticPlatform {
         if script.exclusive.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
             return Err(PipelineError::ExclusiveMode);
         }
+        if script.service_down.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
+            return Err(PipelineError::DeviceInvalidated);
+        }
         if explicit_device(spec) && script.chosen_device_gone.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
             return Err(PipelineError::SourceUnavailable(format!("scripted chosen {kind:?} device is gone")));
         }
@@ -781,6 +795,18 @@ impl CaptureSource for SyntheticSource {
                     self.dead = true;
                     self.unregister();
                     return Err(PipelineError::ExclusiveMode);
+                }
+            }
+        }
+        if let Some((from, until)) = self.script.service_down.map(|(f, u)| (ns(f), ns(u))) {
+            if (from..until).contains(&start_ns) {
+                let mut st = self.inner.lock();
+                if st.loss_fired.insert(self.kind) {
+                    st.resume_at.insert(self.kind, until);
+                    drop(st);
+                    self.dead = true;
+                    self.unregister();
+                    return Err(PipelineError::DeviceInvalidated);
                 }
             }
         }

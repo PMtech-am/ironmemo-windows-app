@@ -1,14 +1,17 @@
-//! Sample-rate conversion on rubato 5.1.1: the asynchronous polynomial resampler (`Async::new_poly`,
-//! septic interpolation — cheap and sufficient for voice, docs/04 §6) with a tiny adjustable ratio for
-//! clock-drift correction.
+//! Sample-rate conversion on rubato 5.1.1 with a tiny adjustable ratio for clock-drift correction. Input rates
+//! from 32 to 48 kHz use the asynchronous polynomial resampler (`Async::new_poly`, septic interpolation — cheap,
+//! docs/04 §6); below 32 kHz (hands-free microphones at 8 or 16 kHz) and above 48 kHz (96 / 192 kHz devices) a
+//! windowed-sinc filter (`Async::new_sinc`, D63): the polynomial left images of 3 kHz speech 19 dB below the tone
+//! when it upsampled 8 kHz, and folded everything above 24 kHz back into the audible band at full level when it
+//! downsampled (measured in tests/resample.rs).
 //!
-//! The converter is delay-compensated: the interpolator's startup delay is trimmed and [`Resampler::flush`]
-//! emits the tail, so N input frames become round(N x ratio) output frames that line up with the input in
-//! time. The mixer relies on this to place resampled audio by the capture timestamps of the input blocks.
+//! The converter is delay-compensated: the interpolator's startup delay is trimmed (to the nearest output frame,
+//! D63) and [`Resampler::flush`] emits the tail, so N input frames become round(N x ratio) output frames that line
+//! up with the input in time. The mixer relies on this to place resampled audio by the capture timestamps of the input blocks.
 //! Equal input and output rates pass samples through untouched until a ratio adjustment is requested.
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Adjustable as _, Async, FixedAsync, Indexing, PolynomialDegree, Resampler as _};
+use rubato::{Adjustable as _, Async, FixedAsync, Indexing, PolynomialDegree, Resampler as _, SincInterpolationParameters, WindowFunction};
 
 use crate::{PipelineError, Resampler, Result};
 
@@ -17,6 +20,11 @@ pub const MAX_RATIO_ADJUST: f64 = 1.01;
 const MIN_RATE: u32 = 1_000;
 const MAX_RATE: u32 = 768_000;
 const MAX_CHANNELS: u16 = 32;
+/// Input rates in `[POLY_MIN_RATE, POLY_MAX_RATE]` use the polynomial resampler, all others the sinc filter (D63).
+const POLY_MIN_RATE: u32 = 32_000;
+const POLY_MAX_RATE: u32 = 48_000;
+/// Windowed-sinc filter length (rubato's recommended starting point; the cutoff is chosen automatically for it).
+const SINC_LEN: usize = 256;
 
 /// [`Resampler`] implementation (see the module documentation).
 pub struct RubatoResampler {
@@ -29,12 +37,25 @@ pub struct RubatoResampler {
 
 struct Converter {
     rs: Async<f32>,
+    /// Input frames between the first output frame's input position and one output step, see [`startup_trim`].
+    lead: f64,
     channels: usize,
     pending: Vec<f32>,
     out_buf: Vec<f32>,
     trim: usize,
     expected_out: f64,
     produced: u64,
+}
+
+/// Output frames to drop at the start so that the output lines up with the input, rounded to the nearest frame (D63).
+/// From rubato 5.1.1's source (`init_last_index`, `step_index`, the sinc table offset), checked with tones in
+/// tests/resample.rs: the first output frame shows the input at `1/r - lead` input frames, r being the output/input
+/// ratio and `lead` half the interpolator length (septic polynomial: 4) or, for the sinc filter, half its length less
+/// one table step (128 - 1/128). The exact delay is `lead * r - 1` output frames; rounding leaves under half an output
+/// frame for every rate. rubato's own `output_delay()` (`points * r / 2`, truncated) left the output up to one frame
+/// early: a whole frame at 8, 16 and 32 kHz, 0.65 of a frame at 44.1 kHz.
+fn startup_trim(rs: &Async<f32>, lead: f64) -> usize {
+    (lead * rs.resample_ratio() - 1.0).round().max(0.0) as usize
 }
 
 fn resample_err(e: impl std::fmt::Display) -> PipelineError {
@@ -45,12 +66,21 @@ impl Converter {
     fn new(input_rate: u32, output_rate: u32, channels: u16) -> Result<Self> {
         let ratio = f64::from(output_rate) / f64::from(input_rate);
         let chunk = (input_rate / 100).max(64) as usize;
-        let rs = Async::<f32>::new_poly(ratio, MAX_RATIO_ADJUST, PolynomialDegree::Septic, chunk, usize::from(channels), FixedAsync::Input)
-            .map_err(resample_err)?;
+        let (rs, lead) = if (POLY_MIN_RATE..=POLY_MAX_RATE).contains(&input_rate) {
+            let degree = PolynomialDegree::Septic;
+            let lead = degree.nbr_points() as f64 / 2.0;
+            (Async::<f32>::new_poly(ratio, MAX_RATIO_ADJUST, degree, chunk, usize::from(channels), FixedAsync::Input), lead)
+        } else {
+            let params = SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2);
+            let lead = SINC_LEN as f64 / 2.0 - 1.0 / params.oversampling_factor as f64;
+            (Async::<f32>::new_sinc(ratio, MAX_RATIO_ADJUST, &params, chunk, usize::from(channels), FixedAsync::Input), lead)
+        };
+        let rs = rs.map_err(resample_err)?;
         let out_len = rs.output_frames_max() * usize::from(channels);
-        let trim = rs.output_delay();
+        let trim = startup_trim(&rs, lead);
         Ok(Self {
             rs,
+            lead,
             channels: usize::from(channels),
             pending: Vec::with_capacity(chunk * usize::from(channels) * 2),
             out_buf: vec![0.0; out_len],
@@ -120,7 +150,7 @@ impl Converter {
             self.rs.set_resample_ratio_relative(ratio_adjust, false).map_err(resample_err)?;
         }
         self.pending.clear();
-        self.trim = self.rs.output_delay();
+        self.trim = startup_trim(&self.rs, self.lead);
         self.expected_out = 0.0;
         self.produced = 0;
         Ok(())

@@ -5,7 +5,10 @@
 //! or the system output keeps being retried every [`RETRY_EVERY`] for the rest of the recording (a USB
 //! headset plugged back in, a Bluetooth headset reconnecting, a driver that needs a while): the mixer gets
 //! [`MixerMsg::Retrying`] once and [`MixerMsg::Reopened`] when audio flows again. An application (process
-//! tree) is given up after the backoff ([`MixerMsg::Lost`]): its process is gone.
+//! tree) is given up after the backoff ([`MixerMsg::Lost`]) once a failure says its process is gone; while
+//! the failures come from the audio side (`DeviceInvalidated`: an audio-service restart, which some antivirus
+//! products cause when their microphone protection starts) it is retried like a device, without the
+//! device-lost warning (D61).
 //!
 //! A replacement stream counts as recovered only once it delivers audio: `Reopened` goes out with its
 //! first block, and a replacement that fails before delivering anything is not reopened in a tight loop
@@ -136,6 +139,7 @@ fn start_thread(
             recovering: waiting,
             retrying: waiting,
             exclusive_reported: false,
+            audio_side: false,
             stand_in: false,
             return_wait: RETURN_FIRST_TRY,
             pending: None,
@@ -165,9 +169,18 @@ enum Reopen {
     GaveUp(String),
 }
 
-/// A lost microphone or output device may come back (plugged in again, reconnected); a process does not.
+/// A lost microphone or output device may come back (plugged in again, reconnected); a process does not
+/// (an application capture is retried only while its failures come from the audio side, D61).
 fn retryable(spec: &SourceSpec) -> bool {
     matches!(spec, SourceSpec::Microphone { .. } | SourceSpec::SystemOutput { .. })
+}
+
+/// A failure of the audio side rather than of the captured process (D61): `DeviceInvalidated` ("the caller may
+/// reopen"), which is what the Windows platform reports for an audio-service restart
+/// (`AUDCLNT_E_SERVICE_NOT_RUNNING`) and an invalidated stream. The platform checks the process before it activates
+/// anything, so a process that is gone fails with another error (`SourceUnavailable`, `TargetExited`).
+fn audio_side_failure(error: &PipelineError) -> bool {
+    matches!(error, PipelineError::DeviceInvalidated)
 }
 
 /// Specs tried by one reopen attempt: the requested one, then (a microphone or an output device with an
@@ -202,6 +215,9 @@ struct Worker {
     retrying: bool,
     /// The mixer was told that another application holds the device exclusively (once per outage, D58).
     exclusive_reported: bool,
+    /// The last failure came from the audio side ([`audio_side_failure`], or the health poll reported a lost
+    /// device), so an application capture is worth retrying (D61).
+    audio_side: bool,
     /// The running stream is the default device standing in for the requested one (D59).
     stand_in: bool,
     /// Audio or wall time to the next try of the requested device while a stand-in runs.
@@ -348,6 +364,7 @@ impl Worker {
                 }
                 Err(e) => {
                     tracing::warn!(role = ?self.role, error = %e, "capture read failed; reopening");
+                    self.audio_side = audio_side_failure(&e);
                     if !self.note_failure(&e) {
                         return Exit::Stop;
                     }
@@ -365,6 +382,7 @@ impl Worker {
                 match source.health() {
                     health @ (SourceHealth::DeviceLost | SourceHealth::Failed(_)) => {
                         tracing::warn!(role = ?self.role, health = ?health, "capture source lost; reopening");
+                        self.audio_side = matches!(health, SourceHealth::DeviceLost);
                         return Exit::Lost;
                     }
                     other => {
@@ -429,11 +447,13 @@ impl Worker {
         }
     }
 
-    /// Open and start `spec`; an exclusive-mode refusal is reported to the mixer ([`Self::note_failure`]).
+    /// Open and start `spec`; an exclusive-mode refusal is reported to the mixer ([`Self::note_failure`]), and the
+    /// kind of a failure is kept for the retry decision ([`Self::audio_side`]).
     fn open(&mut self, spec: &SourceSpec) -> std::result::Result<Box<dyn CaptureSource>, String> {
         match self.platform.open(spec).and_then(|mut s| s.start().map(|()| s)) {
             Ok(source) => Ok(source),
             Err(e) => {
+                self.audio_side = audio_side_failure(&e);
                 self.note_failure(&e);
                 Err(e.to_string())
             }
@@ -463,24 +483,32 @@ impl Worker {
         self.give_up_or_retry(last_error)
     }
 
-    /// An application is given up; a microphone or the system output is retried until the recording stops
-    /// (the mixer hears [`MixerMsg::Retrying`] once per outage).
+    /// An application is retried only while its last failure came from the audio side (D61) and given up
+    /// otherwise; a microphone or the system output is retried until the recording stops (the mixer hears
+    /// [`MixerMsg::Retrying`] once per outage, with the device-lost warning only for a device).
     fn give_up_or_retry(&mut self, reason: String) -> Reopen {
-        if !retryable(&self.spec) {
+        let device = retryable(&self.spec);
+        if !device && !self.app_worth_retrying() {
             return Reopen::GaveUp(reason);
         }
         if !self.retrying {
             self.retrying = true;
-            tracing::warn!(role = ?self.role, error = %reason, "capture device unavailable; retrying every {} s", RETRY_EVERY.as_secs());
+            tracing::warn!(role = ?self.role, error = %reason, "capture source unavailable; retrying every {} s", RETRY_EVERY.as_secs());
             let at_ns = self.position_ns();
-            if !self.send(MixerMsg::Retrying { role: self.role, gen: self.gen, reason, at_ns }) {
+            if !self.send(MixerMsg::Retrying { role: self.role, gen: self.gen, reason, at_ns, warn: device }) {
                 return Reopen::Stopped;
             }
         }
         self.retry_forever()
     }
 
-    /// Try every candidate each [`RETRY_EVERY`] until one opens or the recording stops.
+    /// An application capture whose last failure came from the audio side, not from its process (D61).
+    fn app_worth_retrying(&self) -> bool {
+        matches!(self.spec, SourceSpec::ProcessTree { .. }) && self.audio_side
+    }
+
+    /// Try every candidate each [`RETRY_EVERY`] until one opens or the recording stops; an application is given
+    /// up as soon as a try fails for a reason other than the audio side (its process is gone, D61).
     fn retry_forever(&mut self) -> Reopen {
         let list = candidates(&self.spec);
         let mut last_logged = String::new();
@@ -495,6 +523,7 @@ impl Worker {
                         self.begin_stand_in(index > 0);
                         return Reopen::Opened(source);
                     }
+                    Err(e) if !retryable(&self.spec) && !self.app_worth_retrying() => return Reopen::GaveUp(e),
                     Err(e) if e != last_logged => {
                         tracing::debug!(role = ?self.role, error = %e, "capture device still unavailable");
                         last_logged = e;
@@ -531,6 +560,15 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_audio_side_failures_keep_an_application_capture_alive() {
+        assert!(audio_side_failure(&PipelineError::DeviceInvalidated), "audio-service restart or invalidated stream");
+        assert!(!audio_side_failure(&PipelineError::SourceUnavailable("process 7 is not running".into())));
+        assert!(!audio_side_failure(&PipelineError::TargetExited));
+        assert!(!audio_side_failure(&PipelineError::ExclusiveMode));
+        assert!(!audio_side_failure(&PipelineError::Unsupported("old build".into())));
+    }
 
     #[test]
     fn only_devices_are_retried_and_explicit_ids_fall_back_to_the_default() {

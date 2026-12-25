@@ -69,8 +69,10 @@ pub(crate) enum MixerMsg {
     /// The device was lost and could not be reopened; the source thread has ended.
     Lost { role: Role, gen: u32, reason: String, at_ns: u64 },
     /// The device was lost and the quick reopen failed; the thread keeps retrying (microphone, system
-    /// output) and sends `Reopened` once audio flows again.
-    Retrying { role: Role, gen: u32, reason: String, at_ns: u64 },
+    /// output, or an application whose process still runs while the audio side failed, D61) and sends
+    /// `Reopened` once audio flows again. `warn`: show the device-lost warning (not for an application: its
+    /// "application closed" text would be wrong while the process runs).
+    Retrying { role: Role, gen: u32, reason: String, at_ns: u64, warn: bool },
     /// The source has delivered nothing for a while although it is being read (silent device).
     Idle { role: Role, gen: u32 },
     /// The source thread stopped on request.

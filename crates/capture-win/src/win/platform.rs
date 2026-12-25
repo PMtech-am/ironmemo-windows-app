@@ -15,7 +15,7 @@ use wasapi::DeviceEnumerator;
 use super::clock::qpc_now_ns;
 use super::com::run_in_mta;
 use super::devices::{list_microphones, system_output_available, wasapi_error};
-use super::power::{self, PowerRequest};
+use super::power::{self, HighQos, PowerRequest};
 use super::process::{file_description, file_name, process_snapshot, OpenProcessError, ProcessHandle};
 use super::render::{render_tone, ToneSpec};
 use super::sessions::render_sessions;
@@ -28,7 +28,8 @@ use crate::{os, process_capture_support};
 pub struct WindowsAudioPlatform {
     os_build: u32,
     process_capture: ProcessCaptureSupport,
-    keep_awake: Mutex<Option<PowerRequest>>,
+    /// While a recording runs: no idle sleep, and the process tagged high QoS when Windows allowed it (D62).
+    keep_awake: Mutex<Option<(PowerRequest, Option<HighQos>)>>,
 }
 
 impl WindowsAudioPlatform {
@@ -182,10 +183,13 @@ impl AudioPlatform for WindowsAudioPlatform {
         let mut slot = self.keep_awake.lock().unwrap_or_else(PoisonError::into_inner);
         if active {
             if slot.is_none() {
-                *slot = Some(PowerRequest::system_required()?);
+                let request = PowerRequest::system_required()?;
+                // Best effort: a refusal leaves the system's own QoS heuristics, the recording goes on.
+                let qos = HighQos::enter().inspect_err(|e| tracing::warn!(error = %e, "could not tag the process high QoS")).ok();
+                *slot = Some((request, qos));
             }
         } else {
-            // Dropping the request clears it.
+            // Dropping the request clears it; dropping the QoS guard restores the earlier power throttling.
             *slot = None;
         }
         Ok(())
@@ -234,12 +238,15 @@ mod tests {
 
     #[test]
     fn keep_awake_is_idempotent_in_both_directions() {
+        let _serial = power::QOS_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let platform = WindowsAudioPlatform {
             os_build: os::build(),
             process_capture: process_capture_support(os::build()),
             keep_awake: Mutex::new(None),
         };
         platform.set_keep_awake(true).expect("first request");
+        let tagged = platform.keep_awake.lock().expect("lock").as_ref().is_some_and(|(_, qos)| qos.is_some());
+        assert!(tagged, "the process is tagged high QoS while a recording runs (D62)");
         platform.set_keep_awake(true).expect("second request is a no-op");
         platform.set_keep_awake(false).expect("release");
         platform.set_keep_awake(false).expect("second release is a no-op");
