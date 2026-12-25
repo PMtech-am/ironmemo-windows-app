@@ -6,7 +6,8 @@
 //! the upload queue and the exporter each get their own. `recover()` runs once here at startup; engines
 //! rebuilt later for changed settings skip it. The `vadCompaction` setting goes to the uploader through
 //! `UploaderHandle::set_vad_compaction` (at startup and on every change); the uploader applies it when it
-//! assembles the upload copy. A changed `apiBaseUrl` takes effect at the next app start.
+//! assembles the upload copy. A changed `apiBaseUrl` takes effect at the next app start. The uploader watches the
+//! token store's account generation, and sign-out and sign-in park the waiting uploads (decision D47).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use audio_pipeline::impls::engine::Engine;
 use audio_pipeline::impls::export::{export_recording, LocalExportBackend};
 use audio_pipeline::impls::ironmemo::IronMemoBackend;
 use audio_pipeline::impls::outbox::SqliteOutbox;
-use audio_pipeline::impls::uploader::{Uploader, UploaderHandle};
+use audio_pipeline::impls::uploader::{AccountGeneration, Uploader, UploaderHandle};
 use audio_pipeline::ipc::{ExportFormat, ExportResult, IpcError};
 use audio_pipeline::{
     AccountApi, AudioPlatform, EngineConfig, EventSink, Outbox, Recorder, RecordingInfo, RecordingPatch, RecordingState,
@@ -112,6 +113,12 @@ impl UploadQueue for UploaderQueue {
         }
     }
 
+    fn park_all(&self, message: &str) {
+        if let Some(handle) = lock(&self.handle).as_ref() {
+            handle.park_all(message);
+        }
+    }
+
     fn shutdown(&self) {
         if let Some(handle) = lock(&self.handle).take() {
             handle.shutdown();
@@ -146,7 +153,9 @@ pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
     let exports = crate::paths::exports_dir(Path::new(&ctx.settings.recordings_dir));
     let backends: Vec<Arc<dyn UploadBackend>> =
         vec![ironmemo.clone() as Arc<dyn UploadBackend>, Arc::new(LocalExportBackend::new(exports))];
-    let handle = Uploader::spawn(Box::new(SqliteOutbox::open(&database)?), backends, ctx.events.clone());
+    let tokens = Arc::clone(&ctx.tokens);
+    let account: AccountGeneration = Arc::new(move || tokens.generation());
+    let handle = Uploader::spawn_watching(Box::new(SqliteOutbox::open(&database)?), backends, ctx.events.clone(), Some(account));
     handle.set_vad_compaction(ctx.settings.vad_compaction);
     Ok(Services {
         platform,

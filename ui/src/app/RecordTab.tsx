@@ -224,20 +224,29 @@ function CreditsLine() {
   const m = useModel();
   const { t, account } = m;
   if (!account?.signedIn) return <p className="muted">{t.credits.local}</p>;
-  if (account.freeCapSeconds !== null) return <p className="muted">{t.credits.free(Math.round(account.freeCapSeconds / 60))}</p>;
-  if (account.creditsBalance === null) return <p className="muted">{t.credits.unknown}</p>;
+  // The free allowance and the wallet both pay for processing (credits lift the free cap, D45): show both when known.
+  const free = account.freeCapSeconds !== null ? <p className="muted">{t.credits.free(Math.round(account.freeCapSeconds / 60))}</p> : null;
+  if (account.creditsBalance === null) return free ?? <p className="muted">{t.credits.unknown}</p>;
   const minutes = Math.floor(account.creditsBalance / Math.max(creditsPerMinute(m), 0.0001));
   if (minutes < 60) {
     return (
-      <p className="muted">
-        {t.credits.low(Math.max(0, minutes))}{' '}
-        <button type="button" className="link" onClick={() => void call('open_link', { target: { kind: 'pricing' } }).catch(m.fail)}>
-          {t.credits.topUp}
-        </button>
-      </p>
+      <>
+        {free}
+        <p className="muted">
+          {t.credits.low(Math.max(0, minutes))}{' '}
+          <button type="button" className="link" onClick={() => void call('open_link', { target: { kind: 'pricing' } }).catch(m.fail)}>
+            {t.credits.topUp}
+          </button>
+        </p>
+      </>
     );
   }
-  return <p className="muted">{t.credits.perMinute(creditsPerMinute(m), Math.floor(minutes / 60))}</p>;
+  return (
+    <>
+      {free}
+      <p className="muted">{t.credits.perMinute(creditsPerMinute(m), Math.floor(minutes / 60))}</p>
+    </>
+  );
 }
 
 function LiveCredits() {

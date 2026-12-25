@@ -423,6 +423,10 @@ impl UploadQueue for FakeUploads {
         lock(&self.log).push(format!("vad_compaction {enabled}"));
     }
 
+    fn park_all(&self, message: &str) {
+        lock(&self.log).push(format!("park_all {message}"));
+    }
+
     fn shutdown(&self) {
         lock(&self.log).push("shutdown".into());
     }

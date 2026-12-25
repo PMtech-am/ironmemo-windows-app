@@ -5,7 +5,7 @@ mod common;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use audio_pipeline::impls::ironmemo::{fingerprint_v1, IronMemoBackend, FINGERPRI
 use audio_pipeline::impls::opus::LibopusEncoder;
 use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::impls::segment::SegmentWriter;
-use audio_pipeline::impls::uploader::Uploader;
+use audio_pipeline::impls::uploader::{AccountGeneration, Uploader, UploaderHandle, ACCOUNT_CHANGED_MESSAGE};
 use audio_pipeline::impls::util::{sha256_file, sha256_hex, unix_ms};
 use audio_pipeline::ipc::UploadProgress;
 use audio_pipeline::{
@@ -206,15 +206,41 @@ const WORKSPACES: &str = "/workspaces/api/v1/";
 const CREATE: &str = "/recordings/api/recordings";
 const SESSION: &str = "/recordings/api/recordings/rec-42/upload-sessions";
 const FINALIZE: &str = "/recordings/api/recordings/rec-42/upload-sessions/up-7/finalize";
+/// Finalize of the second session of the same recording.
+const FINALIZE_AGAIN: &str = "/recordings/api/recordings/rec-42/upload-sessions/up-8/finalize";
+/// `RecordingDetailView` of the server recording.
+const RECORDING: &str = "/recordings/api/recordings/rec-42";
 const STORAGE: &str = "/storage/obj-1";
 /// The personal workspace of the test account (the list also holds a team space where it is only a viewer).
 const WORKSPACE_ID: &str = "0192f1a4-7c3e-7b2a-9d41-5e6f7a8b9c0d";
 /// Fingerprint v1 (stapel_recordings.chunked, 10 MiB parts) of `copy_file(_, 300_000)`, computed independently in
 /// Python from the server's formula (D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\fingerprint-vectors.py).
 const FINGERPRINT_300K: &str = "e684cee8dc8098ed7749e106b157ce242581e3cd17d1bd6024962aadfd5506a1";
+/// The same for `copy_file(_, 4_096)`.
+const FINGERPRINT_4K: &str = "ec729ed2bf75c7b7586e999e23abe2146735b9bc58627723651c453dfa3afbb0";
+
+/// `POST …/upload-sessions` as the server answers it (201 with `UploadSessionResponse`), handing out `upload_id`.
+fn session_answer_for(base: &str, upload_id: &str) -> Answer {
+    json_answer(
+        201,
+        json!({
+            "upload_id": upload_id,
+            "recording_id": "rec-42",
+            "presigned_url": format!("{base}{STORAGE}?X-Amz-Signature=s3cr3t&X-Amz-Expires=900"),
+            "storage_key": "recordings/personal/rec-42/audio.opus",
+            "expires_at": "2026-12-24T20:15:00Z",
+            "max_size_bytes": 17_179_869_184u64
+        }),
+    )
+}
 
 fn session_answer(base: &str) -> Answer {
-    json_answer(200, json!({ "presigned_url": format!("{base}{STORAGE}?X-Amz-Signature=s3cr3t&X-Amz-Expires=900"), "upload_id": "up-7" }))
+    session_answer_for(base, "up-7")
+}
+
+/// `GET /recordings/api/recordings/<id>` with the given status (`RecordingDetailView`).
+fn recording_answer(status: &str) -> Answer {
+    json_answer(200, json!({ "id": "rec-42", "status": status, "failure_reason": null }))
 }
 
 /// `GET /workspaces/api/v1/` in the shape of stapel-workspaces' `WorkspaceListResponse`.
@@ -243,6 +269,30 @@ fn route(method: &str, path: &str) -> (String, String) {
     (method.to_string(), path.to_string())
 }
 
+/// Finalize answer after the 15-minute upload session ran out.
+fn session_expired() -> Answer {
+    stapel_error(400, "error.400.upload_session_expired", "The upload session expired.", json!({}))
+}
+
+/// A fresh upload of `rec-42`: the sessions hand out `up-7`, then `up-8`; `GET` of the recording answers
+/// `recording`; finalize of the first session answers `first`, of the second `second`.
+fn session_change_server(recording: fn() -> Answer, first: fn() -> Answer, second: fn() -> Answer) -> MockServer {
+    let mut sessions = 0u32;
+    MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => {
+            sessions += 1;
+            session_answer_for(base, if sessions == 1 { "up-7" } else { "up-8" })
+        }
+        ("PUT", STORAGE) => empty_answer(200, &[]),
+        ("POST", FINALIZE) => first(),
+        ("GET", RECORDING) => recording(),
+        ("POST", FINALIZE_AGAIN) => second(),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    })
+}
+
 // ------------------------------------------------------------------------------------------------
 // IronMemo backend
 // ------------------------------------------------------------------------------------------------
@@ -257,13 +307,15 @@ fn ironmemo_backend_uploads_against_mock_server() {
         ("POST", SESSION) => session_answer(base),
         ("PUT", STORAGE) => empty_answer(200, &[("ETag", "\"etag-1\"")]),
         ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued", "file_size_bytes": 300_000 })),
-        // EntitlementResponse with the quote fields (asked for a one-hour meeting).
+        // EntitlementResponse with the quote fields (asked for a one-hour meeting), in a combination the server's
+        // `_quote` produces: 6 of the 10 free minutes left and a wallet that pays for 40 of the 60 credits the hour
+        // costs (`covered_by` is "plan" or "credits" only together with `full_length_allowed: true`).
         ("GET", "/recordings/api/entitlement") => json_answer(
             200,
             json!({
                 "full_length_allowed": false, "free_cap_seconds": 600, "free_used_seconds": 240, "remaining_seconds": 360,
-                "can_skip_payment": false, "reason": "free_plan", "credits_required": 60, "credits_balance": 150,
-                "credits_shortfall": 0, "covered_by": "credits"
+                "can_skip_payment": false, "reason": "free_plan", "credits_required": 60, "credits_balance": 40,
+                "credits_shortfall": 20, "covered_by": "none"
             }),
         ),
         // stapel-auth's UserSerializer (`username` is generated and is not a display name).
@@ -334,19 +386,20 @@ fn ironmemo_backend_uploads_against_mock_server() {
     assert_eq!(progress.last(), Some(&(data.len() as u64, data.len() as u64)));
     assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0), "progress never goes back");
 
-    // A second upload on the same backend reuses the workspace it found.
+    // A second upload on the same backend reads the workspace list again: between uploads the person may have left
+    // the workspace or another account may have signed in.
     let outcome = backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}).expect("second upload");
     assert!(matches!(outcome, UploadOutcome::Uploaded(_)), "got {outcome:?}");
-    assert_eq!(server.routes().iter().filter(|r| r.1 == WORKSPACES).count(), 1, "the workspace list is read once");
+    assert_eq!(server.routes().iter().filter(|r| r.1 == WORKSPACES).count(), 2, "the workspace list is read at every upload");
 
     // Account queries against the same API.
     let before = server.requests().len();
     let entitlement = backend.entitlement().expect("entitlement");
     assert_eq!(entitlement.plan, None, "the server names no plan");
-    assert_eq!(entitlement.credits_balance, Some(150.0));
+    assert_eq!(entitlement.credits_balance, Some(40.0));
     assert_eq!(entitlement.free_cap_seconds, Some(360), "what is left of the free allowance caps the next recording");
     assert_eq!(entitlement.credits_per_minute, Some(1.0), "60 credits quoted for one hour");
-    assert_eq!(entitlement.can_record, None);
+    assert_eq!(entitlement.can_record, None, "an hour that is not covered in full can still be recorded");
     let profile = backend.profile().expect("profile");
     assert_eq!(profile.email.as_deref(), Some("tester@example.test"));
     assert_eq!(profile.display_name, None, "a generated username is not shown as a name");
@@ -445,12 +498,14 @@ fn ironmemo_backend_resumes_and_maps_transient_failures() {
     let sha = sha256_hex(&data);
 
     // Attempt 1: the session request hits a busy server (503 + Retry-After) after the recording was created.
-    // Attempt 2: the file is stored but finalize fails (500). Attempt 3: only finalize is repeated.
+    // Attempt 2: the recording is looked up first (it still waits for its file), then the file is stored but
+    // finalize fails (500). Attempt 3: only finalize is repeated.
     let script = Arc::new(Mutex::new(vec![
         (route("GET", WORKSPACES), 200u16),
         (route("POST", CREATE), 201),
         (route("POST", SESSION), 503),
-        (route("POST", SESSION), 200),
+        (route("GET", RECORDING), 200),
+        (route("POST", SESSION), 201),
         (route("PUT", STORAGE), 200),
         (route("POST", FINALIZE), 500),
     ]));
@@ -461,13 +516,14 @@ fn ironmemo_backend_resumes_and_maps_transient_failures() {
             return json_answer(418, json!({ "code": "test.unexpected_request", "message": format!("{} {}", req.method, req.path()) }));
         }
         let (_, status) = script.remove(0);
-        match (req.method.as_str(), status) {
-            (_, 503) => Answer { status: 503, headers: vec![("Retry-After".into(), "7".into())], body: b"busy".to_vec() },
-            (_, 500) => json_answer(500, json!({ "code": "error.500.internal", "message": "try again" })),
-            ("GET", 200) => workspaces_answer(),
-            ("POST", 201) => json_answer(201, json!({ "id": "rec-42" })),
-            ("POST", 200) => session_answer(base),
-            ("PUT", 200) => empty_answer(200, &[("ETag", "\"etag-9\"")]),
+        match (req.method.as_str(), req.path(), status) {
+            (_, _, 503) => Answer { status: 503, headers: vec![("Retry-After".into(), "7".into())], body: b"busy".to_vec() },
+            (_, _, 500) => json_answer(500, json!({ "code": "error.500.internal", "message": "try again" })),
+            ("GET", WORKSPACES, 200) => workspaces_answer(),
+            ("GET", RECORDING, 200) => recording_answer("uploading"),
+            ("POST", CREATE, 201) => json_answer(201, json!({ "id": "rec-42" })),
+            ("POST", SESSION, 201) => session_answer(base),
+            ("PUT", STORAGE, 200) => empty_answer(200, &[("ETag", "\"etag-9\"")]),
             _ => json_answer(418, json!({ "code": "test.unexpected_script_step" })),
         }
     });
@@ -510,7 +566,7 @@ fn ironmemo_backend_resumes_and_maps_transient_failures() {
     assert!(matches!(third, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {third:?}");
     assert_eq!(server.routes(), vec![route("POST", FINALIZE)], "no second recording, no second PUT");
     assert_eq!(progress.into_inner().unwrap_or_else(|p| p.into_inner()).last(), Some(&(50_000, 50_000)));
-    assert!(script.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "the first server saw exactly its six scripted requests");
+    assert!(script.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "the first server saw exactly its seven scripted requests");
 
     // A finalize that reports another file's hash means the upload must be repeated with a fresh session.
     let server = MockServer::start(|_req, _base| json_answer(200, json!({ "sha256": "00".repeat(32) })));
@@ -598,7 +654,7 @@ fn fingerprint_v1_matches_the_server_formula() {
         (50_000, 16_384, "b5bf7f6ee1aabad611ad7fd80267e5596920333da6e83233b8e6cfe7e726c3c5"),
         (32_768, 16_384, "07718b6d7e3b4531fbe60f1662e4729d7edee6231da73876311cb1be0b4b520e"),
         (0, FINGERPRINT_PART_SIZE, "6c60859ec8821da25d4b8361b17646c14a53f9621ea4b8bcb83e1f7440cda76a"),
-        (4_096, FINGERPRINT_PART_SIZE, "ec729ed2bf75c7b7586e999e23abe2146735b9bc58627723651c453dfa3afbb0"),
+        (4_096, FINGERPRINT_PART_SIZE, FINGERPRINT_4K),
     ] {
         let (path, data) = copy_file(dir.path(), len);
         assert_eq!(fingerprint_v1(&path, data.len() as u64, part).expect("fingerprint"), expected, "{len} bytes, {part}-byte parts");
@@ -665,7 +721,8 @@ fn ironmemo_backend_links_files_the_server_already_holds() {
     assert_eq!(uploaded_as(backend.upload(&request, &|_, _| {}).expect("outcome")), "rec-42");
     assert_eq!(server.routes().len(), 5);
 
-    // A returned recording that failed (its upload was abandoned) is replaced by one create without the key.
+    // A returned recording that failed (its upload was abandoned) is replaced by a create under a derived key, so a
+    // lost answer to the replacement leaves no orphan behind either.
     let creates = Arc::new(Mutex::new(0u32));
     let creates_in = Arc::clone(&creates);
     let server = MockServer::start(move |req, base| match req.path() {
@@ -688,7 +745,33 @@ fn ironmemo_backend_links_files_the_server_already_holds() {
     assert_eq!(uploaded_as(backend.upload(&request, &|_, _| {}).expect("outcome")), "rec-42");
     let seen = server.requests();
     let create_keys: Vec<Option<&str>> = seen.iter().filter(|r| r.path() == CREATE).map(|r| r.header("idempotency-key")).collect();
-    assert_eq!(create_keys, vec![Some("ironmemo-desktop-local-1"), None]);
+    assert_eq!(create_keys, vec![Some("ironmemo-desktop-local-1"), Some("ironmemo-desktop-local-1-r")]);
+
+    // The replacement an earlier try made has failed as well: one create without a key.
+    let creates = Arc::new(Mutex::new(0u32));
+    let creates_in = Arc::clone(&creates);
+    let server = MockServer::start(move |req, base| match req.path() {
+        WORKSPACES => workspaces_answer(),
+        CREATE => {
+            let mut n = creates_in.lock().unwrap_or_else(|p| p.into_inner());
+            *n += 1;
+            match *n {
+                1 => json_answer(200, json!({ "id": "rec-dead", "status": "error", "failure_reason": "upload_abandoned" })),
+                2 => json_answer(200, json!({ "id": "rec-dead-r", "status": "error", "failure_reason": "upload_abandoned" })),
+                _ => json_answer(201, json!({ "id": "rec-42", "status": "created" })),
+            }
+        }
+        SESSION => session_answer(base),
+        STORAGE => empty_answer(200, &[]),
+        FINALIZE => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    assert_eq!(uploaded_as(backend.upload(&request, &|_, _| {}).expect("outcome")), "rec-42");
+    let seen = server.requests();
+    let create_keys: Vec<Option<&str>> = seen.iter().filter(|r| r.path() == CREATE).map(|r| r.header("idempotency-key")).collect();
+    assert_eq!(create_keys, vec![Some("ironmemo-desktop-local-1"), Some("ironmemo-desktop-local-1-r"), None]);
+    assert_eq!(*creates.lock().unwrap_or_else(|p| p.into_inner()), 3);
 }
 
 #[test]
@@ -724,22 +807,138 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
     assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
     assert_eq!(*lists.lock().unwrap_or_else(|p| p.into_inner()), 2, "the workspace was looked up again");
 
-    // Finalize after the 15-minute session ran out (400 upload_session_expired): a fresh session, same recording.
-    let server = MockServer::start(|req, base| match req.path() {
-        WORKSPACES => workspaces_answer(),
-        CREATE => json_answer(201, json!({ "id": "rec-42" })),
-        SESSION => session_answer(base),
-        STORAGE => empty_answer(200, &[]),
-        FINALIZE => stapel_error(400, "error.400.upload_session_expired", "The upload session expired.", json!({})),
-        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
-    });
+    // Finalize after the 15-minute session ran out (400 upload_session_expired), typically at the end of a long PUT:
+    // storage keeps the object under the recording's fixed key, so a fresh session is finalized without a second PUT.
+    let fresh = || request_for(&file, &data, UploadResume::default());
+    let queued = || json_answer(200, json!({ "id": "rec-42", "status": "queued" }));
+    let server = session_change_server(|| recording_answer("uploading"), session_expired, queued);
     let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
-    match backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}).expect("outcome") {
-        UploadOutcome::RetryLater { resume, .. } => {
-            assert_eq!(resume, UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: None, completed_parts: vec![] });
+    let outcome = backend.upload(&fresh(), &|_, _| {}).expect("outcome");
+    assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
+    let full_run = vec![
+        route("GET", WORKSPACES),
+        route("POST", CREATE),
+        route("POST", SESSION),
+        route("PUT", STORAGE),
+        route("POST", FINALIZE),
+        route("GET", RECORDING),
+        route("POST", SESSION),
+        route("POST", FINALIZE_AGAIN),
+    ];
+    assert_eq!(server.routes(), full_run, "one PUT: the second session is finalized on the object already stored");
+
+    // The second session runs out as well: the next attempt sends the file again into the same recording.
+    let waiting = UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: None, completed_parts: vec![] };
+    let server = session_change_server(|| recording_answer("uploading"), session_expired, session_expired);
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.upload(&fresh(), &|_, _| {}).expect("outcome") {
+        UploadOutcome::RetryLater { after_ms, reason, resume } => {
+            assert_eq!((after_ms, &resume), (0, &waiting));
+            assert!(reason.contains("twice"), "{reason}");
         }
         other => panic!("expected a retry, got {other:?}"),
     }
+    assert_eq!(server.routes(), full_run);
+
+    // Storage had no object (409 recording_invalid_state; the server dropped the session): the file is sent again.
+    let server = session_change_server(
+        || recording_answer("uploading"),
+        || stapel_error(409, "error.409.recording_invalid_state", "The recording cannot do this now.", json!({})),
+        queued,
+    );
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.upload(&fresh(), &|_, _| {}).expect("outcome") {
+        UploadOutcome::RetryLater { after_ms, reason, resume } => {
+            assert_eq!((after_ms, &resume), (0, &waiting));
+            assert!(reason.contains("sent again"), "{reason}");
+        }
+        other => panic!("expected a retry, got {other:?}"),
+    }
+    assert_eq!(server.routes(), full_run[..5].to_vec(), "no lookup and no second session");
+
+    // A retry of a recording that waits for its file asks first what became of it; finished on the server: linked.
+    let request = request_for(&file, &data, waiting.clone());
+    let server = MockServer::start(|req, _base| match (req.method.as_str(), req.path()) {
+        ("GET", RECORDING) => recording_answer("queued"),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&request, &|_, _| {}).expect("outcome");
+    assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
+    assert_eq!(server.routes(), vec![route("GET", RECORDING)], "a finished recording is not reopened by a new session");
+
+    // Deleted, in a workspace this account is not in, or failed: the next attempt creates a new recording.
+    for (status, body) in [
+        (404, json!({ "localizable_error": "error.404.not_found", "error": "Not found.", "params": {} })),
+        (403, json!({ "localizable_error": "error.403.forbidden_workspace", "error": "You are not a member of this workspace.", "params": {} })),
+        (200, json!({ "id": "rec-42", "status": "error", "failure_reason": "upload_abandoned" })),
+    ] {
+        let answer_body = body.clone();
+        let server = MockServer::start(move |req, _base| match (req.method.as_str(), req.path()) {
+            ("GET", RECORDING) => json_answer(status, answer_body.clone()),
+            _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+        });
+        let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+        match backend.upload(&request, &|_, _| {}).expect("outcome") {
+            UploadOutcome::RetryLater { after_ms, resume, .. } => {
+                assert_eq!((after_ms, resume), (0, UploadResume::default()), "HTTP {status} {body}");
+            }
+            other => panic!("expected a retry for HTTP {status} {body}, got {other:?}"),
+        }
+        assert_eq!(server.routes(), vec![route("GET", RECORDING)]);
+    }
+
+    // The lookup itself is busy (503, Retry-After 7 s): the attempt waits and keeps the recording.
+    let server = MockServer::start(|req, _base| match (req.method.as_str(), req.path()) {
+        ("GET", RECORDING) => {
+            let mut busy = stapel_error(503, "error.503.service_unavailable", "Try again shortly.", json!({}));
+            busy.headers.push(("Retry-After".into(), "7".into()));
+            busy
+        }
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.upload(&request, &|_, _| {}).expect("outcome") {
+        UploadOutcome::RetryLater { after_ms, resume, .. } => assert_eq!((after_ms, resume), (7_000, waiting.clone())),
+        other => panic!("expected a retry, got {other:?}"),
+    }
+
+    // A retry that only repeats finalize finds the session gone (404): the recording already holds the file.
+    let stored = UploadResume {
+        remote_recording_id: Some("rec-42".into()),
+        upload_id: Some("up-7".into()),
+        completed_parts: vec![CompletedPart { part_number: 1, etag: "\"etag-1\"".into(), sha256_hex: sha256_hex(&data) }],
+    };
+    let server = MockServer::start(|req, _base| match (req.method.as_str(), req.path()) {
+        ("POST", FINALIZE) => stapel_error(404, "error.404.upload_session_not_found", "Upload session not found.", json!({})),
+        ("GET", RECORDING) => recording_answer("queued"),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&request_for(&file, &data, stored.clone()), &|_, _| {}).expect("outcome");
+    assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
+    assert_eq!(server.routes(), vec![route("POST", FINALIZE), route("GET", RECORDING)]);
+
+    // Still waiting for its file there: a fresh session is finalized on the stored object, with the fingerprint the
+    // finalize-only retry had skipped.
+    let server = MockServer::start(|req, base| match (req.method.as_str(), req.path()) {
+        ("POST", FINALIZE) => stapel_error(404, "error.404.upload_session_not_found", "Upload session not found.", json!({})),
+        ("GET", RECORDING) => recording_answer("uploading"),
+        ("POST", SESSION) => session_answer_for(base, "up-8"),
+        ("POST", FINALIZE_AGAIN) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&request_for(&file, &data, stored), &|_, _| {}).expect("outcome");
+    assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
+    let seen = server.requests();
+    assert_eq!(
+        seen.iter().map(Seen::route).collect::<Vec<_>>(),
+        vec![route("POST", FINALIZE), route("GET", RECORDING), route("POST", SESSION), route("POST", FINALIZE_AGAIN)],
+        "no PUT"
+    );
+    let session = seen.iter().find(|r| r.path() == SESSION).expect("the session request");
+    assert_eq!(session.json()["fingerprint"], FINGERPRINT_4K);
 
     // The workspaces service cannot verify membership (503): a transient failure.
     let server = MockServer::start(|req, _base| match req.path() {
@@ -1009,7 +1208,197 @@ fn uploader_parks_refusals_routes_local_export_and_cancels() {
     handle.shutdown();
     assert!(outbox.next_upload(i64::MAX).expect("queue").is_none(), "nothing left in the queue");
     // No staging copies are left behind.
+    // Only the app's own copies count: a scanner may briefly put its own temporary file next to them (seen on this
+    // PC: `REFUSED-UPLOAD.OPUS.tmp`, gone a moment later), and may hold a copy that was just deleted for a moment.
     let staging = root.join(".staging");
-    let leftovers = std::fs::read_dir(&staging).map(|d| d.count()).unwrap_or(0);
-    assert_eq!(leftovers, 0, "staging folder is empty");
+    let ours = || -> Vec<String> {
+        std::fs::read_dir(&staging)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with("-upload.opus") || n.ends_with(".part"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert!(wait_until(Duration::from_secs(3), || ours().is_empty()), "staging folder holds no upload copy: {:?}", ours());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Sign-out and sign-in during uploads (decision D47)
+// ------------------------------------------------------------------------------------------------
+
+/// The app's sign-out message (src-tauri `SIGNED_OUT_MESSAGE`).
+const SIGNED_OUT_TEXT: &str = "Signed out. Sign in and press Upload to send this recording.";
+/// The app's sign-in message (src-tauri `SIGNED_IN_MESSAGE`).
+const SIGNED_IN_TEXT: &str = "You signed in. Press Upload to send this recording to the account that is signed in now.";
+
+/// Blocks in `upload` until `release` is set, then asks to come back (as a network failure would), handing out the
+/// server recording it made.
+struct Gated {
+    entered: AtomicBool,
+    release: AtomicBool,
+}
+
+impl UploadBackend for Gated {
+    fn id(&self) -> &'static str {
+        "ironmemo"
+    }
+
+    fn upload(&self, _request: &UploadRequest, _progress: &dyn Fn(u64, u64)) -> Result<UploadOutcome> {
+        self.entered.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(UploadOutcome::RetryLater {
+            after_ms: 0,
+            reason: "Offline.".into(),
+            resume: UploadResume { remote_recording_id: Some("srv-9".into()), ..UploadResume::default() },
+        })
+    }
+}
+
+#[test]
+fn uploader_parks_waiting_server_jobs_at_sign_out_and_keeps_local_exports() {
+    let dir = temp_dir("uploader-park");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    for id in ["running", "waiting", "local"] {
+        make_recording(&mut outbox, &root, id);
+    }
+    let gated = Arc::new(Gated { entered: AtomicBool::new(false), release: AtomicBool::new(false) });
+    let local: Arc<dyn UploadBackend> = Arc::new(LocalExportBackend::new(dir.path().join("exported")));
+    let handle = Uploader::spawn(
+        Box::new(SqliteOutbox::open(&db).expect("open")),
+        vec![gated.clone() as Arc<dyn UploadBackend>, local],
+        Arc::new(Collector::default()),
+    );
+    let state = |o: &SqliteOutbox, id: &str| o.get_recording(id).ok().flatten().map(|r| (r.state, r.last_error));
+
+    outbox.enqueue_upload("running", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || gated.entered.load(Ordering::SeqCst)), "the first upload started");
+    outbox.enqueue_upload("waiting", "ironmemo").expect("enqueue");
+    outbox.enqueue_upload("local", "local-export").expect("enqueue");
+    handle.park_all(SIGNED_OUT_TEXT);
+    gated.release.store(true, Ordering::SeqCst);
+
+    let settled = wait_until(Duration::from_secs(30), || {
+        state(&outbox, "running").is_some_and(|s| s.0 == RecordingState::Failed)
+            && state(&outbox, "waiting").is_some_and(|s| s.0 == RecordingState::Failed)
+            && state(&outbox, "local").is_some_and(|s| s.0 == RecordingState::Uploaded)
+    });
+    assert!(settled, "states: {:?}", ["running", "waiting", "local"].map(|id| state(&outbox, id)));
+    for id in ["running", "waiting"] {
+        assert_eq!(state(&outbox, id).and_then(|s| s.1).as_deref(), Some(SIGNED_OUT_TEXT), "{id}");
+    }
+    // Parked, not lost: never due by itself, and the attempt that was running kept the server recording it made.
+    assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "nothing is due any more");
+    let parked = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
+    assert_eq!(parked.recording_id, "running", "the oldest parked job comes first");
+    assert_eq!(parked.resume.remote_recording_id.as_deref(), Some("srv-9"));
+    assert_eq!(parked.last_error.as_deref(), Some(SIGNED_OUT_TEXT));
+    handle.shutdown();
+}
+
+/// The upload queue with the real IronMemo adapter on a scripted server and an account generation (as the app's
+/// token store provides it).
+fn watched_uploader(db: &Path, base: &str, generation: &Arc<AtomicU64>) -> UploaderHandle {
+    let backend = IronMemoBackend::new(base, Credentials::new(&[Some("account-a")])).expect("backend");
+    let source = Arc::clone(generation);
+    let account: AccountGeneration = Arc::new(move || source.load(Ordering::SeqCst));
+    Uploader::spawn_watching(
+        Box::new(SqliteOutbox::open(db).expect("open")),
+        vec![Arc::new(backend) as Arc<dyn UploadBackend>],
+        Arc::new(Collector::default()),
+        Some(account),
+    )
+}
+
+#[test]
+fn an_upload_sends_nothing_more_once_the_sign_in_changed() {
+    let dir = temp_dir("uploader-account");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    let generation = Arc::new(AtomicU64::new(1));
+    let slot: Arc<Mutex<Option<UploaderHandle>>> = Arc::new(Mutex::new(None));
+    let (server_slot, server_generation) = (Arc::clone(&slot), Arc::clone(&generation));
+    // Another account signs in while the workspace list is on its way: the app parks first, then the token store
+    // moves the generation (as `keep_grant` and `TokenStore::store_grant` do).
+    let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => {
+            if let Some(handle) = server_slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                handle.park_all(SIGNED_IN_TEXT);
+            }
+            server_generation.fetch_add(1, Ordering::SeqCst);
+            workspaces_answer()
+        }
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(base),
+        ("PUT", STORAGE) => empty_answer(200, &[]),
+        ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(watched_uploader(&db, &server.base, &generation));
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    if let Some(handle) = slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        handle.kick();
+    }
+    let state = |o: &SqliteOutbox| o.get_recording("meeting").ok().flatten().map(|r| (r.state, r.last_error));
+    let parked = wait_until(Duration::from_secs(30), || state(&outbox).is_some_and(|s| s.0 == RecordingState::Failed));
+    assert!(parked, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    assert_eq!(state(&outbox).and_then(|s| s.1).as_deref(), Some(SIGNED_IN_TEXT));
+    assert_eq!(server.routes(), vec![route("GET", WORKSPACES)], "no create under the new sign-in");
+    assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked until the user presses Upload");
+    let handle = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+}
+
+#[test]
+fn an_upload_stops_sending_the_file_once_the_sign_in_changed() {
+    let dir = temp_dir("uploader-account-put");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    let generation = Arc::new(AtomicU64::new(1));
+    let server_generation = Arc::clone(&generation);
+    // The sign-in expires (or changes) right after the upload session was handed out: the file must not go to
+    // storage, and finalize must not follow under the new sign-in.
+    let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => {
+            server_generation.fetch_add(1, Ordering::SeqCst);
+            session_answer(base)
+        }
+        ("PUT", STORAGE) => empty_answer(200, &[]),
+        ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let handle = watched_uploader(&db, &server.base, &generation);
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    handle.kick();
+    let state = |o: &SqliteOutbox| o.get_recording("meeting").ok().flatten().map(|r| (r.state, r.last_error));
+    let parked = wait_until(Duration::from_secs(30), || state(&outbox).is_some_and(|s| s.0 == RecordingState::Failed));
+    assert!(parked, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    assert_eq!(state(&outbox).and_then(|s| s.1).as_deref(), Some(ACCOUNT_CHANGED_MESSAGE));
+    let routes = server.routes();
+    assert!(!routes.contains(&route("POST", FINALIZE)), "no finalize after the change: {routes:?}");
+    assert!(
+        server.requests().iter().all(|r| r.method != "PUT" || r.body.is_empty()),
+        "no byte of the file reached storage after the change"
+    );
+    let job = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
+    assert_eq!(job.resume.remote_recording_id.as_deref(), Some("rec-42"), "the server recording is kept for the retry");
+    assert_eq!(job.resume.upload_id.as_deref(), Some("up-7"));
+    assert!(job.resume.completed_parts.is_empty(), "the file was not stored");
+    assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked until the user presses Upload");
+    handle.shutdown();
 }

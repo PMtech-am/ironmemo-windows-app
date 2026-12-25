@@ -17,10 +17,17 @@
 //!   retry after topping up credits continues the same server recording instead of creating a duplicate.
 //! * [`UploaderHandle::cancel`] drops a job and returns the recording to `savedLocal`. An attempt already in
 //!   flight cannot be interrupted through the frozen backend trait: its result is discarded unless it uploaded.
+//! * [`UploaderHandle::park_all`] (sign-out, or a sign-in that may bring another account; decision D47) parks every
+//!   server job that is waiting, with the given message and its resume state; local exports run on. With
+//!   [`Uploader::spawn_watching`] the worker notes the account generation when a server attempt starts; once it
+//!   changes, [`account_changed`] tells the backend (on the worker thread) to send nothing more for that attempt,
+//!   and the retry it reports is parked instead, so an upload started under one sign-in never continues with
+//!   another sign-in's credential.
 //! * [`UploaderHandle::shutdown`] stops and joins (an attempt in flight finishes first); dropping the handle
 //!   only signals the stop and lets the thread end on its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -59,18 +66,70 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// `not_before_ms` of a parked job: never due until `enqueue_upload` resets it.
 const PARKED: i64 = i64::MAX;
 
+/// `lastError` of an upload parked because the sign-in changed while it ran and no sign-out or sign-in message was
+/// given (an expired sign-in was removed, for example).
+pub const ACCOUNT_CHANGED_MESSAGE: &str =
+    "The sign-in changed during the upload. Check which account is signed in and press Upload to send this recording.";
+
+/// Reads the current account generation: it changes with every sign-in and sign-out, never with a refresh (the
+/// app's token store provides it).
+pub type AccountGeneration = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The generation a server attempt started under and the source to compare it with.
+pub(crate) type AttemptSlot = Option<(u64, AccountGeneration)>;
+
+thread_local! {
+    /// The account of the attempt running on this thread (set by the worker around `UploadBackend::upload`).
+    static ATTEMPT_ACCOUNT: RefCell<AttemptSlot> = const { RefCell::new(None) };
+}
+
+/// Whether the sign-in changed since the upload attempt running on this thread started. Backends ask before every
+/// request with the credential and while the file goes out; outside an attempt, for local exports and for an
+/// uploader started without a generation source it is always `false`.
+pub fn account_changed() -> bool {
+    ATTEMPT_ACCOUNT.with_borrow(|slot| slot.as_ref().is_some_and(|(started, generation)| generation() != *started))
+}
+
+/// Sets the attempt account of this thread for its lifetime and restores the previous one on drop (also after a
+/// panic that `catch_unwind` stopped).
+pub(crate) struct AttemptAccount(AttemptSlot);
+
+impl AttemptAccount {
+    pub(crate) fn enter(slot: AttemptSlot) -> Self {
+        Self(ATTEMPT_ACCOUNT.replace(slot))
+    }
+}
+
+impl Drop for AttemptAccount {
+    fn drop(&mut self) {
+        ATTEMPT_ACCOUNT.set(self.0.take());
+    }
+}
+
 /// Upload queue worker (see the module documentation).
 pub struct Uploader;
 
 impl Uploader {
-    /// Start the worker thread on its own outbox connection.
+    /// Start the worker thread on its own outbox connection (no account generation: see
+    /// [`Uploader::spawn_watching`]).
     pub fn spawn(outbox: Box<dyn Outbox>, backends: Vec<Arc<dyn UploadBackend>>, events: Arc<dyn EventSink>) -> UploaderHandle {
+        Self::spawn_watching(outbox, backends, events, None)
+    }
+
+    /// Start the worker thread on its own outbox connection; with `account`, a server attempt that sees the account
+    /// generation change is parked instead of retried (see the module documentation).
+    pub fn spawn_watching(
+        outbox: Box<dyn Outbox>,
+        backends: Vec<Arc<dyn UploadBackend>>,
+        events: Arc<dyn EventSink>,
+        account: Option<AccountGeneration>,
+    ) -> UploaderHandle {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),
             compaction: AtomicBool::new(true),
         });
-        let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared) };
+        let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared), account };
         let join = match std::thread::Builder::new().name("im-uploader".into()).spawn(move || worker.run()) {
             Ok(handle) => Some(handle),
             Err(e) => {
@@ -103,6 +162,16 @@ impl UploaderHandle {
                 control.cancels.push(recording_id.to_string());
             }
         }
+        self.shared.wake.notify_all();
+    }
+
+    /// Park every server job that is waiting (sign-out, or a sign-in that may bring another account): it becomes
+    /// `failed` with `message`, keeps its resume state and runs again only when the user presses Upload
+    /// ([`Outbox::enqueue_upload`]). Local exports and jobs already parked are left alone; an attempt in flight
+    /// finishes first and, under [`Uploader::spawn_watching`], is parked with `message` too once the account
+    /// generation moved.
+    pub fn park_all(&self, message: &str) {
+        lock(&self.shared.control).park = Some(message.to_string());
         self.shared.wake.notify_all();
     }
 
@@ -154,6 +223,8 @@ struct Control {
     kicked: bool,
     stop: bool,
     cancels: Vec<String>,
+    /// Message of a pending [`UploaderHandle::park_all`].
+    park: Option<String>,
 }
 
 /// What to do with a job after one pass.
@@ -166,8 +237,10 @@ enum Step {
     Fail { message: String },
     /// The recording is still being recorded: look again later without counting an attempt.
     Busy,
-    /// Stop was requested before the upload began: leave the job as it was.
+    /// Stop or a park was requested before the upload began: leave the job as it was (a park then parks it).
     Interrupted,
+    /// The sign-in changed during the attempt: park like `Fail`, keeping the resume state the backend reported.
+    Park { message: String, resume: Option<UploadResume> },
 }
 
 struct Worker {
@@ -175,19 +248,24 @@ struct Worker {
     backends: Vec<Arc<dyn UploadBackend>>,
     events: Arc<dyn EventSink>,
     shared: Arc<Shared>,
+    /// Account generation source ([`Uploader::spawn_watching`]).
+    account: Option<AccountGeneration>,
 }
 
 impl Worker {
     fn run(mut self) {
         self.reset_stale();
         loop {
-            let (stop, cancels) = {
+            let (stop, cancels, park) = {
                 let mut control = lock(&self.shared.control);
                 control.kicked = false;
-                (control.stop, std::mem::take(&mut control.cancels))
+                (control.stop, std::mem::take(&mut control.cancels), control.park.take())
             };
             for id in &cancels {
                 self.apply_cancel(id);
+            }
+            if let Some(message) = park {
+                self.apply_park(&message);
             }
             if stop {
                 break;
@@ -217,18 +295,30 @@ impl Worker {
         tracing::info!("upload worker stopped");
     }
 
-    /// Sleep until `timeout`, a kick, a cancel or the stop request.
+    /// Sleep until `timeout`, a kick, a cancel, a park or the stop request.
     fn wait(&self, timeout: Duration) {
         let guard = lock(&self.shared.control);
         let result = self
             .shared
             .wake
-            .wait_timeout_while(guard, timeout, |c| !c.kicked && !c.stop && c.cancels.is_empty());
+            .wait_timeout_while(guard, timeout, |c| !c.kicked && !c.stop && c.cancels.is_empty() && c.park.is_none());
         drop(result.unwrap_or_else(PoisonError::into_inner));
     }
 
     fn stop_requested(&self) -> bool {
         lock(&self.shared.control).stop
+    }
+
+    fn park_requested(&self) -> bool {
+        lock(&self.shared.control).park.is_some()
+    }
+
+    /// The account generation moved since `started` (never without a generation source).
+    fn account_moved(&self, started: Option<u64>) -> bool {
+        match (&self.account, started) {
+            (Some(generation), Some(started)) => generation() != started,
+            _ => false,
+        }
     }
 
     fn cancel_requested(&self, recording_id: &str) -> bool {
@@ -299,7 +389,13 @@ impl Worker {
             Err(e) => return classify(e),
         };
         request.resume = job.resume.clone();
-        if self.stop_requested() {
+        // Noted before the park check: sign-out and sign-in store their park request before the token store moves
+        // the generation, so an attempt either sees the request here or started under the old generation and is
+        // parked below.
+        let local = is_local(&job.backend);
+        let account = if local { None } else { self.account.as_ref().map(|generation| (generation(), Arc::clone(generation))) };
+        let started = account.as_ref().map(|(generation, _)| *generation);
+        if self.stop_requested() || (!local && self.park_requested()) {
             remove_staging(&request.file);
             return Step::Interrupted;
         }
@@ -321,9 +417,12 @@ impl Worker {
                 }));
             }
         };
-        let result = catch_unwind(AssertUnwindSafe(|| backend.upload(&request, &report)));
+        let result = {
+            let _account = AttemptAccount::enter(account);
+            catch_unwind(AssertUnwindSafe(|| backend.upload(&request, &report)))
+        };
         remove_staging(&request.file);
-        match result {
+        let step = match result {
             Ok(Ok(UploadOutcome::Uploaded(receipt))) => Step::Done(receipt),
             Ok(Ok(UploadOutcome::RetryLater { after_ms, reason, resume })) => Step::Retry { after_ms, reason, resume: Some(resume) },
             Ok(Ok(UploadOutcome::Rejected { code, message })) => Step::Fail { message: rejected_message(&code, &message) },
@@ -332,6 +431,16 @@ impl Worker {
                 tracing::error!(recording = %id, backend = backend.id(), "upload backend panicked");
                 Step::Fail { message: "The upload stopped with an internal error.".into() }
             }
+        };
+        match step {
+            // The backend stopped sending because the sign-in changed (or a retry came back after it changed): the
+            // job waits for the user instead of continuing under the new sign-in.
+            Step::Retry { resume, .. } if self.account_moved(started) => {
+                let message = lock(&self.shared.control).park.clone().unwrap_or_else(|| ACCOUNT_CHANGED_MESSAGE.to_string());
+                tracing::info!(recording = %id, "the sign-in changed during the upload; the job is parked");
+                Step::Park { message, resume }
+            }
+            step => step,
         }
     }
 
@@ -353,6 +462,12 @@ impl Worker {
             }
             // A cancel during the attempt wins over every other result (the next loop pass applies it).
             _ if cancelled => true,
+            Step::Park { message, resume } => {
+                if let Some(resume) = resume {
+                    job.resume = resume;
+                }
+                self.park_job(job, &message)
+            }
             Step::Retry { after_ms, reason, resume } => {
                 job.attempts = job.attempts.saturating_add(1);
                 let delay = backoff_ms(job.attempts).max(after_ms.min(MAX_AFTER_MS));
@@ -372,19 +487,7 @@ impl Worker {
                 self.events.emit(AppEvent::RecordingsChanged);
                 stored.is_ok()
             }
-            Step::Fail { message } => {
-                job.not_before_ms = PARKED;
-                job.last_error = Some(message.clone());
-                let stored = self.outbox.update_upload(&job);
-                if let Err(e) = &stored {
-                    tracing::warn!(recording = %id, error = %e, "cannot park the failed upload");
-                }
-                self.set_recording(&id, RecordingState::Failed, Some(message.clone()), None);
-                tracing::warn!(recording = %id, reason = %message, "upload needs a user action");
-                self.progress(&id, 0, 0, RecordingState::Failed, Some(message));
-                self.events.emit(AppEvent::RecordingsChanged);
-                stored.is_ok()
-            }
+            Step::Fail { message } => self.park_job(job, &message),
             Step::Busy => {
                 job.not_before_ms = unix_ms().saturating_add(BUSY_RETRY_MS);
                 let stored = self.outbox.update_upload(&job);
@@ -398,6 +501,83 @@ impl Worker {
                 self.events.emit(AppEvent::RecordingsChanged);
                 true
             }
+        }
+    }
+
+    /// Park `job` (not due until the user presses Upload) and mark its recording `failed` with `message`.
+    fn park_job(&mut self, mut job: UploadJob, message: &str) -> bool {
+        let id = job.recording_id.clone();
+        job.not_before_ms = PARKED;
+        job.last_error = Some(message.to_string());
+        let stored = self.outbox.update_upload(&job);
+        if let Err(e) = &stored {
+            tracing::warn!(recording = %id, error = %e, "cannot park the failed upload");
+        }
+        self.set_recording(&id, RecordingState::Failed, Some(message.to_string()), None);
+        tracing::warn!(recording = %id, reason = %message, "upload needs a user action");
+        self.progress(&id, 0, 0, RecordingState::Failed, Some(message.to_string()));
+        self.events.emit(AppEvent::RecordingsChanged);
+        stored.is_ok()
+    }
+
+    /// [`UploaderHandle::park_all`]: park every waiting server job. The outbox hands out only the first due job, so
+    /// local exports are set aside (made not due) while the queue is walked and get their time back afterwards.
+    fn apply_park(&mut self, message: &str) {
+        let mut seen = HashSet::new();
+        let mut set_aside = Vec::new();
+        let mut parked = 0usize;
+        loop {
+            let mut job = match self.outbox.next_upload(PARKED - 1) {
+                Ok(Some(job)) => job,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot read the upload queue to park it");
+                    break;
+                }
+            };
+            if !seen.insert(job.recording_id.clone()) {
+                // The journal did not take the last change: stop instead of walking in circles.
+                break;
+            }
+            let id = job.recording_id.clone();
+            if is_local(&job.backend) {
+                let due = job.not_before_ms;
+                job.not_before_ms = PARKED;
+                match self.outbox.update_upload(&job) {
+                    Ok(()) => set_aside.push((job, due)),
+                    Err(e) => tracing::warn!(recording = %id, error = %e, "cannot set a local export aside while parking"),
+                }
+                continue;
+            }
+            job.not_before_ms = PARKED;
+            job.last_error = Some(message.to_string());
+            if let Err(e) = self.outbox.update_upload(&job) {
+                tracing::warn!(recording = %id, error = %e, "cannot park a waiting upload");
+                continue;
+            }
+            parked += 1;
+            let state = match self.outbox.get_recording(&id) {
+                Ok(rec) => rec.map(|r| r.state),
+                Err(e) => {
+                    tracing::warn!(recording = %id, error = %e, "cannot read a parked recording");
+                    None
+                }
+            };
+            // A recording still being recorded keeps its state: it ends as `savedLocal` and Upload sends it then.
+            if matches!(state, Some(RecordingState::Queued | RecordingState::Uploading | RecordingState::Failed)) {
+                self.set_recording(&id, RecordingState::Failed, Some(message.to_string()), None);
+                self.progress(&id, 0, 0, RecordingState::Failed, Some(message.to_string()));
+            }
+        }
+        for (mut job, due) in set_aside {
+            job.not_before_ms = due;
+            if let Err(e) = self.outbox.update_upload(&job) {
+                tracing::warn!(recording = %job.recording_id, error = %e, "cannot put a local export back in the queue");
+            }
+        }
+        if parked > 0 {
+            tracing::info!(parked, "waiting uploads parked");
+            self.events.emit(AppEvent::RecordingsChanged);
         }
     }
 
@@ -495,6 +675,11 @@ fn jitter(ms: u64) -> u64 {
     }
 }
 
+/// Jobs of the local exporter (both of its names): no account is involved.
+fn is_local(backend: &str) -> bool {
+    backend == LOCAL_BACKEND_ID || backend == LOCAL_EXPORT_ALIAS
+}
+
 fn remove_staging(path: &std::path::Path) {
     match fs::remove_file(path) {
         Ok(()) => {}
@@ -528,5 +713,26 @@ mod tests {
             Step::Fail { message } => assert_eq!(message, "No credits (error.402.insufficient_credits)"),
             _ => panic!("a rejection needs the user"),
         }
+    }
+
+    #[test]
+    fn the_account_guard_sees_a_change_only_inside_an_attempt() {
+        use std::sync::atomic::AtomicU64;
+        let counter = Arc::new(AtomicU64::new(7));
+        let source = Arc::clone(&counter);
+        let generation: AccountGeneration = Arc::new(move || source.load(Ordering::SeqCst));
+        assert!(!account_changed(), "no attempt on this thread");
+        {
+            let _outer = AttemptAccount::enter(Some((7, Arc::clone(&generation))));
+            assert!(!account_changed(), "same generation as at the start");
+            counter.store(8, Ordering::SeqCst);
+            assert!(account_changed(), "a sign-in or sign-out happened");
+            {
+                let _local = AttemptAccount::enter(None);
+                assert!(!account_changed(), "a local export watches nothing");
+            }
+            assert!(account_changed(), "the outer attempt is restored");
+        }
+        assert!(!account_changed(), "cleared after the attempt");
     }
 }

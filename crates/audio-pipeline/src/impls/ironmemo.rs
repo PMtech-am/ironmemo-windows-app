@@ -8,12 +8,15 @@
 //!   `X-IronMemo-Client: desktop-windows/<version>` (the web app sends `web/…`, the browser extension `ext/…`).
 //! * A server recording lives in a workspace the user may write to: `GET /workspaces/api/v1/` → the person's stated
 //!   preferred workspace, else the instance default, else their personal workspace, else the first one with a role
-//!   above viewer. The choice is kept for the life of the backend and looked up again after
-//!   `error.403.forbidden_workspace`.
+//!   above viewer. The list is read again at the start of every upload (a person can leave a workspace or switch
+//!   accounts between uploads) and after `error.403.forbidden_workspace`.
 //! * The create carries an `Idempotency-Key` per local recording: a retried create gets back the recording the first
 //!   try made (HTTP 200 instead of 201) instead of leaving an empty one behind, which the server would later mail
 //!   the user about as an unfinished upload. A returned recording that already has its file counts as uploaded; a
-//!   failed one is replaced by one create without the key.
+//!   failed one is replaced by a create under a derived key (`<key>-r`), so a lost answer there leaves no orphan
+//!   either; should that replacement have failed as well, one create without a key follows. A failed recording that
+//!   holds this very file is refused by the server as a duplicate and linked to: running the same file again would
+//!   be charged again (`allow_duplicate`), which only the person decides, on the web.
 //! * `fingerprint` is fingerprint v1 (stapel_recordings.chunked, 10 MiB parts). A file the owner already holds is
 //!   refused with `409 error.409.recording_upload_duplicate {recording_id}`: that counts as uploaded and the receipt
 //!   names the existing server recording, so the same file is never processed (or paid for) twice.
@@ -22,16 +25,29 @@
 //! * Status mapping: 401 → [`PipelineError::AuthRequired`] (after one retry when the provider hands out a
 //!   refreshed credential); 402/413/415/422 and the other 4xx → [`UploadOutcome::Rejected`] with the server's
 //!   error code; 408/429/5xx and transport errors → [`UploadOutcome::RetryLater`] (honouring `Retry-After`).
-//!   `error.409.recording_needs_reupload` and an expired upload session (`error.400.upload_session_expired`,
-//!   404/409/410 at finalize) → retry with a fresh session.
+//!   `error.409.recording_needs_reupload` (today sent only by the transcribe-retry and unlock endpoints, which the
+//!   uploader does not call) → retry with a fresh session.
 //! * Resume: the server recording id, the upload session and the stored file (as part 1 with its SHA-256) are
 //!   reported in [`UploadResume`], so a retry never creates a second server recording and never re-sends a
-//!   file that storage already accepted (it repeats `finalize` only).
+//!   file that storage already accepted (it repeats `finalize` only). A resumed recording without a stored file is
+//!   looked up first (`GET …/recordings/<id>`), because a session request marks a recording as uploading again: one
+//!   that already has its file counts as uploaded; a failed, deleted or unreachable one (404/410, or
+//!   `error.403.forbidden_workspace` after an account change) is created again; only one that still waits for its
+//!   file gets a new session.
+//! * Finalize: the storage key is fixed per recording, so when the 15-minute session ran out during a long PUT
+//!   (`error.400.upload_session_expired`, or 404/410 for a session the server no longer has) the recording is looked
+//!   up and, while it still waits for its file, a fresh session is finalized without sending the file again (storage
+//!   checks a presigned URL when the request starts, not when it ends). A `409` at finalize (the server found no
+//!   stored object and dropped the session) sends the file again.
 //! * Account: the profile is `GET /auth/api/v1/me/`; the entitlement is asked with a one-hour quote
 //!   (`?duration_seconds=3600`), so the wallet is consulted and the per-minute price follows from the server's own
 //!   number instead of a guess.
 //! * Timeouts: connect 15 s; API calls 60 s in total; the audio PUT has no total limit (big files on slow
 //!   links) but every transport read or write must progress within 60 s.
+//! * The sign-in can change during an upload (sign-out, or a sign-in with another account; decision D47). Before
+//!   and after the credential is read for a request, and while the file goes to storage, the backend asks
+//!   [`account_changed`]; once it changed nothing more is sent for this upload and a retry is reported, which the
+//!   uploader parks with its resume state. A request already on the network ends under the sign-in it started with.
 
 use std::fs::File;
 use std::io::Read;
@@ -44,6 +60,7 @@ use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 
+use crate::impls::uploader::account_changed;
 use crate::{
     AccountApi, AccountProfile, CompletedPart, Entitlement, PipelineError, Result, TokenProvider, UploadBackend, UploadOutcome,
     UploadReceipt, UploadRequest, UploadResume,
@@ -63,6 +80,8 @@ pub const UPLOAD_DUPLICATE: &str = "error.409.recording_upload_duplicate";
 const SESSION_EXPIRED: &str = "error.400.upload_session_expired";
 /// Server code: the user is not (or no longer) a member of the workspace the recording was created in.
 const FORBIDDEN_WORKSPACE: &str = "error.403.forbidden_workspace";
+/// Reason of the retry an upload reports when the sign-in changed during it (the uploader parks the job).
+const ACCOUNT_CHANGED: &str = "The sign-in changed during the upload.";
 /// Part size of fingerprint v1: stapel-recordings `MULTIPART_PART_SIZE` (10 MiB; IronMemo does not override it).
 pub const FINGERPRINT_PART_SIZE: u64 = 10 * 1024 * 1024;
 /// Length the entitlement quote is asked for; the server's price is linear (`max(1, ceil(minutes × rate))`).
@@ -220,6 +239,24 @@ enum Created {
     Unusable,
 }
 
+/// What the server says about a recording an earlier attempt created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remote {
+    /// It still waits for its file (`created`, `uploading`).
+    Open,
+    /// It has its file (queued, processing, completed, waiting for payment …).
+    Stored,
+    /// Failed, deleted, unknown, or out of this account's reach: a new recording is needed.
+    Gone,
+}
+
+/// How a finalize ended.
+enum Finalized {
+    Done,
+    /// The session ran out (15 minutes) or the server no longer has it; the stored object may still be there.
+    SessionGone,
+}
+
 impl IronMemoBackend {
     /// Backend for `api_base_url` (`https://…`, or `http://` to a loopback host).
     pub fn new(api_base_url: &str, tokens: Arc<dyn TokenProvider>) -> Result<Self> {
@@ -250,8 +287,13 @@ impl IronMemoBackend {
         Ok(url)
     }
 
+    /// The credential for the next request. Checked before and after the read: the token store moves the account
+    /// generation before it writes a new sign-in, so a credential of another sign-in is never sent for this upload.
     fn token(&self) -> std::result::Result<String, Stop> {
-        match self.tokens.access_token()? {
+        same_account()?;
+        let token = self.tokens.access_token()?;
+        same_account()?;
+        match token {
             Some(t) if !t.trim().is_empty() => Ok(t),
             _ => Err(Stop::Fail(PipelineError::AuthRequired)),
         }
@@ -330,7 +372,7 @@ impl IronMemoBackend {
         let stored = resume.upload_id.is_some()
             && matches!(resume.completed_parts.as_slice(), [part] if part.part_number == 1 && part.sha256_hex == request.sha256_hex);
         // The fingerprint goes with the create and the session; a retry that only repeats finalize needs neither.
-        let fingerprint = if resume.remote_recording_id.is_none() || !stored {
+        let mut fingerprint = if resume.remote_recording_id.is_none() || !stored {
             fingerprint_v1(&request.file, request.file_size, FINGERPRINT_PART_SIZE)?
         } else {
             String::new()
@@ -348,6 +390,15 @@ impl IronMemoBackend {
         if stored {
             progress(request.file_size, request.file_size);
         } else {
+            if !created_now {
+                // A session request marks the recording as uploading again, even one that is long finished (it would
+                // then be swept as abandoned and the person mailed about it): ask first what became of it.
+                match self.remote_state(&remote_id)? {
+                    Remote::Open => {}
+                    Remote::Stored => return Err(Stop::AlreadyStored { remote_id }),
+                    Remote::Gone => return Err(recording_gone()),
+                }
+            }
             resume.upload_id = None;
             resume.completed_parts.clear();
             let session = self.create_session(&remote_id, request, &fingerprint, created_now)?;
@@ -356,11 +407,32 @@ impl IronMemoBackend {
             resume.completed_parts = vec![CompletedPart { part_number: 1, etag, sha256_hex: request.sha256_hex.clone() }];
         }
         let upload_id = resume.upload_id.clone().unwrap_or_default();
-        self.finalize(&remote_id, &upload_id, request, &fingerprint)?;
-        Ok(receipt(remote_id, request))
+        if let Finalized::Done = self.finalize(&remote_id, &upload_id, request, &fingerprint)? {
+            return Ok(receipt(remote_id, request));
+        }
+        // The session ran out, typically while a long PUT was still running. Storage keeps the object under the
+        // recording's fixed key, so a fresh session is finalized without sending the file again.
+        match self.remote_state(&remote_id)? {
+            Remote::Open => {}
+            Remote::Stored => return Ok(receipt(remote_id, request)),
+            Remote::Gone => return Err(recording_gone()),
+        }
+        if fingerprint.is_empty() {
+            fingerprint = fingerprint_v1(&request.file, request.file_size, FINGERPRINT_PART_SIZE)?;
+        }
+        let session = self.create_session(&remote_id, request, &fingerprint, false)?;
+        resume.upload_id = Some(session.upload_id.clone());
+        match self.finalize(&remote_id, &session.upload_id, request, &fingerprint)? {
+            Finalized::Done => Ok(receipt(remote_id, request)),
+            Finalized::SessionGone => Err(Stop::Retry {
+                after_ms: 0,
+                reason: "The upload session ran out twice; the file will be sent again.".into(),
+                forget: Forget::Session,
+            }),
+        }
     }
 
-    /// The workspace new recordings go to (looked up once, see the module documentation).
+    /// The workspace new recordings go to (looked up once per upload, see the module documentation).
     fn workspace(&self) -> std::result::Result<String, Stop> {
         if let Some(id) = self.workspace.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Ok(id);
@@ -381,12 +453,37 @@ impl IronMemoBackend {
         *self.workspace.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
+    /// What became of the server recording `remote_id` (`GET /recordings/api/recordings/<id>`).
+    fn remote_state(&self, remote_id: &str) -> std::result::Result<Remote, Stop> {
+        let url = self.url(&["recordings", "api", "recordings", remote_id])?;
+        let reply = self.api(Method::Get, &url, None, None)?;
+        if is_success(reply.status) {
+            let v = parse_json(&reply.body).ok_or_else(|| unexpected("the recording is not JSON"))?;
+            return Ok(remote_from(&v));
+        }
+        if matches!(reply.status, 404 | 410) {
+            return Ok(Remote::Gone);
+        }
+        if reply.status == 403 && api_error(&reply.body, reply.status).0 == FORBIDDEN_WORKSPACE {
+            // Another account signed in, or this one left the workspace: create it where this account may write.
+            self.forget_workspace();
+            return Ok(Remote::Gone);
+        }
+        Err(classify(&reply))
+    }
+
     fn create_recording(&self, request: &UploadRequest, fingerprint: &str) -> std::result::Result<String, Stop> {
         let workspace_id = self.workspace()?;
         let key = idempotency_key(&request.recording_id);
         let mut created = self.post_create(request, fingerprint, &workspace_id, key.as_deref())?;
         if matches!(created, Created::Unusable) {
-            // The key would keep handing back the failed recording for a day: create one without it.
+            // The key keeps handing back the failed recording for a day. The replacement gets a key of its own, so a
+            // lost answer to this create does not leave an orphan behind either.
+            let replacement = key.as_deref().map(replacement_key);
+            created = self.post_create(request, fingerprint, &workspace_id, replacement.as_deref())?;
+        }
+        if matches!(created, Created::Unusable) {
+            // The replacement failed as well: one create without a key.
             created = self.post_create(request, fingerprint, &workspace_id, None)?;
         }
         match created {
@@ -439,14 +536,10 @@ impl IronMemoBackend {
             return Ok(Created::Fresh(id));
         }
         // 200 instead of 201: the recording an earlier try made under this Idempotency-Key.
-        let status = find_text(&v, &["status"]).unwrap_or_default().to_ascii_lowercase();
-        let failed = find_text(&v, &["failure_reason"]).is_some() || matches!(status.as_str(), "error" | "failed" | "deleted");
-        Ok(if failed {
-            Created::Unusable
-        } else if matches!(status.as_str(), "" | "created" | "uploading") {
-            Created::Fresh(id)
-        } else {
-            Created::Stored(id)
+        Ok(match remote_from(&v) {
+            Remote::Open => Created::Fresh(id),
+            Remote::Stored => Created::Stored(id),
+            Remote::Gone => Created::Unusable,
         })
     }
 
@@ -470,11 +563,7 @@ impl IronMemoBackend {
                 return Err(Stop::AlreadyStored { remote_id: id });
             }
             if matches!(reply.status, 404 | 410) && !created_now {
-                return Err(Stop::Retry {
-                    after_ms: 0,
-                    reason: "The server no longer has this recording; it will be created again.".into(),
-                    forget: Forget::Recording,
-                });
+                return Err(recording_gone());
             }
             return Err(classify(&reply));
         }
@@ -510,7 +599,11 @@ impl IronMemoBackend {
             .send(ureq::SendBody::from_reader(&mut reader));
         let reply = match result {
             Ok(response) => read_reply(response)?,
-            Err(e) => return Err(transport_stop(&e)),
+            Err(e) => {
+                // The reader stops the body once the sign-in changed: report that, not a network error.
+                same_account()?;
+                return Err(transport_stop(&e));
+            }
         };
         if is_success(reply.status) {
             progress(request.file_size, request.file_size);
@@ -527,7 +620,13 @@ impl IronMemoBackend {
         })
     }
 
-    fn finalize(&self, remote_id: &str, upload_id: &str, request: &UploadRequest, fingerprint: &str) -> std::result::Result<(), Stop> {
+    fn finalize(
+        &self,
+        remote_id: &str,
+        upload_id: &str,
+        request: &UploadRequest,
+        fingerprint: &str,
+    ) -> std::result::Result<Finalized, Stop> {
         let url = self.url(&["recordings", "api", "recordings", remote_id, "upload-sessions", upload_id, "finalize"])?;
         let reply = self.api(Method::Post, &url, Some(&json!({ "file_size_bytes": request.file_size })), None)?;
         if is_success(reply.status) {
@@ -546,13 +645,23 @@ impl IronMemoBackend {
                     forget: Forget::Session,
                 });
             }
-            return Ok(());
+            return Ok(Finalized::Done);
         }
-        let expired = reply.status == 400 && api_error(&reply.body, reply.status).0 == SESSION_EXPIRED;
-        if expired || matches!(reply.status, 404 | 409 | 410) {
+        if let Some(id) = duplicate_of(&reply) {
+            return Err(Stop::AlreadyStored { remote_id: id });
+        }
+        let code = api_error(&reply.body, reply.status).0;
+        let session_gone = (reply.status == 400 && code == SESSION_EXPIRED)
+            || matches!(reply.status, 404 | 410)
+            || (reply.status == 403 && code == FORBIDDEN_WORKSPACE);
+        if session_gone {
+            return Ok(Finalized::SessionGone);
+        }
+        if reply.status == 409 {
+            // `recording_invalid_state`: storage had no object (or an empty one); the server dropped the session.
             return Err(Stop::Retry {
                 after_ms: 0,
-                reason: "The upload session expired; the file will be sent again.".into(),
+                reason: "The server did not find the stored file; it will be sent again.".into(),
                 forget: Forget::Session,
             });
         }
@@ -581,6 +690,8 @@ impl UploadBackend for IronMemoBackend {
     }
 
     fn upload(&self, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> Result<UploadOutcome> {
+        // Membership and the signed-in account can change between uploads: read the workspace list afresh.
+        self.forget_workspace();
         let mut resume = request.resume.clone();
         match self.run_upload(request, &mut resume, progress) {
             Ok(receipt) => Ok(UploadOutcome::Uploaded(receipt)),
@@ -641,6 +752,12 @@ fn idempotency_key(recording_id: &str) -> Option<String> {
     (!id.is_empty()).then(|| format!("ironmemo-desktop-{id}").chars().take(MAX_IDEMPOTENCY_KEY).collect())
 }
 
+/// Key of the one create that replaces a failed recording: `key` + `-r`, still at most 128 characters.
+fn replacement_key(key: &str) -> String {
+    let base: String = key.chars().take(MAX_IDEMPOTENCY_KEY - 2).collect();
+    format!("{base}-r")
+}
+
 /// Upload diagnostics known before the first byte (the server's closed `diag` schema; unknown keys are dropped).
 fn upload_diag(request: &UploadRequest) -> Value {
     let extension = Path::new(&request.filename).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
@@ -693,14 +810,19 @@ fn entitlement_from(v: &Value) -> Entitlement {
     let credits_per_minute = find_number(v, &["credits_per_minute"]).filter(|c| c.is_finite() && *c > 0.0).or_else(|| {
         find_number(v, &["credits_required"]).filter(|c| c.is_finite() && *c > 0.0).map(|c| c * 60.0 / f64::from(QUOTE_SECONDS))
     });
+    let credits_balance = find_number(v, &["credits_balance", "credit_balance", "credits", "balance"]);
+    // `full_length_allowed: false` only says the one-hour quote is not covered in full: a wallet that pays for part
+    // of it still lets the person record (a shortfall parks the recording as `needs_payment` on the server). Only
+    // no free time and no money at all means nothing can be processed.
+    let nothing_left = |balance: Option<f64>| balance.is_none_or(|b| b.is_nan() || b <= 0.0);
     let can_record = find_bool(v, &["can_record", "can_upload"]).or(match (full_length, free_cap_seconds) {
         (Some(true), _) => Some(true),
-        (Some(false), Some(0)) => Some(false),
+        (Some(false), Some(0)) if nothing_left(credits_balance) => Some(false),
         _ => None,
     });
     Entitlement {
         plan: find_text(v, &["plan", "plan_name", "tier"]),
-        credits_balance: find_number(v, &["credits_balance", "credit_balance", "credits", "balance"]),
+        credits_balance,
         free_cap_seconds,
         credits_per_minute,
         can_record,
@@ -717,6 +839,10 @@ struct ProgressReader<'a, R> {
 
 impl<R: Read> Read for ProgressReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Ends the PUT of an upload whose sign-in changed; the uploader parks it.
+        if account_changed() {
+            return Err(std::io::Error::other(ACCOUNT_CHANGED));
+        }
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.sent = self.sent.saturating_add(n as u64);
@@ -765,6 +891,15 @@ fn transport_stop(e: &ureq::Error) -> Stop {
     Stop::Retry { after_ms: 0, reason: format!("Network error: {what}."), forget: Forget::Nothing }
 }
 
+/// `Err` (a retry the uploader parks, resume state kept) once the sign-in changed during this upload.
+fn same_account() -> std::result::Result<(), Stop> {
+    if account_changed() {
+        tracing::info!("the sign-in changed during the upload; nothing more is sent for it");
+        return Err(Stop::Retry { after_ms: 0, reason: ACCOUNT_CHANGED.into(), forget: Forget::Nothing });
+    }
+    Ok(())
+}
+
 /// Generic mapping of a non-2xx API reply (401 never gets here).
 fn classify(reply: &Reply) -> Stop {
     let (code, message) = api_error(&reply.body, reply.status);
@@ -792,6 +927,29 @@ fn duplicate_of(reply: &Reply) -> Option<String> {
     }
     let v = parse_json(&reply.body)?;
     v.get("params").and_then(|p| find_text(p, &["recording_id"])).or_else(|| find_text(&v, &["recording_id"]))
+}
+
+/// Server recording DTO → [`Remote`]: a failure reason or a failed/deleted status means gone; no status, `created`
+/// or `uploading` means it still waits for its file; any later status (queued, processing, completed,
+/// needs_payment …) means the server has the file.
+fn remote_from(v: &Value) -> Remote {
+    let status = find_text(v, &["status"]).unwrap_or_default().to_ascii_lowercase();
+    if find_text(v, &["failure_reason"]).is_some() || matches!(status.as_str(), "error" | "failed" | "deleted") {
+        Remote::Gone
+    } else if matches!(status.as_str(), "" | "created" | "uploading") {
+        Remote::Open
+    } else {
+        Remote::Stored
+    }
+}
+
+/// The server recording an earlier attempt created cannot take the file any more: the next attempt creates one.
+fn recording_gone() -> Stop {
+    Stop::Retry {
+        after_ms: 0,
+        reason: "The server no longer has this recording; it will be created again.".into(),
+        forget: Forget::Recording,
+    }
 }
 
 /// `(code, message)` of an API error body: stapel `{localizable_error, error, params}`, `{code, message}`,
@@ -938,6 +1096,29 @@ mod tests {
         assert_eq!(idempotency_key("a b\r\nc").as_deref(), Some("ironmemo-desktop-abc"), "no spaces or control characters");
         assert_eq!(idempotency_key("  "), None);
         assert_eq!(idempotency_key(&"x".repeat(500)).map(|k| k.len()), Some(MAX_IDEMPOTENCY_KEY));
+        // The replacement of a failed recording has a fixed key of its own, also within the limit.
+        assert_eq!(replacement_key("ironmemo-desktop-3f2c-1"), "ironmemo-desktop-3f2c-1-r");
+        let long = idempotency_key(&"x".repeat(500)).expect("key");
+        let replacement = replacement_key(&long);
+        assert_eq!(replacement.len(), MAX_IDEMPOTENCY_KEY);
+        assert!(replacement.ends_with("-r") && replacement != long);
+    }
+
+    #[test]
+    fn recording_states_decide_reuse() {
+        let state = |body: &str| remote_from(&serde_json::from_str(body).expect("json"));
+        for status in ["created", "uploading", "UPLOADING"] {
+            assert_eq!(state(&format!(r#"{{"id":"r","status":"{status}","failure_reason":null}}"#)), Remote::Open, "{status}");
+        }
+        assert_eq!(state(r#"{"id":"r"}"#), Remote::Open, "no status: still waiting");
+        for status in ["queued", "processing", "completed", "needs_payment"] {
+            assert_eq!(state(&format!(r#"{{"id":"r","status":"{status}"}}"#)), Remote::Stored, "{status}");
+        }
+        for status in ["error", "failed", "deleted"] {
+            assert_eq!(state(&format!(r#"{{"id":"r","status":"{status}"}}"#)), Remote::Gone, "{status}");
+        }
+        assert_eq!(state(r#"{"id":"r","status":"queued","failure_reason":"upload_abandoned"}"#), Remote::Gone);
+        assert_eq!(state(r#"{"recording":{"id":"r","status":"completed"}}"#), Remote::Stored, "wrapped DTO");
     }
 
     #[test]
@@ -1030,6 +1211,15 @@ mod tests {
             r#"{"full_length_allowed":false,"free_cap_seconds":0,"can_skip_payment":false,"reason":"email_required","free_used_seconds":0,"remaining_seconds":0,"credits_required":60,"credits_balance":null,"credits_shortfall":null,"covered_by":"none"}"#,
         );
         assert_eq!((e.free_cap_seconds, e.credits_balance, e.credits_per_minute, e.can_record), (Some(0), None, Some(1.0), Some(false)));
+        // Free time spent, a wallet that pays for 40 of the 60 minutes: recording is still possible (the server
+        // parks a shortfall as needs_payment), so the client does not claim otherwise.
+        let e = parse(
+            r#"{"full_length_allowed":false,"free_cap_seconds":600,"free_used_seconds":600,"remaining_seconds":0,
+                "reason":"free_plan","credits_required":60,"credits_balance":40,"credits_shortfall":20,"covered_by":"none"}"#,
+        );
+        assert_eq!((e.free_cap_seconds, e.credits_balance, e.can_record), (Some(0), Some(40.0), None));
+        let e = parse(r#"{"full_length_allowed":false,"remaining_seconds":0,"credits_required":60,"credits_balance":0}"#);
+        assert_eq!(e.can_record, Some(false), "no free time and an empty wallet");
         // Without a length the quote fields are null (live too): no per-minute price is invented.
         let e = parse(
             r#"{"full_length_allowed":false,"free_cap_seconds":0,"can_skip_payment":false,"reason":"email_required","free_used_seconds":0,"remaining_seconds":0,"credits_required":null,"credits_balance":null,"credits_shortfall":null,"covered_by":null}"#,
@@ -1052,5 +1242,31 @@ mod tests {
         assert_eq!(find_bool(&v, &["can_record"]), None);
         assert!(has_field(&serde_json::from_str(r#"{"data":{"remaining_seconds":null}}"#).expect("json"), "remaining_seconds"));
         assert!(!has_field(&v, "remaining_seconds"));
+    }
+
+    #[test]
+    fn the_file_stops_flowing_once_the_sign_in_changed() {
+        use crate::impls::uploader::{AccountGeneration, AttemptAccount};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = Arc::new(AtomicU64::new(3));
+        let source = Arc::clone(&counter);
+        let generation: AccountGeneration = Arc::new(move || source.load(Ordering::SeqCst));
+        let _attempt = AttemptAccount::enter(Some((3, generation)));
+        let seen = Mutex::new(Vec::new());
+        let progress = |sent: u64, total: u64| seen.lock().unwrap_or_else(|p| p.into_inner()).push((sent, total));
+        let mut reader = ProgressReader { inner: std::io::Cursor::new(vec![7u8; 64]), sent: 0, total: 64, progress: &progress };
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).expect("first block"), 16);
+        assert!(same_account().is_ok(), "nothing changed yet");
+        counter.store(4, Ordering::SeqCst);
+        let err = reader.read(&mut buf).expect_err("the sign-in changed");
+        assert_eq!(err.to_string(), ACCOUNT_CHANGED);
+        assert_eq!(*seen.lock().unwrap_or_else(|p| p.into_inner()), vec![(16, 64)], "nothing more was read");
+        match same_account() {
+            Err(Stop::Retry { after_ms, reason, forget }) => {
+                assert_eq!((after_ms, reason.as_str(), forget), (0, ACCOUNT_CHANGED, Forget::Nothing));
+            }
+            _ => panic!("a changed sign-in stops the upload with a retry that keeps the resume state"),
+        }
     }
 }

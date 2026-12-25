@@ -76,13 +76,13 @@ export const en: Dict = {
   },
   credits: {
     local: 'The recording stays on this PC; you can upload it after signing in.',
-    // The server's free allowance belongs to the account and is spent once (docs/10): what is left caps the next recording.
+    // The server's free allowance belongs to the account and is spent once (docs/10); credits pay for the rest (D45).
     free: (minutes: number) =>
       minutes > 0
-        ? `${minutes} free ${s(minutes, 'minute', 'minutes')} of processing left; a longer recording is processed up to that point.`
+        ? `${minutes} free ${s(minutes, 'minute', 'minutes')} of processing left; a longer recording needs credits for the rest.`
         : 'The free minutes are used up; processing needs credits.',
     low: (minutes: number) =>
-      `Credits left for ~${minutes} min. Recording continues; uploading will need a top-up.`,
+      `Credits cover about ${minutes} min of processing. Recording continues; a longer recording is processed after a top-up.`,
     perMinute: (cpm: number, hours: number) =>
       `≈ ${num(cpm)} ${s(cpm, 'credit', 'credits')} per minute · enough for about ${num(hours)} h.`,
     unknown: 'Your credit balance appears after the account check.',

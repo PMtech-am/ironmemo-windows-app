@@ -12,16 +12,22 @@ use std::sync::{Arc, Mutex};
 
 use audio_pipeline::ipc::{ExportFormat, ExportResult, IpcError, Settings};
 use audio_pipeline::{
-    AccountApi, AudioPlatform, EngineConfig, EventSink, Recorder, RecordingInfo, Result as PipelineResult, TokenProvider,
-    MIN_KEEP_SECONDS, SILENCE_WATCHDOG_SECS,
+    AccountApi, AudioPlatform, EngineConfig, EventSink, Recorder, RecordingInfo, Result as PipelineResult, MIN_KEEP_SECONDS,
+    SILENCE_WATCHDOG_SECS,
 };
 
+use crate::auth::token_store::TokenStore;
 use crate::paths::Paths;
 
 /// Recording bitrate (decision D19, QUESTIONS.md): the Opus stereo coder keeps the microphone (L) and the meeting
 /// (R) apart only from about 64 kbit/s (inter-channel leakage -14.6 dB at 48 kbit/s, about -47 dB at 64 kbit/s).
 /// `OPUS_BITRATE_DEFAULT` (48 kbit/s) stays the codec default of the audio crate.
 pub const RECORDING_OPUS_BITRATE: u32 = 64_000;
+
+/// `lastError` of the uploads a sign-out parked (decision D47, QUESTIONS.md).
+pub const SIGNED_OUT_MESSAGE: &str = "Signed out. Sign in and press Upload to send this recording.";
+/// `lastError` of the uploads a sign-in parked: they may have been meant for another account (decision D47).
+pub const SIGNED_IN_MESSAGE: &str = "You signed in. Press Upload to send this recording to the account that is signed in now.";
 
 /// Stored recordings (the outbox rows).
 pub trait HistoryStore: Send + Sync {
@@ -49,6 +55,9 @@ pub trait UploadQueue: Send + Sync {
     fn kick(&self);
     /// "Compress pauses when uploading": applies to upload copies assembled from now on.
     fn set_vad_compaction(&self, enabled: bool);
+    /// Park every waiting server upload with `message` (sign-out or sign-in, decision D47): nothing more is sent for
+    /// it until the user presses Upload; local exports run on.
+    fn park_all(&self, message: &str);
     /// Stop the worker (quit).
     fn shutdown(&self);
 }
@@ -93,8 +102,8 @@ pub struct ServiceContext<'a> {
     pub settings: &'a Settings,
     /// Event sink for the UI and tray.
     pub events: Arc<dyn EventSink>,
-    /// Credentials for the IronMemo API.
-    pub tokens: Arc<dyn TokenProvider>,
+    /// Credentials for the IronMemo API and the account generation the uploader watches (decision D47).
+    pub tokens: Arc<TokenStore>,
 }
 
 /// Engine configuration derived from the settings.
@@ -169,7 +178,7 @@ mod tests {
         use audio_pipeline::ipc::IpcErrorCode;
         let paths = Paths::new(PathBuf::from(r"D:\Data"));
         let settings = default_settings(Path::new(r"D:\Rec"));
-        let tokens: Arc<dyn TokenProvider> = Arc::new(crate::auth::token_store::TokenStore::new(
+        let tokens = Arc::new(crate::auth::token_store::TokenStore::new(
             Box::new(crate::auth::token_store::MemoryBackend::default()),
             None,
         ));

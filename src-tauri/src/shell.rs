@@ -16,7 +16,7 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tauri_plugin_opener::OpenerExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::auth::http::{TokenEndpoint, UreqTokenEndpoint};
+use crate::auth::http::{TokenEndpoint, TokenGrant, UreqTokenEndpoint};
 use crate::auth::token_store::{platform_backend, TokenStore};
 use crate::auth::{AuthError, AuthManager, DeepLinkOutcome, OAuthConfig};
 use crate::credits::CreditsWatch;
@@ -248,11 +248,7 @@ fn deep_link_worker(app: &AppHandle, raw: &str) {
 fn finish_login(app: &AppHandle, state: &AppState, code: &str, verifier: &str) {
     let exchanged = state.tokens.endpoint().ok_or(AuthError::NotConfigured).and_then(|endpoint| {
         let grant = endpoint.exchange_code(code, verifier)?;
-        if grant.refresh_token.as_deref().is_none_or(str::is_empty) {
-            // Without it the account would count as signed out at once (`is_signed_in` reads the stored one).
-            return Err(AuthError::Protocol("the server returned no refresh credential".to_string()));
-        }
-        state.tokens.store_grant(&grant).map_err(|e| AuthError::Store(e.0))
+        keep_grant(state, &grant)
     });
     match exchanged {
         Ok(()) => {
@@ -273,6 +269,20 @@ fn finish_login(app: &AppHandle, state: &AppState, code: &str, verifier: &str) {
     if let Err(err) = main_window::show(app, state, None) {
         tracing::debug!(error = %err, "main window could not be shown after sign-in");
     }
+}
+
+/// Keep a new sign-in (the code exchange now, a QR sign-in later). The uploads still waiting may have been meant for
+/// another account, so they are parked first (decision D47): the park request goes before the new credential, so an
+/// upload in flight stops with the sign-in message once the store moves the account generation.
+pub(crate) fn keep_grant(state: &AppState, grant: &TokenGrant) -> Result<(), AuthError> {
+    if grant.refresh_token.as_deref().is_none_or(str::is_empty) {
+        // Without it the account would count as signed out at once (`is_signed_in` reads the stored one).
+        return Err(AuthError::Protocol("the server returned no refresh credential".to_string()));
+    }
+    if let Ok(services) = state.services() {
+        services.uploads.park_all(crate::services::SIGNED_IN_MESSAGE);
+    }
+    state.tokens.store_grant(grant).map_err(|e| AuthError::Store(e.0))
 }
 
 /// `login`: open the system browser on the authorization page.
@@ -393,4 +403,39 @@ pub fn quit(app: &AppHandle, state: &AppState) {
         tracing::debug!(error = %err, "hotkeys could not be released at quit");
     }
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::test_support::Harness;
+
+    fn grant(refresh: Option<&str>) -> TokenGrant {
+        TokenGrant { access_token: "access-b".into(), refresh_token: refresh.map(str::to_string), expires_in: Duration::from_secs(300) }
+    }
+
+    #[test]
+    fn a_new_sign_in_parks_the_waiting_uploads_first() {
+        let harness = Harness::with_engine();
+        let before = harness.state.tokens.generation();
+        assert!(keep_grant(&harness.state, &grant(Some("refresh-b"))).is_ok());
+        assert!(harness.state.tokens.is_signed_in());
+        assert_ne!(harness.state.tokens.generation(), before, "the uploader sees the account change");
+        let park = format!("park_all {}", crate::services::SIGNED_IN_MESSAGE);
+        assert!(harness.calls().contains(&park), "calls: {:?}", harness.calls());
+    }
+
+    #[test]
+    fn a_sign_in_without_a_refresh_credential_changes_nothing() {
+        for refresh in [None, Some("")] {
+            let harness = Harness::with_engine();
+            let before = harness.state.tokens.generation();
+            assert!(matches!(keep_grant(&harness.state, &grant(refresh)), Err(AuthError::Protocol(_))));
+            assert!(!harness.state.tokens.is_signed_in());
+            assert_eq!(harness.state.tokens.generation(), before);
+            assert!(harness.calls().iter().all(|c| !c.starts_with("park_all")), "calls: {:?}", harness.calls());
+        }
+    }
 }

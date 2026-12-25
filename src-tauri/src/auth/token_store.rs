@@ -213,7 +213,8 @@ pub struct TokenStore {
     access: Mutex<Option<AccessCredential>>,
     refresh_serial: Mutex<()>,
     writes: Mutex<()>,
-    /// Bumped by every sign-in and logout; a refresh result from an older generation is dropped.
+    /// Bumped by every sign-in and logout (before the stores change); a refresh result from an older generation is
+    /// dropped, and the uploader parks an upload that started under another generation (decision D47).
     generation: AtomicU64,
 }
 
@@ -233,6 +234,13 @@ impl TokenStore {
     /// The configured token endpoint.
     pub fn endpoint(&self) -> Option<Arc<dyn TokenEndpoint>> {
         self.endpoint.clone()
+    }
+
+    /// Changes with every sign-in and sign-out (also when an expired sign-in is removed), never with a refresh: the
+    /// uploader compares it to park uploads that started under another sign-in. A new sign-in moves it before the
+    /// new credential is written.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Write the refresh credential (chunked when longer than [`CHUNK_UTF16_UNITS`]). The marker is written
@@ -296,6 +304,7 @@ impl TokenStore {
     /// Keep the result of a code exchange (a new sign-in: refreshes still on the network are discarded).
     pub fn store_grant(&self, grant: &TokenGrant) -> Result<(), CredentialError> {
         let _writes = lock(&self.writes);
+        // Before the write: an upload that reads the new credential must already see the new generation.
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.write_grant(grant)
     }
@@ -592,5 +601,30 @@ mod tests {
         unconfigured.save_refresh_token("kept").unwrap();
         assert_eq!(unconfigured.access_token().unwrap(), None, "no endpoint, no refresh");
         assert!(unconfigured.is_signed_in());
+    }
+
+    #[test]
+    fn the_generation_follows_sign_in_and_sign_out_but_not_refresh() {
+        let endpoint = Arc::new(FakeEndpoint { calls: AtomicUsize::new(0), refuse: false });
+        let (store, _memory) = store_with(Some(endpoint));
+        store.save_refresh_token("r0").unwrap();
+        let start = store.generation();
+        assert_eq!(store.access_token().unwrap().as_deref(), Some("access-1"));
+        assert_eq!(store.generation(), start, "a refresh keeps the account");
+
+        let grant = TokenGrant { access_token: "a2".into(), refresh_token: Some("r2".into()), expires_in: Duration::from_secs(300) };
+        store.store_grant(&grant).unwrap();
+        let signed_in = store.generation();
+        assert_ne!(signed_in, start, "a sign-in moves it");
+        assert_eq!(store.access_token().unwrap().as_deref(), Some("a2"));
+        store.clear().unwrap();
+        assert_ne!(store.generation(), signed_in, "a sign-out moves it");
+
+        let refusing = Arc::new(FakeEndpoint { calls: AtomicUsize::new(0), refuse: true });
+        let (expired, _memory) = store_with(Some(refusing));
+        expired.save_refresh_token("revoked").unwrap();
+        let before = expired.generation();
+        assert_eq!(expired.access_token().unwrap(), None);
+        assert_ne!(expired.generation(), before, "removing an expired sign-in moves it");
     }
 }

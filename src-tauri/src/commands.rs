@@ -262,16 +262,23 @@ pub async fn login(app: AppHandle, state: State<'_, Shared>) -> Result<(), IpcEr
 #[tauri::command]
 pub async fn logout(state: State<'_, Shared>) -> Result<Account, IpcError> {
     let state = state.inner().clone();
-    blocking(move || {
-        state.auth.cancel();
-        state.tokens.clear().map_err(|e| storage(e.to_string()))?;
-        account::clear(&state);
-        let snapshot = account::snapshot(&state);
-        state.events.emit(AppEvent::Account(snapshot.clone()));
-        tracing::info!("signed out");
-        Ok(snapshot)
-    })
-    .await
+    blocking(move || sign_out(&state)).await
+}
+
+/// Sign out: every upload still waiting is parked (nothing more is sent for it, decision D47), then the stored
+/// sign-in is removed. The park request goes first, so an upload in flight stops with the sign-out message once the
+/// removal moves the account generation.
+pub fn sign_out(state: &AppState) -> Result<Account, IpcError> {
+    state.auth.cancel();
+    if let Ok(services) = state.services() {
+        services.uploads.park_all(crate::services::SIGNED_OUT_MESSAGE);
+    }
+    state.tokens.clear().map_err(|e| storage(e.to_string()))?;
+    account::clear(state);
+    let snapshot = account::snapshot(state);
+    state.events.emit(AppEvent::Account(snapshot.clone()));
+    tracing::info!("signed out");
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -377,4 +384,31 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         export_diagnostics,
         quit_app
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::Harness;
+
+    #[test]
+    fn sign_out_parks_the_waiting_uploads_and_removes_the_sign_in() {
+        let harness = Harness::with_engine();
+        harness.state.tokens.save_refresh_token("refresh-value").expect("signed in");
+        let before = harness.state.tokens.generation();
+        assert!(sign_out(&harness.state).is_ok());
+        assert!(!harness.state.tokens.is_signed_in());
+        assert_ne!(harness.state.tokens.generation(), before, "the uploader sees the account change");
+        let park = format!("park_all {}", crate::services::SIGNED_OUT_MESSAGE);
+        assert!(harness.calls().contains(&park), "calls: {:?}", harness.calls());
+    }
+
+    #[test]
+    fn sign_out_works_without_the_engine() {
+        let harness = Harness::without_engine();
+        harness.state.tokens.save_refresh_token("refresh-value").expect("signed in");
+        assert!(sign_out(&harness.state).is_ok());
+        assert!(!harness.state.tokens.is_signed_in());
+        assert!(harness.calls().iter().all(|c| !c.starts_with("park_all")), "calls: {:?}", harness.calls());
+    }
 }
