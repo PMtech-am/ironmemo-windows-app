@@ -173,7 +173,8 @@ function MicSelect({ value }: { value: string }) {
   const device = value === '' ? microphones.find((x) => x.isDefault) : microphones.find((x) => x.deviceId === value);
   const builtin = microphones.find((x) => x.isBuiltin && !x.isBluetooth);
   const keptKey = value || 'default';
-  const showBt = device?.isBluetooth === true && m.btKept !== keptKey;
+  // The HFP warning is for a headset in hands-free mode; Bluetooth LE Audio keeps the headphones' quality (D77).
+  const showBt = device?.isHandsFree === true && m.btKept !== keptKey;
   const banner = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (showBt) banner.current?.scrollIntoView({ block: 'nearest' });

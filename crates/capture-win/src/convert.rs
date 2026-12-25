@@ -195,11 +195,12 @@ const SOFT_KNEE: f32 = 0.9;
 
 /// Keep a folded sample within [-1, 1] (D54): unchanged up to [`SOFT_KNEE`], above it a tanh curve with slope 1 at
 /// the knee that approaches 1.0. A sound present in several channels (a voice in FL, FC and FR) adds up past full
-/// scale, which `AudioBlock` does not allow and a decoder with integer output would clip hard. NaN passes through
-/// (the engine turns it into silence).
+/// scale, which `AudioBlock` does not allow and a decoder with integer output would clip hard. A value that is not
+/// finite passes through, NaN as well as an infinity (D80): the engine turns both into silence, where bending an
+/// infinity to full scale would make it a click.
 fn soft_limit(x: f32) -> f32 {
     let a = x.abs();
-    if a <= SOFT_KNEE || a.is_nan() {
+    if a <= SOFT_KNEE || !a.is_finite() {
         return x;
     }
     let room = 1.0 - SOFT_KNEE;
@@ -379,5 +380,15 @@ mod tests {
         let curve: Vec<f32> = (0..400).map(|i| soft_limit(i as f32 * 0.01)).collect();
         assert!(curve.windows(2).all(|w| w[1] >= w[0]));
         assert!(soft_limit(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn a_sum_that_is_not_finite_passes_through_for_the_engine_to_silence() {
+        // D80: an infinity is passed on like NaN instead of becoming a full-scale sample.
+        assert_eq!(soft_limit(f32::INFINITY), f32::INFINITY);
+        assert_eq!(soft_limit(f32::NEG_INFINITY), f32::NEG_INFINITY);
+        let mut out = Vec::new();
+        downmix_to_stereo(&[f32::NEG_INFINITY, f32::NEG_INFINITY], &[(1.0, 0.5), (1.0, 0.5)], &mut out);
+        assert_eq!(out, [f32::NEG_INFINITY, f32::NEG_INFINITY]);
     }
 }

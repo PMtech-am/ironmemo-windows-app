@@ -75,10 +75,10 @@ pub(crate) enum MixerMsg {
     Retrying { role: Role, gen: u32, reason: String, at_ns: u64, warn: bool },
     /// The source has delivered nothing for a while although it is being read (silent device).
     Idle { role: Role, gen: u32 },
-    /// The microphone of generation `gen` now records a Bluetooth headset although no Bluetooth microphone was
-    /// accepted in this recording (it follows the system default, which Windows moved to a headset): raise
-    /// `bluetoothMic` (D66).
-    BluetoothMic { gen: u32, at_ns: u64 },
+    /// A new stream of the microphone of generation `gen` records a Bluetooth headset in hands-free mode (`active`:
+    /// raise `bluetoothMic`; it follows the system default, which Windows moved to a headset, or a Bluetooth stand-in
+    /// was allowed) or, while the warning is up, another microphone (clear it) (D66, D77).
+    BluetoothMic { gen: u32, at_ns: u64, active: bool },
     /// The source thread stopped on request.
     Ended { role: Role, gen: u32 },
     /// An API command stamped with the platform clock.
@@ -326,15 +326,17 @@ impl Engine {
         self.session.as_mut().ok_or_else(|| PipelineError::InvalidState("no recording is running".into()))
     }
 
-    fn microphone_label(&self, id: Option<&str>) -> (String, bool) {
+    /// Name of the microphone `id` (the default for `None`), whether it is a Bluetooth headset and whether that is in
+    /// hands-free mode (narrowband).
+    fn microphone_label(&self, id: Option<&str>) -> (String, bool, bool) {
         let list = self.platform.list_microphones().unwrap_or_default();
         let found = match id {
             Some(id) => list.iter().find(|m| m.device_id == id),
             None => list.iter().find(|m| m.is_default).or_else(|| list.first()),
         };
         match found {
-            Some(m) => (m.name.clone(), m.is_bluetooth),
-            None => ("Microphone".to_string(), false),
+            Some(m) => (m.name.clone(), m.is_bluetooth, m.is_hands_free),
+            None => ("Microphone".to_string(), false, false),
         }
     }
 
@@ -354,7 +356,7 @@ impl Engine {
 
         let mut remote = self.platform.open(&request.source)?;
         let remote_rate = remote.format().sample_rate;
-        let (mic_name, mic_bluetooth) = self.microphone_label(request.microphone_id.as_deref());
+        let (mic_name, mic_bluetooth, mic_hands_free) = self.microphone_label(request.microphone_id.as_deref());
         let mic_spec = SourceSpec::Microphone { device_id: request.microphone_id.clone(), label: mic_name.clone() };
         // A missing or failing microphone does not stop the recording (a desktop PC without a microphone,
         // a headset that is not plugged in yet, access denied): the remote side is recorded, the warning
@@ -452,12 +454,15 @@ impl Engine {
         let (tx, rx) = mpsc::sync_channel::<MixerMsg>(MIXER_QUEUE);
         let mut spawned: Vec<source::SourceHandle> = Vec::new();
         let threads = (|| -> Result<JoinHandle<()>> {
-            spawned.push(source::spawn(Arc::clone(&self.platform), remote, Role::Remote, 0, tx.clone(), false)?);
-            // A Bluetooth microphone may stand in later only if the recording starts on one (D66).
+            spawned.push(source::spawn(Arc::clone(&self.platform), remote, Role::Remote, 0, tx.clone(), source::Bluetooth::default())?);
+            // A Bluetooth microphone may stand in later only if the recording starts on one (D66); the hands-free
+            // warning is raised below when the microphone starts in that mode (D77).
             if let Some(m) = mic {
-                spawned.push(source::spawn(Arc::clone(&self.platform), m, Role::Mic, 0, tx.clone(), mic_bluetooth)?);
+                let bluetooth = source::Bluetooth { accepted: mic_bluetooth, warned: mic_hands_free };
+                spawned.push(source::spawn(Arc::clone(&self.platform), m, Role::Mic, 0, tx.clone(), bluetooth)?);
             } else if mic_lost {
-                spawned.push(source::spawn_waiting(Arc::clone(&self.platform), mic_spec.clone(), Role::Mic, 0, tx.clone(), mic_bluetooth)?);
+                let bluetooth = source::Bluetooth { accepted: mic_bluetooth, warned: false };
+                spawned.push(source::spawn_waiting(Arc::clone(&self.platform), mic_spec.clone(), Role::Mic, 0, tx.clone(), bluetooth)?);
             }
             let enc = encoder::spawn(encoder::EncoderSetup {
                 outbox: Arc::clone(&self.outbox),
@@ -519,8 +524,12 @@ impl Engine {
                 "The microphone could not be opened ({problem}); the remote side is recorded and the microphone joins when it is available."
             );
             self.reporter.raise(WarningCode::MicrophoneLost, &message, 0);
-        } else if request.record_microphone && mic_bluetooth {
-            self.reporter.raise(WarningCode::BluetoothMic, "A Bluetooth headset microphone is in use (narrowband audio).", 0);
+        } else if request.record_microphone && mic_hands_free {
+            self.reporter.raise(
+                WarningCode::BluetoothMic,
+                "A Bluetooth headset microphone in hands-free mode is in use (narrowband audio).",
+                0,
+            );
         }
         self.reporter.emit(AppEvent::RecordingsChanged);
         tracing::info!(recording = %id, "recording started");
@@ -571,7 +580,7 @@ impl Recorder for Engine {
         let rate = new.format().sample_rate;
         new.start()?;
         let gen = session.remote_gen + 1;
-        let handle = source::spawn(Arc::clone(&platform), new, Role::Remote, gen, session.tx.clone(), false)?;
+        let handle = source::spawn(Arc::clone(&platform), new, Role::Remote, gen, session.tx.clone(), source::Bluetooth::default())?;
         let at_ns = platform.now_ns();
         let cmd = Command::SwitchRemote { gen, label: source.label().to_string(), rate, handle };
         session.send(MixerMsg::Command { at_ns, cmd })?;

@@ -133,6 +133,8 @@ const MICROPHONES: MicrophoneInfo[] = [
   { deviceId: 'mic-realtek', name: 'Микрофон (Realtek Audio)', isDefault: false, isBuiltin: true, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 2 },
   { deviceId: 'mic-airpods', name: 'Гарнитура AirPods Pro', isDefault: true, isBuiltin: false, isBluetooth: true, isHandsFree: true, sampleRate: 16000, channels: 1 },
   { deviceId: 'mic-usb', name: 'USB-микрофон', isDefault: false, isBuiltin: false, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 1 },
+  // Bluetooth LE Audio: Bluetooth, not hands-free (no HFP warning, D77).
+  { deviceId: 'mic-le-audio', name: 'Наушники LE Audio', isDefault: false, isBuiltin: false, isBluetooth: true, isHandsFree: false, sampleRate: 32000, channels: 1 },
 ];
 
 function rec(id: string, title: string, createdAtMs: number, durationMs: number, sourceLabel: string, state: RecordingInfo['state'], extra: Partial<RecordingInfo> = {}): RecordingInfo {

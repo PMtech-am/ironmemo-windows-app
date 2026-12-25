@@ -10,10 +10,16 @@
 //! products cause when their microphone protection starts) it is retried like a device, without the
 //! device-lost warning (D61).
 //!
-//! A Bluetooth headset microphone never stands in for the requested microphone unless the recording started on a
-//! Bluetooth microphone (the person saw the hands-free warning then): opening it would switch the headset to
-//! hands-free mode in the middle of the call (docs/03; D66). A microphone that follows the system default onto a
-//! Bluetooth headset is told to the mixer once ([`MixerMsg::BluetoothMic`]).
+//! A Bluetooth headset microphone never stands in for the requested microphone unless a Bluetooth microphone is in use
+//! in this recording already: opening it would switch the headset to hands-free mode in the middle of the call
+//! (docs/03; D66). The default microphone that stands in is looked up first and opened by its id, so the device
+//! checked is the device opened; when the microphones cannot be listed, nothing stands in (D77). The hands-free
+//! warning follows the microphone stream ([`MixerMsg::BluetoothMic`], D77): raised when a new stream records a
+//! Bluetooth headset in hands-free mode (narrowband; Bluetooth LE Audio is not), cleared when it records another
+//! microphone again.
+//!
+//! The requested device is tried on a helper thread while a stand-in records (D76): an activation can take seconds,
+//! and the stand-in must keep being read meanwhile.
 //!
 //! A replacement stream counts as recovered only once it delivers audio: `Reopened` goes out with its
 //! first block, and a replacement that fails before delivering anything is not reopened in a tight loop
@@ -21,7 +27,7 @@
 //! retry state ([`spawn_waiting`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -93,6 +99,15 @@ impl SourceHandle {
     }
 }
 
+/// What a microphone thread starts with about Bluetooth (D66, D77); all false for the remote side.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Bluetooth {
+    /// A Bluetooth microphone is in use in this recording already, so one may stand in.
+    pub accepted: bool,
+    /// The hands-free warning is up for this microphone (raised when the recording started).
+    pub warned: bool,
+}
+
 /// Spawn the capture thread for a started `source`.
 pub(crate) fn spawn(
     platform: Arc<dyn AudioPlatform>,
@@ -100,10 +115,10 @@ pub(crate) fn spawn(
     role: Role,
     gen: u32,
     tx: SyncSender<MixerMsg>,
-    bluetooth_ok: bool,
+    bluetooth: Bluetooth,
 ) -> Result<SourceHandle> {
     let spec = source.spec().clone();
-    start_thread(platform, spec, Some(source), role, gen, tx, bluetooth_ok)
+    start_thread(platform, spec, Some(source), role, gen, tx, bluetooth)
 }
 
 /// Spawn a capture thread for `spec`, which could not be opened yet: it retries every [`RETRY_EVERY`] and
@@ -114,9 +129,9 @@ pub(crate) fn spawn_waiting(
     role: Role,
     gen: u32,
     tx: SyncSender<MixerMsg>,
-    bluetooth_ok: bool,
+    bluetooth: Bluetooth,
 ) -> Result<SourceHandle> {
-    start_thread(platform, spec, None, role, gen, tx, bluetooth_ok)
+    start_thread(platform, spec, None, role, gen, tx, bluetooth)
 }
 
 fn start_thread(
@@ -126,7 +141,7 @@ fn start_thread(
     role: Role,
     gen: u32,
     tx: SyncSender<MixerMsg>,
-    bluetooth_ok: bool,
+    bluetooth: Bluetooth,
 ) -> Result<SourceHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
@@ -149,10 +164,12 @@ fn start_thread(
             exclusive_reported: false,
             audio_side: false,
             stand_in: false,
-            bluetooth_ok,
+            bluetooth_ok: bluetooth.accepted,
+            headset: bluetooth.warned,
             return_wait: RETURN_FIRST_TRY,
             pending: None,
             trial: None,
+            trial_open: None,
         };
         worker.run(source);
     })?;
@@ -229,15 +246,19 @@ struct Worker {
     audio_side: bool,
     /// The running stream is the default device standing in for the requested one (D59).
     stand_in: bool,
-    /// A Bluetooth microphone may be recorded without a new warning: the recording started on one (the person saw the
-    /// hands-free warning), or the mixer was told once already (D66). Until then a Bluetooth default never stands in.
+    /// A Bluetooth microphone is in use in this recording already (the recording started on one, or a stream of this
+    /// thread recorded one, D66). Until then a Bluetooth default never stands in.
     bluetooth_ok: bool,
+    /// The hands-free warning is up for this microphone (D77): raised at the start or by this thread.
+    headset: bool,
     /// Audio or wall time to the next try of the requested device while a stand-in runs.
     return_wait: Duration,
     /// First block of the requested device after a return, forwarded before anything else is read.
     pending: Option<AudioBlock>,
     /// The requested device on trial while the stand-in keeps recording, and when the trial started.
     trial: Option<(Box<dyn CaptureSource>, Instant)>,
+    /// The requested device being opened on a helper thread for a trial (D76).
+    trial_open: Option<Receiver<Result<Box<dyn CaptureSource>>>>,
 }
 
 impl Worker {
@@ -415,19 +436,36 @@ impl Worker {
     /// [`Self::return_wait`] of audio or wall time has passed, read the trial without blocking the stand-in, and
     /// return it as soon as it delivers. A trial that fails or stays silent for [`RETURN_FIRST_BLOCK`] is closed and
     /// the wait doubles (up to [`RETURN_MAX_WAIT`]), so a device that cannot work is not hammered and a working
-    /// stand-in is never given up for it.
+    /// stand-in is never given up for it. The device is opened on a helper thread ([`Self::open_for_trial`], D76).
     fn trial_step(&mut self, audio: &mut Duration, since: &mut Instant) -> Option<Exit> {
+        if let Some(opening) = &self.trial_open {
+            let opened = match opening.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Ok(opened) => opened,
+                Err(TryRecvError::Disconnected) => Err(PipelineError::SourceUnavailable("the trial open ended without an answer".into())),
+            };
+            self.trial_open = None;
+            match opened {
+                Ok(source) => self.trial = Some((source, Instant::now())),
+                Err(e) => {
+                    tracing::debug!(role = ?self.role, error = %e, "the requested device is still unavailable");
+                    self.return_wait = (self.return_wait * 2).min(RETURN_MAX_WAIT);
+                    *audio = Duration::ZERO;
+                    *since = Instant::now();
+                }
+            }
+            return None;
+        }
         let Some((trial, started)) = self.trial.as_mut() else {
             if *audio < self.return_wait && since.elapsed() < self.return_wait {
                 return None;
             }
             *audio = Duration::ZERO;
             *since = Instant::now();
-            let spec = self.spec.clone();
-            match self.open(&spec) {
-                Ok(source) => self.trial = Some((source, Instant::now())),
+            match self.open_for_trial() {
+                Ok(opening) => self.trial_open = Some(opening),
                 Err(e) => {
-                    tracing::debug!(role = ?self.role, error = %e, "the requested device is still unavailable");
+                    tracing::warn!(role = ?self.role, error = %e, "no thread for a trial of the requested device");
                     self.return_wait = (self.return_wait * 2).min(RETURN_MAX_WAIT);
                 }
             }
@@ -453,13 +491,35 @@ impl Worker {
         }
     }
 
-    /// Close a trial of the requested device, if one is open.
+    /// Close a trial of the requested device, if one is open; an open still running on its helper thread is left to
+    /// it (the helper stops the device once nobody waits for it).
     fn end_trial(&mut self) {
+        self.trial_open = None;
         if let Some((mut source, _)) = self.trial.take() {
             if let Err(e) = source.stop() {
                 tracing::debug!(role = ?self.role, error = %e, "stop of the device on trial failed");
             }
         }
+    }
+
+    /// Open and start the requested device on a helper thread (D76): an activation can take seconds (the Windows
+    /// platform waits up to 10 s for one) and the stand-in must keep being read meanwhile. A trial tells the mixer
+    /// nothing (no exclusive-mode hint while the stand-in records) and leaves [`Self::audio_side`] alone. When the
+    /// answer comes after the trial was given up (a stop, a loss of the stand-in), the helper stops the device itself.
+    fn open_for_trial(&self) -> std::io::Result<Receiver<Result<Box<dyn CaptureSource>>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let platform = Arc::clone(&self.platform);
+        let spec = self.spec.clone();
+        let role = self.role;
+        std::thread::Builder::new().name(format!("im-trial-{}", self.gen)).spawn(move || {
+            let opened = platform.open(&spec).and_then(|mut s| s.start().map(|()| s));
+            if let Err(mpsc::SendError(Ok(mut source))) = tx.send(opened) {
+                if let Err(e) = source.stop() {
+                    tracing::debug!(role = ?role, error = %e, "stop of a device opened for an abandoned trial failed");
+                }
+            }
+        })?;
+        Ok(rx)
     }
 
     /// Open and start `spec`; an exclusive-mode refusal is reported to the mixer ([`Self::note_failure`]), and the
@@ -480,15 +540,14 @@ impl Worker {
     fn reopen(&mut self) -> Reopen {
         let mut last_error = String::from("device unavailable");
         for (round, candidate) in candidates(&self.spec).iter().enumerate() {
-            if round > 0 && self.bluetooth_stand_in_refused() {
-                continue;
-            }
+            let spec = if round == 0 { Some(candidate.clone()) } else { self.stand_in_spec(candidate) };
+            let Some(spec) = spec else { continue };
             let delays: &[u64] = if round == 0 { &REOPEN_BACKOFF_MS } else { &REOPEN_BACKOFF_MS[..1] };
             for &delay in delays {
                 if !self.wait(Duration::from_millis(delay)) {
                     return Reopen::Stopped;
                 }
-                match self.open(candidate) {
+                match self.open(&spec) {
                     Ok(source) => {
                         tracing::info!(role = ?self.role, stand_in = round > 0, "capture source reopened");
                         self.begin_stand_in(round > 0);
@@ -535,10 +594,9 @@ impl Worker {
                 return Reopen::Stopped;
             }
             for (index, candidate) in list.iter().enumerate() {
-                if index > 0 && self.bluetooth_stand_in_refused() {
-                    continue;
-                }
-                match self.open(candidate) {
+                let spec = if index == 0 { Some(candidate.clone()) } else { self.stand_in_spec(candidate) };
+                let Some(spec) = spec else { continue };
+                match self.open(&spec) {
                     Ok(source) => {
                         tracing::info!(role = ?self.role, stand_in = index > 0, "capture device is available again");
                         self.begin_stand_in(index > 0);
@@ -555,38 +613,60 @@ impl Worker {
         }
     }
 
-    /// The default microphone would stand in for the requested one, but it is a Bluetooth headset and no Bluetooth
-    /// microphone was accepted in this recording: opening it would switch the headset to hands-free mode in the middle
-    /// of the call (docs/03: a Bluetooth headset microphone is never picked automatically; D66). The requested
-    /// microphone keeps being retried and the channel stays marked lost meanwhile.
-    fn bluetooth_stand_in_refused(&self) -> bool {
-        if !matches!(self.role, Role::Mic) || self.bluetooth_ok {
-            return false;
+    /// What a stand-in opens for `candidate` (the default device of the requested kind), `None` when nothing may stand
+    /// in (D77). The default microphone is looked up and opened by its id, so the device checked is the device opened
+    /// even when Windows moves the default in between. A Bluetooth headset does not stand in unless a Bluetooth
+    /// microphone is in use in this recording already: opening it would switch the headset to hands-free mode in the
+    /// middle of the call (docs/03: a Bluetooth headset microphone is never picked automatically; D66). When the
+    /// microphones cannot be listed or none is the default, nothing stands in unless a Bluetooth microphone is accepted
+    /// anyway (fail closed). The requested microphone keeps being retried and the channel stays marked lost meanwhile.
+    fn stand_in_spec(&self, candidate: &SourceSpec) -> Option<SourceSpec> {
+        let SourceSpec::Microphone { device_id: None, label } = candidate else {
+            return Some(candidate.clone());
+        };
+        if !matches!(self.role, Role::Mic) {
+            return Some(candidate.clone());
         }
-        let refused = self.platform.list_microphones().is_ok_and(|list| list.iter().any(|m| m.is_default && m.is_bluetooth));
-        if refused {
-            tracing::debug!("the default microphone is a Bluetooth headset; it does not stand in for the requested one");
+        let default = match self.platform.list_microphones() {
+            Ok(list) => list.into_iter().find(|m| m.is_default),
+            Err(e) => {
+                tracing::debug!(error = %e, "the microphones cannot be listed; no default checked for a stand-in");
+                None
+            }
+        };
+        match default {
+            Some(m) if m.is_bluetooth && !self.bluetooth_ok => {
+                tracing::debug!("the default microphone is a Bluetooth headset; it does not stand in for the requested one");
+                None
+            }
+            Some(m) => Some(SourceSpec::Microphone { device_id: Some(m.device_id), label: label.clone() }),
+            None if self.bluetooth_ok => Some(candidate.clone()),
+            None => None,
         }
-        refused
     }
 
-    /// The microphone stream that just delivered its first block records a Bluetooth headset although no Bluetooth
-    /// microphone was accepted in this recording (it follows the system default and Windows moved that to a headset):
-    /// tell the mixer once, so the person sees the hands-free warning (D66). `false` when the mixer is gone.
+    /// The microphone stream that just delivered its first block, compared with the hands-free warning (D66, D77): a
+    /// Bluetooth headset in hands-free mode raises it (the stream follows the system default and Windows moved that
+    /// to a headset, or a Bluetooth stand-in was allowed), any other microphone clears it. A Bluetooth microphone of
+    /// either kind counts as in use from now on. Nothing changes when the microphones cannot be listed. `false` when
+    /// the mixer is gone.
     fn note_bluetooth(&mut self, spec: &SourceSpec, at_ns: u64) -> bool {
-        if !matches!(self.role, Role::Mic) || self.bluetooth_ok {
+        if !matches!(self.role, Role::Mic) {
             return true;
         }
         let SourceSpec::Microphone { device_id, .. } = spec else { return true };
-        let bluetooth = self
-            .platform
-            .list_microphones()
-            .is_ok_and(|list| list.iter().any(|m| m.is_bluetooth && device_id.as_deref().map_or(m.is_default, |id| m.device_id == id)));
-        if !bluetooth {
+        let Ok(list) = self.platform.list_microphones() else { return true };
+        let Some(mic) = list.iter().find(|m| device_id.as_deref().map_or(m.is_default, |id| m.device_id == id)) else {
+            return true;
+        };
+        if mic.is_bluetooth {
+            self.bluetooth_ok = true;
+        }
+        if mic.is_hands_free == self.headset {
             return true;
         }
-        self.bluetooth_ok = true;
-        self.send(MixerMsg::BluetoothMic { gen: self.gen, at_ns })
+        self.headset = mic.is_hands_free;
+        self.send(MixerMsg::BluetoothMic { gen: self.gen, at_ns, active: mic.is_hands_free })
     }
 
     /// The stream just opened is the default device standing in for the requested one (`true`), or the requested
@@ -615,6 +695,85 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impls::synthetic::{Signal, SourceScript, SyntheticPlatform};
+
+    fn sine() -> Signal {
+        Signal::Sine { freq_hz: 440.0, amplitude: 0.5 }
+    }
+
+    /// A microphone thread on which the default device stands in for `usb-headset`.
+    fn standing_in(platform: SyntheticPlatform, tx: SyncSender<MixerMsg>) -> Worker {
+        Worker {
+            platform: Arc::new(platform),
+            spec: SourceSpec::Microphone { device_id: Some("usb-headset".into()), label: "Headset".into() },
+            role: Role::Mic,
+            gen: 0,
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            last_end_ns: None,
+            recovering: false,
+            retrying: false,
+            exclusive_reported: false,
+            audio_side: false,
+            stand_in: true,
+            bluetooth_ok: false,
+            headset: false,
+            return_wait: RETURN_FIRST_TRY,
+            pending: None,
+            trial: None,
+            trial_open: None,
+        }
+    }
+
+    #[test]
+    fn a_slow_trial_open_never_holds_up_the_stand_in() {
+        // D76: the requested microphone takes 2 s to open (the Windows platform waits up to 10 s for an activation).
+        // The open runs on a helper thread: every step returns at once, so the stand-in keeps being read, and the
+        // trial returns the requested microphone once it delivers.
+        let platform = SyntheticPlatform::builder()
+            .unpaced()
+            .microphone(SourceScript::new(sine(), 16_000, 1).slow_chosen_open(Duration::from_secs(2)))
+            .build();
+        let (tx, _rx) = mpsc::sync_channel(64);
+        let mut worker = standing_in(platform, tx);
+        let (mut audio, mut since) = (RETURN_FIRST_TRY, Instant::now());
+        let started = Instant::now();
+        let exit = loop {
+            let step = Instant::now();
+            let exit = worker.trial_step(&mut audio, &mut since);
+            assert!(step.elapsed() < Duration::from_millis(200), "one step took {:?}", step.elapsed());
+            if exit.is_some() {
+                break exit;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "the trial never returned the requested microphone");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(exit, Some(Exit::Return(..))));
+        assert!(started.elapsed() >= Duration::from_secs(2), "back after the slow open: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_trial_refused_for_exclusive_mode_tells_the_mixer_nothing() {
+        // D76: while the default microphone records, another application holding the requested one exclusively is no
+        // news for the person: the trial sends no exclusive-mode hint and leaves the kind of the last failure alone.
+        let platform = SyntheticPlatform::builder()
+            .unpaced()
+            .microphone(SourceScript::new(sine(), 16_000, 1).exclusive_between(Duration::ZERO, Duration::from_secs(3_600)))
+            .build();
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut worker = standing_in(platform, tx);
+        worker.audio_side = true;
+        let (mut audio, mut since) = (RETURN_FIRST_TRY, Instant::now());
+        let started = Instant::now();
+        while worker.return_wait == RETURN_FIRST_TRY {
+            assert!(worker.trial_step(&mut audio, &mut since).is_none());
+            assert!(started.elapsed() < Duration::from_secs(10), "the trial never failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rx.try_iter().all(|m| !matches!(m, MixerMsg::Health { health: SourceHealth::ExclusiveMode, .. })), "a hint was sent");
+        assert!(!worker.exclusive_reported);
+        assert!(worker.audio_side, "the kind of the stand-in's own loss is kept");
+    }
 
     #[test]
     fn only_audio_side_failures_keep_an_application_capture_alive() {

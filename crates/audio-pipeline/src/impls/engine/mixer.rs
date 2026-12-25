@@ -745,14 +745,18 @@ impl Mixer {
                     track.idle = true;
                 }
             }
-            MixerMsg::BluetoothMic { gen, at_ns } => {
+            MixerMsg::BluetoothMic { gen, at_ns, active } => {
                 if self.is_current(Role::Mic, gen) {
                     let at = samples_to_ms(self.recorded_at_ns(at_ns));
-                    self.reporter.raise(
-                        WarningCode::BluetoothMic,
-                        "The microphone now records a Bluetooth headset (narrowband audio): Windows made it the default microphone.",
-                        at,
-                    );
+                    if active {
+                        self.reporter.raise(
+                            WarningCode::BluetoothMic,
+                            "The microphone now records a Bluetooth headset in hands-free mode (narrowband audio).",
+                            at,
+                        );
+                    } else {
+                        self.reporter.clear(WarningCode::BluetoothMic, at);
+                    }
                 }
             }
             MixerMsg::Reopened { role, gen, at_ns } => {

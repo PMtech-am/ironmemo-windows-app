@@ -77,6 +77,9 @@ pub(crate) struct HighQos {
 
 impl HighQos {
     pub(crate) fn enter() -> Result<Self> {
+        // Where the state cannot be read (a Windows without GetProcessInformation for this class), nobody in the
+        // process has set it: this module is its only SetProcessInformation(ProcessPowerThrottling) caller, so the
+        // state found is "managed by the system" (D81).
         let previous = power_throttling().unwrap_or(PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: 0,
@@ -115,6 +118,11 @@ fn set_power_throttling(control: u32, state: u32) -> Result<()> {
 
 /// The power-throttling state of the current process.
 pub(crate) fn power_throttling() -> Result<PROCESS_POWER_THROTTLING_STATE> {
+    read_power_throttling()
+        .map_err(|e| PipelineError::Io(io::Error::other(format!("GetProcessInformation(ProcessPowerThrottling) failed: {e}"))))
+}
+
+fn read_power_throttling() -> windows::core::Result<PROCESS_POWER_THROTTLING_STATE> {
     let mut value = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
     // SAFETY: the out pointer refers to a local PROCESS_POWER_THROTTLING_STATE of exactly the size passed; the pseudo
     // handle of the current process needs no closing.
@@ -125,8 +133,7 @@ pub(crate) fn power_throttling() -> Result<PROCESS_POWER_THROTTLING_STATE> {
             std::ptr::from_mut(&mut value).cast(),
             size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         )
-    }
-    .map_err(|e| PipelineError::Io(io::Error::other(format!("GetProcessInformation(ProcessPowerThrottling) failed: {e}"))))?;
+    }?;
     Ok(value)
 }
 
@@ -172,10 +179,24 @@ mod tests {
         drop(request);
     }
 
+    /// The state, or `None` where this Windows cannot read it: GetProcessInformation answers an information class it
+    /// does not know with ERROR_INVALID_PARAMETER, and then there is nothing to compare (D81). Any other failure fails
+    /// the test.
+    fn readable_state() -> Option<PROCESS_POWER_THROTTLING_STATE> {
+        match read_power_throttling() {
+            Ok(state) => Some(state),
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => {
+                eprintln!("skipped: this Windows cannot read the process power throttling ({e})");
+                None
+            }
+            Err(e) => panic!("reading the process power throttling failed: {e}"),
+        }
+    }
+
     #[test]
     fn recording_marks_the_process_high_qos_and_restores_the_previous_state() {
         let _serial = QOS_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = power_throttling().expect("read the state");
+        let Some(before) = readable_state() else { return };
         {
             let _qos = HighQos::enter().expect("high QoS");
             let during = power_throttling().expect("read the state");
@@ -191,7 +212,7 @@ mod tests {
     fn high_qos_changes_only_the_execution_speed() {
         use windows::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER;
         let _serial = QOS_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let original = power_throttling().expect("read the state");
+        let Some(original) = readable_state() else { return };
         let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
         // An efficiency mode chosen before the recording: both kinds of throttling on.
         set_power_throttling(TIMER | speed, TIMER | speed).expect("efficiency mode");

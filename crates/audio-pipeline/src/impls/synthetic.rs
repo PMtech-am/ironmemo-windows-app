@@ -41,9 +41,14 @@ fn ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// A microphone or an output device chosen by id (not the default device).
-fn explicit_device(spec: &SourceSpec) -> bool {
-    matches!(spec, SourceSpec::Microphone { device_id: Some(_), .. } | SourceSpec::SystemOutput { device_id: Some(_), .. })
+/// A microphone or an output device chosen by id, other than the scripted default microphone: a stand-in opens the
+/// default by its id (D77) and must not count as the chosen device.
+fn chosen_device(spec: &SourceSpec) -> bool {
+    match spec {
+        SourceSpec::Microphone { device_id: Some(id), .. } => id != SYNTHETIC_MIC_ID,
+        SourceSpec::SystemOutput { device_id: Some(_), .. } => true,
+        _ => false,
+    }
 }
 
 /// How blocks are paced.
@@ -229,9 +234,11 @@ pub struct SourceScript {
     /// between; the reopened device delivers from the second time.
     pub exclusive: Option<(Duration, Duration)>,
     /// The device chosen by id fails at the first time (a stream opened with an explicit device id: `read` fails
-    /// once, like a loss) and `open` with an explicit id fails until the second time; the default device (no id)
-    /// keeps working and delivers from the first time on.
+    /// once, like a loss) and `open` with an explicit id fails until the second time; the default device (no id, or
+    /// [`SYNTHETIC_MIC_ID`]) keeps working and delivers from the first time on.
     pub chosen_device_gone: Option<(Duration, Duration)>,
+    /// `open` of the device chosen by id takes this long in wall time, like a slow activation (D76).
+    pub slow_chosen_open: Option<Duration>,
     /// The audio service restarts in `[from, until)`: `read` fails once with [`PipelineError::DeviceInvalidated`]
     /// (like a loss) and `open` fails with it in between, unless [`Self::unavailable`] already refuses the open (a
     /// process that is gone); the reopened source delivers from the second time.
@@ -255,8 +262,15 @@ impl SourceScript {
             channel_gains: Vec::new(),
             exclusive: None,
             chosen_device_gone: None,
+            slow_chosen_open: None,
             service_down: None,
         }
+    }
+
+    /// Opening the device chosen by id takes `d` of wall time (D76).
+    pub fn slow_chosen_open(mut self, d: Duration) -> Self {
+        self.slow_chosen_open = Some(d);
+        self
     }
 
     /// The audio service restarts in `[from, until)`.
@@ -344,8 +358,11 @@ struct Inner {
     created: Instant,
     scripts: HashMap<SourceKind, SourceScript>,
     microphones: Vec<MicrophoneInfo>,
-    /// The listed default microphone is a Bluetooth headset from this virtual time on.
-    mic_bluetooth_from: Option<Duration>,
+    /// The listed default microphone is a Bluetooth headset from this virtual time on (`true`: in hands-free mode,
+    /// `false`: LE Audio).
+    mic_bluetooth_from: Option<(Duration, bool)>,
+    /// `list_microphones` fails.
+    list_fails: bool,
     apps: Vec<AppSource>,
     disk: Vec<(Duration, u64)>,
     state: Mutex<ClockState>,
@@ -377,7 +394,9 @@ pub struct SyntheticPlatformBuilder {
     gated: bool,
     scripts: HashMap<SourceKind, SourceScript>,
     disk: Vec<(Duration, u64)>,
-    mic_bluetooth_from: Option<Duration>,
+    mic_bluetooth_from: Option<(Duration, bool)>,
+    bluetooth_mic: Option<String>,
+    list_fails: bool,
 }
 
 impl SyntheticPlatformBuilder {
@@ -421,7 +440,27 @@ impl SyntheticPlatformBuilder {
     /// From virtual time `from` on, the listed default microphone is a Bluetooth headset in hands-free mode (Windows
     /// made a headset that connected the default device; `Duration::ZERO`: from the start).
     pub fn default_microphone_bluetooth_from(mut self, from: Duration) -> Self {
-        self.mic_bluetooth_from = Some(from);
+        self.mic_bluetooth_from = Some((from, true));
+        self
+    }
+
+    /// From virtual time `from` on, the listed default microphone is a Bluetooth LE Audio headset (Bluetooth, not
+    /// hands-free: 32 kHz, the headphones keep their quality; D77).
+    pub fn default_microphone_le_audio_from(mut self, from: Duration) -> Self {
+        self.mic_bluetooth_from = Some((from, false));
+        self
+    }
+
+    /// A Bluetooth headset in hands-free mode with device id `id` is listed next to the scripted default microphone
+    /// (not the default); opening it records the microphone script (D77).
+    pub fn bluetooth_microphone(mut self, id: &str) -> Self {
+        self.bluetooth_mic = Some(id.to_string());
+        self
+    }
+
+    /// `list_microphones` fails (D77).
+    pub fn microphone_list_fails(mut self) -> Self {
+        self.list_fails = true;
         self
     }
 
@@ -438,7 +477,7 @@ impl SyntheticPlatformBuilder {
             .scripts
             .get(&SourceKind::Microphone)
             .map(|s| {
-                vec![MicrophoneInfo {
+                let mut list = vec![MicrophoneInfo {
                     device_id: SYNTHETIC_MIC_ID.to_string(),
                     name: "Synthetic Microphone".to_string(),
                     is_default: true,
@@ -447,7 +486,20 @@ impl SyntheticPlatformBuilder {
                     is_hands_free: false,
                     sample_rate: s.sample_rate,
                     channels: s.channels,
-                }]
+                }];
+                if let Some(id) = &self.bluetooth_mic {
+                    list.push(MicrophoneInfo {
+                        device_id: id.clone(),
+                        name: "Synthetic Bluetooth Headset".to_string(),
+                        is_default: false,
+                        is_builtin: false,
+                        is_bluetooth: true,
+                        is_hands_free: true,
+                        sample_rate: s.sample_rate,
+                        channels: s.channels,
+                    });
+                }
+                list
             })
             .unwrap_or_default();
         let apps = if self.scripts.contains_key(&SourceKind::ProcessTree) {
@@ -473,6 +525,7 @@ impl SyntheticPlatformBuilder {
                 scripts: self.scripts,
                 microphones,
                 mic_bluetooth_from: self.mic_bluetooth_from,
+                list_fails: self.list_fails,
                 apps,
                 disk: self.disk,
                 state: Mutex::new(state),
@@ -504,6 +557,8 @@ impl SyntheticPlatform {
             scripts: HashMap::new(),
             disk: Vec::new(),
             mic_bluetooth_from: None,
+            bluetooth_mic: None,
+            list_fails: false,
         }
     }
 
@@ -598,15 +653,18 @@ impl AudioPlatform for SyntheticPlatform {
     }
 
     fn list_microphones(&self) -> Result<Vec<MicrophoneInfo>> {
+        if self.inner.list_fails {
+            return Err(PipelineError::SourceUnavailable("scripted: the microphones cannot be listed".into()));
+        }
         let mut list = self.inner.microphones.clone();
-        if let Some(from) = self.inner.mic_bluetooth_from {
+        if let Some((from, hands_free)) = self.inner.mic_bluetooth_from {
             let now = self.inner.now_virtual(&self.inner.lock());
             if now >= ns(from) {
                 for m in list.iter_mut().filter(|m| m.is_default) {
-                    m.name = "Synthetic Bluetooth Headset".to_string();
+                    m.name = if hands_free { "Synthetic Bluetooth Headset" } else { "Synthetic LE Audio Headset" }.to_string();
                     m.is_builtin = false;
                     m.is_bluetooth = true;
-                    m.is_hands_free = true;
+                    m.is_hands_free = hands_free;
                 }
             }
         }
@@ -621,6 +679,9 @@ impl AudioPlatform for SyntheticPlatform {
             .get(&kind)
             .cloned()
             .ok_or_else(|| PipelineError::SourceUnavailable(format!("no scripted {kind:?} source")))?;
+        if let Some(d) = script.slow_chosen_open.filter(|_| chosen_device(spec)) {
+            std::thread::sleep(d);
+        }
         let mut st = self.inner.lock();
         st.opens.push(spec.clone());
         if let Some(message) = &script.open_error {
@@ -636,7 +697,7 @@ impl AudioPlatform for SyntheticPlatform {
         if script.service_down.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
             return Err(PipelineError::DeviceInvalidated);
         }
-        if explicit_device(spec) && script.chosen_device_gone.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
+        if chosen_device(spec) && script.chosen_device_gone.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
             return Err(PipelineError::SourceUnavailable(format!("scripted chosen {kind:?} device is gone")));
         }
         if script.sample_rate == 0 || script.channels == 0 {
@@ -804,7 +865,7 @@ impl CaptureSource for SyntheticSource {
             }
         }
         if let Some((from, until)) = self.script.chosen_device_gone.map(|(f, u)| (ns(f), ns(u))) {
-            if explicit_device(&self.spec) && (from..until).contains(&start_ns) {
+            if chosen_device(&self.spec) && (from..until).contains(&start_ns) {
                 let mut st = self.inner.lock();
                 if st.loss_fired.insert(self.kind) {
                     st.resume_at.insert(self.kind, from);

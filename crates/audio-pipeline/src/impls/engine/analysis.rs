@@ -73,6 +73,10 @@ const ECHO_RAISE_CHECKS: u32 = 3;
 const ECHO_CLEAR_CHECKS: u32 = 20;
 /// Envelopes flatter than this (standard deviation) carry no timing to correlate.
 const ECHO_FLAT: f64 = 1e-12;
+/// A microphone envelope this far below the remote one (mean RMS, -30 dB) holds no echo worth a warning (D79): the
+/// correlation is blind to level, and a headset's crosstalk or what leaks out of headphones (40-60 dB down) follows
+/// the remote channel as closely as an echo from speakers.
+const ECHO_MIC_FLOOR: f64 = 0.0316;
 
 pub(crate) enum AnaMsg {
     /// One interleaved stereo frame; `samples` frames of it are recorded audio; `mic_live` = the microphone
@@ -448,11 +452,13 @@ impl EchoDetector {
     }
 
     /// One check over the history; `None` when it cannot decide (the microphone muted or not recorded in the
-    /// window, the remote channel without varying sound, a flat microphone envelope). Undecided checks keep the
-    /// runs as they are.
+    /// window, the remote channel without varying sound). Undecided checks keep the runs as they are, except that
+    /// a muted window ends a run of echo checks (D79: the setup may have changed meanwhile, headphones put on). A
+    /// microphone far below the remote channel or in digital silence is a clean check (D79).
     fn check(&mut self) -> Option<EchoCheck> {
         let window = ECHO_MAX_LAG..ECHO_MAX_LAG + ECHO_WINDOW;
         if !self.live.range(window.clone()).all(|&live| live) {
+            self.echo_run = 0;
             return None;
         }
         let r = &*self.env_r.make_contiguous();
@@ -460,11 +466,15 @@ impl EchoDetector {
         if (active as f64) < ECHO_ACTIVE_SHARE * ECHO_WINDOW as f64 {
             return None;
         }
-        let (mean_r, sd_r) = mean_sd(&r[window]);
+        let (mean_r, sd_r) = mean_sd(&r[window.clone()]);
         if sd_r < ECHO_MIN_VARIATION * mean_r {
             return None;
         }
         let l = &*self.env_l.make_contiguous();
+        let (mean_l, sd_l) = mean_sd(&l[window]);
+        if mean_l < ECHO_MIC_FLOOR * mean_r || sd_l <= ECHO_FLAT {
+            return Some(EchoCheck::Clean);
+        }
         let best = correlate(l, r)?;
         self.last = (best.echo, best.lag);
         Some(best.verdict())
@@ -645,5 +655,47 @@ mod tests {
         assert_eq!(run(20, |i| (remote.at(i, 0), remote.at(i, 0), false)), vec![], "muted microphone");
         let tone = |i: usize| 0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / RATE as f64).sin();
         assert_eq!(run(20, |i| (tone(i), tone(i), true)), vec![], "a steady tone has no envelope to match");
+    }
+
+    #[test]
+    fn a_faint_copy_of_the_remote_channel_is_no_echo_but_a_louder_one_is() {
+        // D79: a headset's crosstalk 40 dB down follows the remote channel as closely as an echo (the correlation is
+        // blind to level) and raised the warning for someone wearing headphones; 20 dB down it still counts.
+        let remote = Voice::new(9, 30);
+        let hiss = |i: usize| 0.0001 * noise(10, i as u64);
+        let faint = run(30, |i| (0.01 * remote.at(i, 30 * MS) + hiss(i), remote.at(i, 0), true));
+        assert_eq!(faint, vec![], "crosstalk 40 dB down");
+        let louder = run(30, |i| (0.1 * remote.at(i, 30 * MS) + hiss(i), remote.at(i, 0), true));
+        assert!(matches!(louder.first(), Some(&(t, EchoChange::Raise)) if t <= 10.0), "20 dB down: {louder:?}");
+    }
+
+    #[test]
+    fn a_microphone_gone_silent_clears_the_warning() {
+        // D79: digital silence on the microphone (a hardware mute switch) has a flat envelope, and so has a stream
+        // stuck at a constant value; such a check decided nothing, so the warning stayed up for the rest of the
+        // recording.
+        let remote = Voice::new(11, 60);
+        for stuck in [0.0, 0.05] {
+            let changes = run(60, |i| {
+                let l = if i < 15 * RATE as usize { 0.3 * remote.at(i, 120 * MS) + 0.01 * noise(12, i as u64) } else { stuck };
+                (l, remote.at(i, 0), true)
+            });
+            assert_eq!(changes.len(), 2, "{stuck}: raised, then cleared: {changes:?}");
+            assert_eq!(changes[0].1, EchoChange::Raise);
+            assert_eq!(changes[1].1, EchoChange::Clear);
+            assert!(changes[1].0 <= 45.0, "{stuck}: cleared at {:.1} s", changes[1].0);
+        }
+    }
+
+    #[test]
+    fn muting_ends_a_run_of_echo_checks() {
+        // D79: two echo checks, then 13 s muted. The first live check afterwards continued the old run and raised the
+        // warning at once (26.5 s); now the run starts over and needs three checks again.
+        let remote = Voice::new(13, 40);
+        let changes = run(40, |i| {
+            let muted = (7 * RATE as usize..20 * RATE as usize).contains(&i);
+            (0.3 * remote.at(i, 120 * MS) + 0.01 * noise(14, i as u64), remote.at(i, 0), !muted)
+        });
+        assert!(matches!(changes.first(), Some(&(t, EchoChange::Raise)) if t >= 28.0), "{changes:?}");
     }
 }

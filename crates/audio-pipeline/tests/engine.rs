@@ -10,7 +10,7 @@ use audio_pipeline::impls::export::decode_recording;
 use audio_pipeline::impls::oggopus::{self, OpusHead, OpusTags};
 use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::impls::segment::{tags, SegmentWriter};
-use audio_pipeline::impls::synthetic::{Signal, SourceScript, SyntheticPlatform};
+use audio_pipeline::impls::synthetic::{Signal, SourceScript, SyntheticPlatform, SYNTHETIC_MIC_ID};
 use audio_pipeline::impls::util::samples_to_ms;
 use audio_pipeline::ipc::Phase;
 use audio_pipeline::{
@@ -430,7 +430,8 @@ fn engine_returns_to_the_chosen_microphone_after_the_default_stood_in() {
             _ => None,
         })
         .collect();
-    let stand_in = mics.iter().position(Option::is_none).expect("the default microphone stood in");
+    // D77: the default microphone stands in opened by its id (the device checked is the device opened).
+    let stand_in = mics.iter().position(|d| d.as_deref() == Some(SYNTHETIC_MIC_ID)).expect("the default microphone stood in");
     assert!(mics[stand_in..].iter().any(|d| d.as_deref() == Some("usb-headset")), "back on the headset: {mics:?}");
     assert!(rig.events.raised(WarningCode::DeviceChanged).len() >= 2, "both moves are reported");
     let done = rig.engine.stop().expect("stop");
@@ -782,7 +783,7 @@ fn engine_never_puts_a_bluetooth_headset_in_place_of_the_chosen_microphone() {
     assert!(wait_until(Duration::from_secs(15), || rig.platform.running_sources() == 2), "the chosen microphone is back");
     rig.step_to(secs(30.0), secs(1.0));
     let mics = microphone_opens(&rig.platform);
-    assert!(mics.iter().all(Option::is_some), "the Bluetooth default was never opened: {mics:?}");
+    assert!(mics.iter().all(|d| d.as_deref() == Some("usb-headset")), "the Bluetooth default was never opened: {mics:?}");
     assert!(!rig.events.raised(WarningCode::MicrophoneLost).is_empty(), "the gap is reported");
     assert!(rig.events.raised(WarningCode::BluetoothMic).is_empty(), "no Bluetooth microphone was used");
     let done = rig.engine.stop().expect("stop");
@@ -796,32 +797,114 @@ fn engine_never_puts_a_bluetooth_headset_in_place_of_the_chosen_microphone() {
 #[test]
 fn engine_warns_when_the_default_microphone_becomes_a_bluetooth_headset() {
     // D66: the recording follows the system default microphone; at 5 s Windows makes a Bluetooth headset the
-    // default (the stream ends and the default is opened again). The person is told once that the headset is in use.
-    let run = |bluetooth: bool, prefix: &str| {
+    // default (the stream ends and the default is opened again). The person is told once that the headset is in use;
+    // an LE Audio headset (Bluetooth, not hands-free: 32 kHz, the headphones keep their quality) is no reason (D77).
+    let run = |default: &str, prefix: &str| {
         let mut builder = SyntheticPlatform::builder()
             .unpaced()
             .gated()
             .microphone(SourceScript::new(sine(440.0), 16_000, 1).device_lost_at(secs(5.0), Duration::from_millis(200)))
             .app(SourceScript::new(sine(1_000.0), 48_000, 2));
-        if bluetooth {
-            builder = builder.default_microphone_bluetooth_from(secs(5.0));
-        }
+        builder = match default {
+            "hands-free" => builder.default_microphone_bluetooth_from(secs(5.0)),
+            "le-audio" => builder.default_microphone_le_audio_from(secs(5.0)),
+            _ => builder,
+        };
         let mut rig = Rig::new(builder, prefix);
         rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
         rig.step_to(secs(12.0), secs(1.0));
         let reopened = wait_until(Duration::from_secs(10), || microphone_opens(&rig.platform).len() >= 2);
         assert!(reopened, "the default microphone was opened again after the switch");
-        if bluetooth {
-            let seen = wait_until(Duration::from_secs(10), || !rig.events.raised(WarningCode::BluetoothMic).is_empty());
-            assert!(seen, "bluetoothMic raised when the default became a headset");
-        }
-        let raised = rig.events.raised(WarningCode::BluetoothMic);
+        // Every message of the reopened stream is handled once the recording has stopped.
         rig.engine.stop().expect("stop");
-        raised
+        rig.events.raised(WarningCode::BluetoothMic)
     };
-    let raised = run(true, "mic-bt-follow");
+    let raised = run("hands-free", "mic-bt-follow");
     assert_eq!(raised.len(), 1, "raised once");
     assert!(raised[0].at_ms >= 5_000, "raised at {} ms, after the switch", raised[0].at_ms);
+    assert!(run("le-audio", "mic-bt-follow-le").is_empty(), "no warning for an LE Audio headset");
     // Control: the same switch to a microphone that is not Bluetooth raises nothing.
-    assert!(run(false, "mic-bt-follow-control").is_empty(), "no warning for an ordinary microphone");
+    assert!(run("none", "mic-bt-follow-control").is_empty(), "no warning for an ordinary microphone");
+}
+
+#[test]
+fn engine_warns_at_the_start_only_for_a_headset_in_hands_free_mode() {
+    // D77: the recording starts on the default microphone while that is a Bluetooth headset. Hands-free mode
+    // (narrowband) is warned at once, LE Audio (32 kHz, the headphones keep their quality) is not.
+    let run = |hands_free: bool, prefix: &str| {
+        let builder = SyntheticPlatform::builder()
+            .unpaced()
+            .gated()
+            .microphone(SourceScript::new(sine(440.0), 16_000, 1))
+            .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+        let builder = if hands_free {
+            builder.default_microphone_bluetooth_from(Duration::ZERO)
+        } else {
+            builder.default_microphone_le_audio_from(Duration::ZERO)
+        };
+        let mut rig = Rig::new(builder, prefix);
+        rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+        rig.step_to(secs(3.0), secs(1.0));
+        rig.engine.stop().expect("stop");
+        rig.events.raised(WarningCode::BluetoothMic)
+    };
+    let raised = run(true, "mic-bt-start");
+    assert_eq!(raised.len(), 1, "warned once: {raised:?}");
+    assert_eq!(raised[0].at_ms, 0, "warned at the start");
+    assert!(run(false, "mic-le-start").is_empty(), "no warning for an LE Audio headset");
+}
+
+#[test]
+fn engine_puts_nothing_in_place_of_the_chosen_microphone_when_the_list_cannot_be_read() {
+    // D77: the chosen USB microphone is gone from 2 s to 8 s and the microphones cannot be listed, so nobody can tell
+    // whether the default is a Bluetooth headset: nothing stands in (fail closed), and the chosen one comes back.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone_list_fails()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).chosen_device_gone_between(secs(2.0), secs(8.0)))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "mic-list-fails");
+    let mut req = request(SyntheticPlatform::app_spec());
+    req.microphone_id = Some("usb-headset".to_string());
+    rig.engine.start(&req).expect("start");
+    rig.step_to(secs(9.0), secs(1.0));
+    assert!(wait_until(Duration::from_secs(15), || rig.platform.running_sources() == 2), "the chosen microphone is back");
+    rig.step_to(secs(14.0), secs(1.0));
+    rig.engine.stop().expect("stop");
+    let mics = microphone_opens(&rig.platform);
+    assert!(mics.len() >= 2, "the chosen microphone was opened again: {mics:?}");
+    assert!(mics.iter().all(|d| d.as_deref() == Some("usb-headset")), "nothing stood in: {mics:?}");
+    assert!(!rig.events.raised(WarningCode::MicrophoneLost).is_empty(), "the gap is reported");
+}
+
+#[test]
+fn engine_clears_the_bluetooth_warning_while_another_microphone_stands_in() {
+    // D77: the recording starts on a Bluetooth headset in hands-free mode (warned at once). The headset is gone from
+    // 2 s to 8 s and the built-in default stands in: the warning clears, and it comes back with the headset.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .bluetooth_microphone("bt-headset")
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).chosen_device_gone_between(secs(2.0), secs(8.0)))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "mic-bt-clear");
+    let mut req = request(SyntheticPlatform::app_spec());
+    req.microphone_id = Some("bt-headset".to_string());
+    rig.engine.start(&req).expect("start");
+    rig.step_to(secs(30.0), secs(1.0));
+    rig.engine.stop().expect("stop");
+    let mics = microphone_opens(&rig.platform);
+    let stand_in = mics.iter().position(|d| d.as_deref() == Some(SYNTHETIC_MIC_ID)).expect("the built-in default stood in");
+    assert!(mics[stand_in..].iter().any(|d| d.as_deref() == Some("bt-headset")), "back on the headset: {mics:?}");
+    let states: Vec<bool> = rig
+        .events
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::Warning(w) if w.code == WarningCode::BluetoothMic => Some(w.active),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [true, false, true], "warned at the start, cleared during the stand-in, warned again");
 }
