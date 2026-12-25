@@ -45,15 +45,8 @@ impl Converter {
     fn new(input_rate: u32, output_rate: u32, channels: u16) -> Result<Self> {
         let ratio = f64::from(output_rate) / f64::from(input_rate);
         let chunk = (input_rate / 100).max(64) as usize;
-        let rs = Async::<f32>::new_poly(
-            ratio,
-            MAX_RATIO_ADJUST,
-            PolynomialDegree::Septic,
-            chunk,
-            usize::from(channels),
-            FixedAsync::Input,
-        )
-        .map_err(resample_err)?;
+        let rs = Async::<f32>::new_poly(ratio, MAX_RATIO_ADJUST, PolynomialDegree::Septic, chunk, usize::from(channels), FixedAsync::Input)
+            .map_err(resample_err)?;
         let out_len = rs.output_frames_max() * usize::from(channels);
         let trim = rs.output_delay();
         Ok(Self {
@@ -81,8 +74,7 @@ impl Converter {
         let indexing = partial.map(|n| Indexing::new().partial_len(n));
         let (_, n_out) = {
             let input = InterleavedSlice::new(&self.pending[..real_frames * ch], ch, real_frames).map_err(resample_err)?;
-            let mut output =
-                InterleavedSlice::new_mut(&mut self.out_buf[..out_frames * ch], ch, out_frames).map_err(resample_err)?;
+            let mut output = InterleavedSlice::new_mut(&mut self.out_buf[..out_frames * ch], ch, out_frames).map_err(resample_err)?;
             self.rs.process_into_buffer(&input, &mut output, indexing.as_ref()).map_err(resample_err)?
         };
         self.pending.drain(..real_frames * ch);
@@ -146,11 +138,7 @@ impl RubatoResampler {
         if channels == 0 || channels > MAX_CHANNELS {
             return Err(PipelineError::InvalidArgument(format!("channel count {channels} out of range")));
         }
-        let engine = if input_rate == output_rate {
-            None
-        } else {
-            Some(Box::new(Converter::new(input_rate, output_rate, channels)?))
-        };
+        let engine = if input_rate == output_rate { None } else { Some(Box::new(Converter::new(input_rate, output_rate, channels)?)) };
         Ok(Self { input_rate, output_rate, channels, ratio_adjust: 1.0, engine })
     }
 

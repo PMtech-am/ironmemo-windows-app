@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use audio_pipeline::impls::engine::Engine;
 use audio_pipeline::impls::outbox::SqliteOutbox;
-use audio_pipeline::impls::synthetic::{SourceScript, SpeechClip, SyntheticPlatform, SyntheticPlatformBuilder, Signal};
+use audio_pipeline::impls::synthetic::{Signal, SourceScript, SpeechClip, SyntheticPlatform, SyntheticPlatformBuilder};
 use audio_pipeline::ipc::Phase;
 use audio_pipeline::{AppEvent, EngineConfig, EventSink, Outbox, Recorder, SourceSpec, StartRequest, Warning, WarningCode};
 
@@ -62,11 +62,11 @@ pub fn sine(freq_hz: f32) -> Signal {
 
 /// Microphone 440 Hz at 16 kHz mono, application 1000 Hz at 48 kHz stereo.
 pub fn default_platform() -> SyntheticPlatformBuilder {
-    SyntheticPlatform::builder()
-        .unpaced()
-        .gated()
-        .microphone(SourceScript::new(sine(440.0), 16_000, 1))
-        .app(SourceScript::new(sine(1_000.0), 48_000, 2))
+    SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(sine(440.0), 16_000, 1)).app(SourceScript::new(
+        sine(1_000.0),
+        48_000,
+        2,
+    ))
 }
 
 pub fn config(dir: &Path) -> EngineConfig {

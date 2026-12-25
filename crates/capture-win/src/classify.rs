@@ -49,8 +49,8 @@ pub fn classify_microphone(traits: &EndpointTraits<'_>) -> MicrophoneClass {
     let enumerator = traits.enumerator.trim().to_ascii_uppercase();
     let form_factor = traits.form_factor.unwrap_or(FORM_FACTOR_UNKNOWN);
     let is_bluetooth = enumerator.starts_with("BTH");
-    let is_builtin = BUILTIN_ENUMERATORS.contains(&enumerator.as_str())
-        && (form_factor == FORM_FACTOR_MICROPHONE || form_factor == FORM_FACTOR_UNKNOWN);
+    let is_builtin =
+        BUILTIN_ENUMERATORS.contains(&enumerator.as_str()) && (form_factor == FORM_FACTOR_MICROPHONE || form_factor == FORM_FACTOR_UNKNOWN);
     let narrowband = traits.sample_rate > 0 && traits.sample_rate <= HANDS_FREE_MAX_RATE;
     let is_hands_free = is_bluetooth && (enumerator == HANDS_FREE_ENUMERATOR || narrowband);
     MicrophoneClass { is_builtin, is_bluetooth, is_hands_free }

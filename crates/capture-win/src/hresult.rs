@@ -112,9 +112,7 @@ pub fn hresult_hex(hr: i32) -> String {
 /// Classify one HRESULT.
 pub fn classify_hresult(hr: i32) -> AudioFailure {
     match hr {
-        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED | AUDCLNT_E_SERVICE_NOT_RUNNING => {
-            AudioFailure::DeviceLost
-        }
+        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED | AUDCLNT_E_SERVICE_NOT_RUNNING => AudioFailure::DeviceLost,
         AUDCLNT_E_DEVICE_IN_USE | AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED => AudioFailure::ExclusiveMode,
         E_NOTFOUND => AudioFailure::NotFound,
         E_ACCESSDENIED => AudioFailure::AccessDenied,
@@ -150,10 +148,9 @@ impl AudioFailure {
                 "{context}: Windows denied access to the audio device (HRESULT {}); check the privacy settings",
                 hresult_hex(E_ACCESSDENIED)
             ),
-            AudioFailure::UnsupportedFormat => format!(
-                "{context}: the endpoint refused the stream format (HRESULT {})",
-                hresult_hex(AUDCLNT_E_UNSUPPORTED_FORMAT)
-            ),
+            AudioFailure::UnsupportedFormat => {
+                format!("{context}: the endpoint refused the stream format (HRESULT {})", hresult_hex(AUDCLNT_E_UNSUPPORTED_FORMAT))
+            }
             AudioFailure::Other(hr) => format!("{context}: WASAPI call failed with HRESULT {}", hresult_hex(hr)),
         }
     }
@@ -200,14 +197,8 @@ mod tests {
 
     #[test]
     fn pipeline_errors_and_health_carry_the_right_variant_and_hex() {
-        assert!(matches!(
-            classify_hresult(AUDCLNT_E_DEVICE_INVALIDATED).into_pipeline_error("open"),
-            PipelineError::DeviceInvalidated
-        ));
-        assert!(matches!(
-            classify_hresult(AUDCLNT_E_DEVICE_IN_USE).into_pipeline_error("open"),
-            PipelineError::ExclusiveMode
-        ));
+        assert!(matches!(classify_hresult(AUDCLNT_E_DEVICE_INVALIDATED).into_pipeline_error("open"), PipelineError::DeviceInvalidated));
+        assert!(matches!(classify_hresult(AUDCLNT_E_DEVICE_IN_USE).into_pipeline_error("open"), PipelineError::ExclusiveMode));
         assert!(matches!(
             classify_hresult(AUDCLNT_E_UNSUPPORTED_FORMAT).into_pipeline_error("open"),
             PipelineError::Format(m) if m.contains("0x88890008")
@@ -233,21 +224,12 @@ mod tests {
             classify_with_disconnect(AUDCLNT_E_DEVICE_INVALIDATED, Some(DisconnectCause::ExclusiveModeOverride)),
             AudioFailure::ExclusiveMode
         );
-        assert_eq!(
-            classify_with_disconnect(AUDCLNT_E_DEVICE_INVALIDATED, Some(DisconnectCause::DeviceRemoval)),
-            AudioFailure::DeviceLost
-        );
+        assert_eq!(classify_with_disconnect(AUDCLNT_E_DEVICE_INVALIDATED, Some(DisconnectCause::DeviceRemoval)), AudioFailure::DeviceLost);
         assert_eq!(classify_with_disconnect(AUDCLNT_E_DEVICE_INVALIDATED, None), AudioFailure::DeviceLost);
-        assert_eq!(
-            classify_with_disconnect(AUDCLNT_E_DEVICE_INVALIDATED, Some(DisconnectCause::Unknown)),
-            AudioFailure::DeviceLost
-        );
+        assert_eq!(classify_with_disconnect(AUDCLNT_E_DEVICE_INVALIDATED, Some(DisconnectCause::Unknown)), AudioFailure::DeviceLost);
         // A non-device error keeps its own meaning whatever the session reported.
         let e_fail = 0x8000_4005_u32 as i32;
-        assert_eq!(
-            classify_with_disconnect(e_fail, Some(DisconnectCause::ExclusiveModeOverride)),
-            AudioFailure::Other(e_fail)
-        );
+        assert_eq!(classify_with_disconnect(e_fail, Some(DisconnectCause::ExclusiveModeOverride)), AudioFailure::Other(e_fail));
     }
 
     #[test]

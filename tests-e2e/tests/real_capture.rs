@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 use audio_pipeline::impls::engine::Engine;
 use audio_pipeline::impls::export::decode_recording;
 use audio_pipeline::impls::outbox::SqliteOutbox;
-use audio_pipeline::{
-    AudioPlatform, EventSink, Outbox, Recorder, RecordingState, CHANNEL_MIC, CHANNEL_REMOTE, PIPELINE_SAMPLE_RATE,
-};
+use audio_pipeline::{AudioPlatform, EventSink, Outbox, Recorder, RecordingState, CHANNEL_MIC, CHANNEL_REMOTE, PIPELINE_SAMPLE_RATE};
 use ironmemo_e2e::speech::{best_cyclic_correlation, load_wav_mono, rms_envelope, speech_fixture};
 use ironmemo_e2e::{engine_config, outbox_path, StderrSink};
 use realfft::RealFftPlanner;
@@ -141,11 +139,8 @@ fn analyze(interleaved: &[f32], channel: usize, skip_s: f64) -> ChannelStats {
     let rms = (body.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / n as f64).sqrt();
     let mut planner = RealFftPlanner::<f64>::new();
     let fft = planner.plan_fft_forward(n);
-    let mut input: Vec<f64> = body
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| f64::from(s) * (0.5 - 0.5 * (2.0 * PI * i as f64 / (n - 1) as f64).cos()))
-        .collect();
+    let mut input: Vec<f64> =
+        body.iter().enumerate().map(|(i, &s)| f64::from(s) * (0.5 - 0.5 * (2.0 * PI * i as f64 / (n - 1) as f64).cos())).collect();
     let mut spectrum = fft.make_output_vec();
     fft.process(&mut input, &mut spectrum).expect("fft");
     let mut best = (0usize, 0.0f64);
@@ -221,11 +216,9 @@ fn e2e_real_capture_crash_recovery_loses_at_most_5s() {
     recorder.kill_now();
     drop(tone);
 
-    let platform: Arc<dyn AudioPlatform> =
-        Arc::new(capture_win::WindowsAudioPlatform::new().expect("open the WASAPI platform"));
+    let platform: Arc<dyn AudioPlatform> = Arc::new(capture_win::WindowsAudioPlatform::new().expect("open the WASAPI platform"));
     let events: Arc<dyn EventSink> = Arc::new(StderrSink);
-    let mut engine =
-        Engine::new(platform, Box::new(open_outbox(dir.path())), events, engine_config(dir.path())).expect("engine");
+    let mut engine = Engine::new(platform, Box::new(open_outbox(dir.path())), events, engine_config(dir.path())).expect("engine");
     let recovered = engine.recover().expect("recover");
     let rec = recovered.iter().find(|r| r.id == id).expect("the killed recording is recovered").clone();
     drop(engine);

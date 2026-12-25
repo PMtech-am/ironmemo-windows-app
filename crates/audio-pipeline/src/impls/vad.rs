@@ -25,11 +25,7 @@ impl Decimator3 {
         let mut taps: Vec<f32> = (0..n)
             .map(|k| {
                 let t = k as f32 - m;
-                let sinc = if t == 0.0 {
-                    2.0 * fc
-                } else {
-                    (2.0 * std::f32::consts::PI * fc * t).sin() / (std::f32::consts::PI * t)
-                };
+                let sinc = if t == 0.0 { 2.0 * fc } else { (2.0 * std::f32::consts::PI * fc * t).sin() / (std::f32::consts::PI * t) };
                 let w = 0.54 - 0.46 * (2.0 * std::f32::consts::PI * k as f32 / (n - 1) as f32).cos();
                 sinc * w
             })

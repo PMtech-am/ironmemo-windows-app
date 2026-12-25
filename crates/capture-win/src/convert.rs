@@ -86,10 +86,7 @@ impl PcmLayout {
         let expected = encoding.bytes() * usize::from(channels);
         let block_align = block_align as usize;
         if block_align != expected {
-            return Err(format!(
-                "block align {block_align} does not match {channels} channel(s) of {} byte(s)",
-                encoding.bytes()
-            ));
+            return Err(format!("block align {block_align} does not match {channels} channel(s) of {} byte(s)", encoding.bytes()));
         }
         Ok(Self { encoding, channels, sample_rate, block_align })
     }

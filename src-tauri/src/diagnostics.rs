@@ -7,8 +7,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use audio_pipeline::ipc::{
-    AppInfo, DiagnosticsResult, IpcError, MicrophoneInfo, PlatformCapabilities, RecordingInfo, RecordingState, Settings,
-    SourceKind,
+    AppInfo, DiagnosticsResult, IpcError, MicrophoneInfo, PlatformCapabilities, RecordingInfo, RecordingState, Settings, SourceKind,
 };
 use serde::Serialize;
 use zip::write::SimpleFileOptions;
@@ -268,12 +267,9 @@ pub fn write_bundle(dir: &Path, input: &BundleInput, created_at_ms: i64) -> Resu
 pub fn export(state: &AppState) -> Result<DiagnosticsResult, IpcError> {
     let settings = state.settings.get();
     let (capabilities, microphones, recordings, engine_problem) = match state.services() {
-        Ok(services) => (
-            Some(services.platform.capabilities()),
-            services.platform.list_microphones().ok(),
-            services.history.list().ok(),
-            None,
-        ),
+        Ok(services) => {
+            (Some(services.platform.capabilities()), services.platform.list_microphones().ok(), services.history.list().ok(), None)
+        }
         Err(err) => (None, None, None, Some(err.message)),
     };
     let input = BundleInput {
@@ -301,11 +297,8 @@ mod tests {
         let logs = dir.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let log = logs.join("ironmemo-recorder.2026-12-23.log");
-        std::fs::write(
-            &log,
-            "INFO exchange refresh_token=abc123secret for C:\\Users\\Jane\\Documents and https://x.test/cb?code=zzz\n",
-        )
-        .unwrap();
+        std::fs::write(&log, "INFO exchange refresh_token=abc123secret for C:\\Users\\Jane\\Documents and https://x.test/cb?code=zzz\n")
+            .unwrap();
         let mut rec = recording("rec-1");
         rec.title = "Secret board meeting".into();
         rec.last_error = Some("upload failed at c:\\users\\jane\\AppData\\x".into());

@@ -247,8 +247,7 @@ impl TokenStore {
     /// last; leftover chunks of a longer previous value are removed afterwards (best effort: `clear` removes any
     /// orphan at logout).
     pub fn save_refresh_token(&self, value: &str) -> Result<(), CredentialError> {
-        let previous_chunks =
-            self.backend.get(KEYRING_ACCOUNT)?.as_deref().and_then(parse_marker).map_or(0, |m| m.count);
+        let previous_chunks = self.backend.get(KEYRING_ACCOUNT)?.as_deref().and_then(parse_marker).map_or(0, |m| m.count);
         let chunk_count = if utf16_len(value) <= CHUNK_UTF16_UNITS && !value.starts_with(CHUNK_MARKER_PREFIX) {
             self.backend.set(KEYRING_ACCOUNT, value)?;
             0
@@ -322,8 +321,7 @@ impl TokenStore {
         if let Some(refresh) = grant.refresh_token.as_deref().filter(|r| !r.is_empty()) {
             self.save_refresh_token(refresh)?;
         }
-        let lifetime =
-            grant.expires_in.min(MAX_ACCESS_LIFETIME).saturating_sub(EXPIRY_MARGIN).max(Duration::from_secs(5));
+        let lifetime = grant.expires_in.min(MAX_ACCESS_LIFETIME).saturating_sub(EXPIRY_MARGIN).max(Duration::from_secs(5));
         let now = Instant::now();
         let renew_at = now.checked_add(lifetime).unwrap_or(now);
         *lock(&self.access) = Some(AccessCredential { value: grant.access_token.clone(), renew_at });
@@ -519,11 +517,7 @@ mod tests {
     fn race_refresh(refuse: bool, meanwhile: impl FnOnce(&TokenStore)) -> (Option<String>, Arc<MemoryBackend>, Arc<TokenStore>) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let endpoint = Arc::new(GatedEndpoint {
-            entered: Mutex::new(Some(entered_tx)),
-            release: Mutex::new(release_rx),
-            refuse,
-        });
+        let endpoint = Arc::new(GatedEndpoint { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx), refuse });
         let (store, memory) = store_with(Some(endpoint));
         let store = Arc::new(store);
         store.save_refresh_token("old-refresh").unwrap();

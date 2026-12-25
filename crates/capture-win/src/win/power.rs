@@ -67,9 +67,8 @@ fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
 
 /// Bytes available to the current user (quota-aware) on the volume holding `path`.
 pub(crate) fn free_disk_bytes(path: &Path) -> Result<u64> {
-    let dir = nearest_existing_dir(path).ok_or_else(|| {
-        PipelineError::Io(io::Error::new(io::ErrorKind::NotFound, "no existing directory on the given path"))
-    })?;
+    let dir = nearest_existing_dir(path)
+        .ok_or_else(|| PipelineError::Io(io::Error::new(io::ErrorKind::NotFound, "no existing directory on the given path")))?;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(once(0)).collect();
     let mut free_to_caller = 0_u64;
     // SAFETY: `wide` is NUL-terminated and outlives the call; the out pointer refers to a local u64.

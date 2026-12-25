@@ -36,7 +36,11 @@ const EMPTY_RMS: f64 = 1e-4;
 pub(crate) enum AnaMsg {
     /// One interleaved stereo frame; `samples` frames of it are recorded audio; `mic_live` = the microphone
     /// is recorded and not muted.
-    Frame { pcm: Arc<Vec<f32>>, samples: u32, mic_live: bool },
+    Frame {
+        pcm: Arc<Vec<f32>>,
+        samples: u32,
+        mic_live: bool,
+    },
     Finish,
 }
 
@@ -146,8 +150,7 @@ impl Analysis {
             tracing::warn!(error = %e, "VAD failed on the remote channel");
         }
         // Both detectors see the same number of samples, so their frames pair up one to one.
-        let pairs: Vec<(VadFrame, bool)> =
-            self.mic_frames.iter().zip(self.rem_frames.iter()).map(|(m, r)| (*m, r.speech)).collect();
+        let pairs: Vec<(VadFrame, bool)> = self.mic_frames.iter().zip(self.rem_frames.iter()).map(|(m, r)| (*m, r.speech)).collect();
         for (m, remote_speech) in pairs {
             self.vad_frame(m.start_sample, u64::from(m.len), m.speech || remote_speech, m.speech);
         }

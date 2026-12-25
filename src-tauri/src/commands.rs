@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use audio_pipeline::ipc::{
-    Account, AppEvent, AppInfo, AppSource, Bookmark, DiagnosticsResult, ExportRequest, ExportResult, IpcError,
-    LinkTarget, MicrophoneInfo, Phase, PlatformCapabilities, RecorderStatus, RecordingInfo, RecordingState,
-    SelfTestKind, SelfTestResult, Settings, SettingsPatch, SourceSpec, StartRequest, View,
+    Account, AppEvent, AppInfo, AppSource, Bookmark, DiagnosticsResult, ExportRequest, ExportResult, IpcError, LinkTarget, MicrophoneInfo,
+    Phase, PlatformCapabilities, RecorderStatus, RecordingInfo, RecordingState, SelfTestKind, SelfTestResult, Settings, SettingsPatch,
+    SourceSpec, StartRequest, View,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -153,9 +153,7 @@ pub async fn upload_recording(state: State<'_, Shared>, id: String) -> Result<Re
         }
         let info = recording_or_not_found(&state, &id)?;
         match info.state {
-            RecordingState::Recording | RecordingState::Paused => {
-                return Err(invalid_state("the recording is still running"))
-            }
+            RecordingState::Recording | RecordingState::Paused => return Err(invalid_state("the recording is still running")),
             RecordingState::Uploaded => return Ok(info),
             RecordingState::Queued | RecordingState::Uploading => {
                 // Already queued: "Повторить сейчас" retries due jobs at once.
@@ -229,9 +227,7 @@ pub async fn open_recordings_folder(app: AppHandle, state: State<'_, Shared>, id
                 dir
             }
         };
-        app.opener()
-            .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
-            .map_err(|_| internal("the folder could not be opened"))
+        app.opener().open_path(dir.to_string_lossy().into_owned(), None::<&str>).map_err(|_| internal("the folder could not be opened"))
     })
     .await
 }
@@ -289,9 +285,7 @@ pub async fn copy_consent_notice(app: AppHandle, state: State<'_, Shared>, text:
         if text.is_empty() || text.chars().count() > MAX_NOTICE_CHARS {
             return Err(invalid_argument("the notice text must have 1 to 2000 characters"));
         }
-        app.clipboard()
-            .write_text(text.to_string())
-            .map_err(|_| internal("the clipboard could not be written"))?;
+        app.clipboard().write_text(text.to_string()).map_err(|_| internal("the clipboard could not be written"))?;
         if let Ok(services) = state.services() {
             let status = recording::status(&state);
             if let (Some(id), true) = (status.recording_id, status.phase != Phase::Idle) {
@@ -306,11 +300,7 @@ pub async fn copy_consent_notice(app: AppHandle, state: State<'_, Shared>, text:
 }
 
 #[tauri::command]
-pub async fn run_self_test(
-    state: State<'_, Shared>,
-    kind: SelfTestKind,
-    device_id: Option<String>,
-) -> Result<SelfTestResult, IpcError> {
+pub async fn run_self_test(state: State<'_, Shared>, kind: SelfTestKind, device_id: Option<String>) -> Result<SelfTestResult, IpcError> {
     let state = state.inner().clone();
     blocking(move || shell::run_self_test(&state, kind, device_id)).await
 }
@@ -329,8 +319,7 @@ pub async fn hide_main_window(app: AppHandle) -> Result<(), IpcError> {
 #[tauri::command]
 pub async fn open_link(app: AppHandle, target: LinkTarget) -> Result<(), IpcError> {
     let url = links::url_for(&target)?;
-    blocking(move || app.opener().open_url(url, None::<&str>).map_err(|_| internal("the browser could not be opened")))
-        .await
+    blocking(move || app.opener().open_url(url, None::<&str>).map_err(|_| internal("the browser could not be opened"))).await
 }
 
 #[tauri::command]

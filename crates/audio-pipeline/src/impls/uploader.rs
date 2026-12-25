@@ -39,9 +39,7 @@ use std::time::{Duration, Instant};
 use crate::impls::export::{assemble_upload_copy, LOCAL_BACKEND_ID};
 use crate::impls::util::{lock, unix_ms};
 use crate::ipc::{AppEvent, RecordingState, UploadProgress};
-use crate::{
-    EventSink, Outbox, PipelineError, RecordingPatch, UploadBackend, UploadJob, UploadOutcome, UploadReceipt, UploadResume,
-};
+use crate::{EventSink, Outbox, PipelineError, RecordingPatch, UploadBackend, UploadJob, UploadOutcome, UploadReceipt, UploadResume};
 
 /// Backend name the `UploadJob` docs use for the local exporter (its id is [`LOCAL_BACKEND_ID`]).
 pub const LOCAL_EXPORT_ALIAS: &str = "local-export";
@@ -124,11 +122,7 @@ impl Uploader {
         events: Arc<dyn EventSink>,
         account: Option<AccountGeneration>,
     ) -> UploaderHandle {
-        let shared = Arc::new(Shared {
-            control: Mutex::new(Control::default()),
-            wake: Condvar::new(),
-            compaction: AtomicBool::new(true),
-        });
+        let shared = Arc::new(Shared { control: Mutex::new(Control::default()), wake: Condvar::new(), compaction: AtomicBool::new(true) });
         let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared), account };
         let join = match std::thread::Builder::new().name("im-uploader".into()).spawn(move || worker.run()) {
             Ok(handle) => Some(handle),
@@ -298,10 +292,8 @@ impl Worker {
     /// Sleep until `timeout`, a kick, a cancel, a park or the stop request.
     fn wait(&self, timeout: Duration) {
         let guard = lock(&self.shared.control);
-        let result = self
-            .shared
-            .wake
-            .wait_timeout_while(guard, timeout, |c| !c.kicked && !c.stop && c.cancels.is_empty() && c.park.is_none());
+        let result =
+            self.shared.wake.wait_timeout_while(guard, timeout, |c| !c.kicked && !c.stop && c.cancels.is_empty() && c.park.is_none());
         drop(result.unwrap_or_else(PoisonError::into_inner));
     }
 
@@ -349,10 +341,7 @@ impl Worker {
 
     fn backend_for(&self, name: &str) -> Option<Arc<dyn UploadBackend>> {
         let wanted = if name == LOCAL_EXPORT_ALIAS { LOCAL_BACKEND_ID } else { name };
-        self.backends
-            .iter()
-            .find(|b| b.id() == wanted || (b.id() == LOCAL_EXPORT_ALIAS && wanted == LOCAL_BACKEND_ID))
-            .cloned()
+        self.backends.iter().find(|b| b.id() == wanted || (b.id() == LOCAL_EXPORT_ALIAS && wanted == LOCAL_BACKEND_ID)).cloned()
     }
 
     fn process(&mut self, job: UploadJob) {
@@ -655,11 +644,8 @@ fn capitalize(s: &str) -> String {
 
 /// Delay before the next attempt after `attempts` failed ones (see the module documentation).
 pub fn backoff_ms(attempts: u32) -> u64 {
-    let base = if attempts > FAST_ATTEMPTS {
-        SLOW_RETRY_MS
-    } else {
-        (BACKOFF_BASE_MS << attempts.saturating_sub(1).min(16)).min(BACKOFF_MAX_MS)
-    };
+    let base =
+        if attempts > FAST_ATTEMPTS { SLOW_RETRY_MS } else { (BACKOFF_BASE_MS << attempts.saturating_sub(1).min(16)).min(BACKOFF_MAX_MS) };
     jitter(base)
 }
 
@@ -694,7 +680,9 @@ mod tests {
 
     #[test]
     fn backoff_doubles_to_thirty_seconds_then_slows_down() {
-        for (attempts, base) in [(1u32, 500u64), (2, 1_000), (3, 2_000), (4, 4_000), (5, 8_000), (6, 16_000), (7, SLOW_RETRY_MS), (40, SLOW_RETRY_MS)] {
+        for (attempts, base) in
+            [(1u32, 500u64), (2, 1_000), (3, 2_000), (4, 4_000), (5, 8_000), (6, 16_000), (7, SLOW_RETRY_MS), (40, SLOW_RETRY_MS)]
+        {
             for _ in 0..20 {
                 let d = backoff_ms(attempts);
                 assert!(d >= base - base / 10 && d <= base + base / 10, "attempt {attempts}: {d} ms outside {base} ±10 %");

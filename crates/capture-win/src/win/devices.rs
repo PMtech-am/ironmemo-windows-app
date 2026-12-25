@@ -18,9 +18,7 @@ use crate::hresult::{classify_hresult, AudioFailure};
 pub(crate) fn wasapi_error(context: &str, error: &WasapiError) -> PipelineError {
     match error {
         WasapiError::Windows(e) => classify_hresult(e.code().0).into_pipeline_error(context),
-        WasapiError::UnsupportedFormat | WasapiError::UnsupportedSubformat(_) => {
-            PipelineError::Format(format!("{context}: {error}"))
-        }
+        WasapiError::UnsupportedFormat | WasapiError::UnsupportedSubformat(_) => PipelineError::Format(format!("{context}: {error}")),
         other => PipelineError::SourceUnavailable(format!("{context}: {other}")),
     }
 }
@@ -43,9 +41,7 @@ pub(crate) fn resolve_endpoint(enumerator: &DeviceEnumerator, flow: Direction, d
         Direction::Capture => "capture",
     };
     let device = match device_id {
-        None => enumerator
-            .get_default_device(flow)
-            .map_err(|e| wasapi_error(&format!("default {kind} device"), &e))?,
+        None => enumerator.get_default_device(flow).map_err(|e| wasapi_error(&format!("default {kind} device"), &e))?,
         Some(id) => {
             let device = enumerator.get_device(id).map_err(|e| wasapi_error(&format!("{kind} device by id"), &e))?;
             if device.get_direction() != flow {
@@ -120,9 +116,7 @@ pub(crate) fn endpoint_muted(device: &Device) -> Option<bool> {
 pub(crate) fn list_microphones() -> Result<Vec<MicrophoneInfo>> {
     let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error("device enumerator", &e))?;
     let default_id = enumerator.get_default_device(Direction::Capture).ok().and_then(|d| d.get_id().ok());
-    let collection = enumerator
-        .get_device_collection(Direction::Capture)
-        .map_err(|e| wasapi_error("capture device list", &e))?;
+    let collection = enumerator.get_device_collection(Direction::Capture).map_err(|e| wasapi_error("capture device list", &e))?;
     let mut out = Vec::new();
     for device in &collection {
         let device = match device {

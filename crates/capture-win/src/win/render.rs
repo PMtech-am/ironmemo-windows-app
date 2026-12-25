@@ -39,16 +39,10 @@ impl ToneSpec {
             return Err(PipelineError::InvalidArgument(format!("tone amplitude {} is outside 0..=1", self.amplitude)));
         }
         if self.amplitude > 0.0 && !(self.frequency_hz.is_finite() && self.frequency_hz > 0.0 && self.frequency_hz < nyquist) {
-            return Err(PipelineError::InvalidArgument(format!(
-                "tone frequency {} Hz is outside (0, {nyquist})",
-                self.frequency_hz
-            )));
+            return Err(PipelineError::InvalidArgument(format!("tone frequency {} Hz is outside (0, {nyquist})", self.frequency_hz)));
         }
         if self.duration.is_zero() || self.duration > MAX_TONE {
-            return Err(PipelineError::InvalidArgument(format!(
-                "tone duration {:?} is outside (0, {:?}]",
-                self.duration, MAX_TONE
-            )));
+            return Err(PipelineError::InvalidArgument(format!("tone duration {:?} is outside (0, {:?}]", self.duration, MAX_TONE)));
         }
         Ok(())
     }

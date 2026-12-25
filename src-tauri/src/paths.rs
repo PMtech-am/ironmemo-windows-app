@@ -61,9 +61,7 @@ pub fn resolve_data_dir(env_override: Option<OsString>, app_local_data: Option<P
 
 /// Default recordings folder: `Documents\IronMemo Recordings`, or `<data>\recordings` without a Documents folder.
 pub fn default_recordings_dir(documents: Option<PathBuf>, data_dir: &Path) -> PathBuf {
-    documents
-        .map(|docs| docs.join(RECORDINGS_DIR_NAME))
-        .unwrap_or_else(|| data_dir.join("recordings"))
+    documents.map(|docs| docs.join(RECORDINGS_DIR_NAME)).unwrap_or_else(|| data_dir.join("recordings"))
 }
 
 /// Default recordings folder for this run: with a non-empty data-folder override (tests, portable runs) it stays
@@ -85,10 +83,7 @@ mod tests {
     #[test]
     fn env_override_wins_and_empty_is_ignored() {
         let app_local = Some(PathBuf::from(r"C:\Users\U\AppData\Local\com.ironmemo.recorder"));
-        assert_eq!(
-            resolve_data_dir(Some(OsString::from(r"D:\Data")), app_local.clone()),
-            Some(PathBuf::from(r"D:\Data"))
-        );
+        assert_eq!(resolve_data_dir(Some(OsString::from(r"D:\Data")), app_local.clone()), Some(PathBuf::from(r"D:\Data")));
         assert_eq!(resolve_data_dir(Some(OsString::new()), app_local.clone()), app_local);
         assert_eq!(resolve_data_dir(None, app_local.clone()), app_local);
         assert_eq!(resolve_data_dir(None, None), None);
@@ -99,10 +94,7 @@ mod tests {
         let paths = Paths::new(PathBuf::from(r"D:\Data"));
         assert!(paths.settings_file().ends_with("settings.json"));
         assert!(paths.outbox_file().starts_with(r"D:\Data"));
-        assert_eq!(
-            default_recordings_dir(None, &paths.data_dir),
-            PathBuf::from(r"D:\Data").join("recordings")
-        );
+        assert_eq!(default_recordings_dir(None, &paths.data_dir), PathBuf::from(r"D:\Data").join("recordings"));
         assert_eq!(
             default_recordings_dir(Some(PathBuf::from(r"D:\Docs")), &paths.data_dir),
             PathBuf::from(r"D:\Docs").join(RECORDINGS_DIR_NAME)
@@ -114,18 +106,12 @@ mod tests {
     fn a_data_override_keeps_recordings_out_of_documents() {
         let data = Path::new(r"D:\Data");
         let docs = Some(PathBuf::from(r"C:\Users\U\Documents"));
-        assert_eq!(
-            default_recordings_dir_for_run(Some(OsStr::new(r"D:\Data")), docs.clone(), data),
-            data.join("recordings")
-        );
+        assert_eq!(default_recordings_dir_for_run(Some(OsStr::new(r"D:\Data")), docs.clone(), data), data.join("recordings"));
         assert_eq!(
             default_recordings_dir_for_run(Some(OsStr::new("")), docs.clone(), data),
             PathBuf::from(r"C:\Users\U\Documents").join(RECORDINGS_DIR_NAME)
         );
-        assert_eq!(
-            default_recordings_dir_for_run(None, docs, data),
-            PathBuf::from(r"C:\Users\U\Documents").join(RECORDINGS_DIR_NAME)
-        );
+        assert_eq!(default_recordings_dir_for_run(None, docs, data), PathBuf::from(r"C:\Users\U\Documents").join(RECORDINGS_DIR_NAME));
         assert_eq!(default_recordings_dir_for_run(None, None, data), data.join("recordings"));
     }
 }

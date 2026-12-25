@@ -79,9 +79,8 @@ impl CreditsWatch {
         }
         let (tx, rx) = mpsc::channel();
         *lock(&self.stop) = Some(tx);
-        let spawned = std::thread::Builder::new()
-            .name("credits-check".to_string())
-            .spawn(move || watch(&state, api.as_ref(), &rx, low_at_start));
+        let spawned =
+            std::thread::Builder::new().name("credits-check".to_string()).spawn(move || watch(&state, api.as_ref(), &rx, low_at_start));
         if let Err(err) = spawned {
             tracing::warn!(error = %err, "credits check thread could not start");
         }

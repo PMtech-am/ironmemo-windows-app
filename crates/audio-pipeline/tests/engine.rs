@@ -10,12 +10,11 @@ use audio_pipeline::impls::export::decode_recording;
 use audio_pipeline::impls::oggopus::{self, OpusHead, OpusTags};
 use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::impls::segment::{tags, SegmentWriter};
-use audio_pipeline::impls::synthetic::{SourceScript, Signal, SyntheticPlatform};
+use audio_pipeline::impls::synthetic::{Signal, SourceScript, SyntheticPlatform};
 use audio_pipeline::impls::util::samples_to_ms;
 use audio_pipeline::ipc::Phase;
 use audio_pipeline::{
-    AppEvent, NewRecording, OpusEncoder, Outbox, PipelineError, Recorder, RecordingState, SegmentMeta, SourceKind,
-    WarningCode,
+    AppEvent, NewRecording, OpusEncoder, Outbox, PipelineError, Recorder, RecordingState, SegmentMeta, SourceKind, WarningCode,
 };
 use common::*;
 
@@ -90,11 +89,11 @@ fn engine_records_stereo_segments() {
 #[test]
 fn engine_pause_excludes_time() {
     let mic = Signal::Sequence(vec![(secs(3.0), sine(440.0)), (secs(5.0), sine(880.0)), (secs(1.0), sine(440.0))]);
-    let builder = SyntheticPlatform::builder()
-        .unpaced()
-        .gated()
-        .microphone(SourceScript::new(mic, 16_000, 1))
-        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(mic, 16_000, 1)).app(SourceScript::new(
+        sine(1_000.0),
+        48_000,
+        2,
+    ));
     let mut rig = Rig::new(builder, "pause");
     let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
     rig.run_to(secs(3.0));
@@ -146,11 +145,11 @@ fn engine_bookmark_positions_exclude_pauses() {
 #[test]
 fn engine_silence_watchdog_fires_after_20s() {
     let speech = Signal::Speech { clip: speech_clip(), gain: 1.0 };
-    let builder = SyntheticPlatform::builder()
-        .unpaced()
-        .gated()
-        .microphone(SourceScript::new(speech, 16_000, 1))
-        .app(SourceScript::new(Signal::Silence, 48_000, 2));
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(speech, 16_000, 1)).app(SourceScript::new(
+        Signal::Silence,
+        48_000,
+        2,
+    ));
     let mut rig = Rig::new(builder, "silence");
     rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
     rig.run_to(secs(19.0));
@@ -334,11 +333,8 @@ fn engine_stop_does_not_wait_for_a_hung_capture_driver() {
 #[test]
 fn engine_low_disk_stops_cleanly() {
     let mib = 1024 * 1024;
-    let builder = default_platform().free_disk_schedule(vec![
-        (Duration::ZERO, 100 * 1024 * mib),
-        (secs(4.0), 400 * mib),
-        (secs(7.0), 50 * mib),
-    ]);
+    let builder =
+        default_platform().free_disk_schedule(vec![(Duration::ZERO, 100 * 1024 * mib), (secs(4.0), 400 * mib), (secs(7.0), 50 * mib)]);
     let mut rig = Rig::new(builder, "low-disk");
     let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
     rig.step_to(secs(15.0), Duration::from_millis(500));
@@ -490,11 +486,13 @@ fn recover_truncates_torn_page_and_marks_interrupted() {
     outbox.add_segment(&meta).expect("row");
     let mut packet = Vec::new();
     for i in 0..150u32 {
-        let pcm: Vec<f32> = (0..960).flat_map(|n| {
-            let t = (i * 960 + n) as f32 / 48_000.0;
-            let v = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
-            [v, v]
-        }).collect();
+        let pcm: Vec<f32> = (0..960)
+            .flat_map(|n| {
+                let t = (i * 960 + n) as f32 / 48_000.0;
+                let v = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                [v, v]
+            })
+            .collect();
         enc.encode_frame(&pcm, &mut packet).expect("encode");
         writer.write_packet(&packet, 960).expect("write");
     }

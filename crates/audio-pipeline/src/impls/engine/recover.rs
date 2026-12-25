@@ -86,12 +86,7 @@ pub(crate) fn seal_open_segments(outbox: &SharedOutbox, recording_id: &str) -> R
             continue;
         }
         let repaired = repair_segment(&seg.path)?;
-        tracing::info!(
-            segment = seg.index,
-            samples = repaired.duration_samples,
-            cut = repaired.truncated_bytes,
-            "segment repaired"
-        );
+        tracing::info!(segment = seg.index, samples = repaired.duration_samples, cut = repaired.truncated_bytes, "segment repaired");
         lock(outbox).seal_segment(recording_id, seg.index, repaired.duration_samples, repaired.bytes, &repaired.sha256_hex)?;
         total += repaired.duration_samples;
     }

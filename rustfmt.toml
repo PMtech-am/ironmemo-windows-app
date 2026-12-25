@@ -1,0 +1,5 @@
+# House style (decision D49): the long lines the code was written with. `scripts/gates/check-fmt.mjs` runs
+# `cargo fmt --all -- --check` with this file and skips the frozen contract files (docs/06.5), which keep the
+# layout they were frozen with.
+max_width = 140
+use_small_heuristics = "Max"

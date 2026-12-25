@@ -231,8 +231,7 @@ impl Reactor {
     fn run(&mut self, rx: &Receiver<ReactorMsg>) {
         self.refresh();
         loop {
-            let timeout =
-                if self.pulsing() { Duration::from_millis(PULSE_FRAME_MS) } else { Duration::from_secs(3600) };
+            let timeout = if self.pulsing() { Duration::from_millis(PULSE_FRAME_MS) } else { Duration::from_secs(3600) };
             match rx.recv_timeout(timeout) {
                 Ok(ReactorMsg::Event(event)) => {
                     if let Some(id) = self.ended.observe(&event) {

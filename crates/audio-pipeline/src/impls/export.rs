@@ -20,14 +20,12 @@ use crate::impls::oggopus::{packet_samples, OggOpusWriter, OpusHead, OpusTags};
 use crate::impls::opus::LibopusDecoder;
 use crate::impls::segment::{tags, vendor_string, PACKETS_PER_PAGE};
 use crate::impls::util::{
-    ms_to_samples, samples_to_ms, sanitize_file_stem, sha256_file, sha256_hex, staging_file_name, unique_path,
-    STAGING_DIR,
+    ms_to_samples, samples_to_ms, sanitize_file_stem, sha256_file, sha256_hex, staging_file_name, unique_path, STAGING_DIR,
 };
 use crate::ipc::{ExportFormat, ExportResult};
 use crate::{
-    Outbox, PipelineError, RecordingInfo, Result, SpeechSpan, UploadBackend, UploadOutcome, UploadReceipt,
-    UploadRequest, UploadResume, OUTPUT_CHANNELS, PIPELINE_SAMPLE_RATE, SILENCE_COMPACT_KEEP_MS,
-    SILENCE_COMPACT_MIN_MS,
+    Outbox, PipelineError, RecordingInfo, Result, SpeechSpan, UploadBackend, UploadOutcome, UploadReceipt, UploadRequest, UploadResume,
+    OUTPUT_CHANNELS, PIPELINE_SAMPLE_RATE, SILENCE_COMPACT_KEEP_MS, SILENCE_COMPACT_MIN_MS,
 };
 
 /// MIME type of every upload copy and `.opus` export.
@@ -306,7 +304,11 @@ pub fn compaction_map(outbox: &dyn Outbox, recording_id: &str) -> Result<Compact
 /// `<recordings dir>/.staging/<id>-upload.opus`.
 pub fn assemble_upload_copy(outbox: &dyn Outbox, recording_id: &str, compaction: bool) -> Result<UploadRequest> {
     let rec = read_recording(outbox, recording_id)?;
-    let first = outbox.segments(recording_id)?.into_iter().next().ok_or_else(|| PipelineError::InvalidState("the recording has no audio".into()))?;
+    let first = outbox
+        .segments(recording_id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| PipelineError::InvalidState("the recording has no audio".into()))?;
     let (keep, map) = if compaction {
         let spans = outbox.speech_spans(recording_id)?;
         plan_compaction(&rec, &spans)

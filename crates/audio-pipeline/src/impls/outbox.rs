@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 
 use crate::impls::util::{staging_file_name, storage_err, unix_ms, STAGING_DIR};
 use crate::{
-    Bookmark, CompletedPart, NewRecording, Outbox, PipelineError, RecordingInfo, RecordingPatch, RecordingState, Result,
-    SegmentMeta, SourceKind, SpeechSpan, UploadJob, UploadResume,
+    Bookmark, CompletedPart, NewRecording, Outbox, PipelineError, RecordingInfo, RecordingPatch, RecordingState, Result, SegmentMeta,
+    SourceKind, SpeechSpan, UploadJob, UploadResume,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -140,13 +140,8 @@ fn parse_state(s: &str) -> RecordingState {
 }
 
 fn parts_to_json(parts: &[CompletedPart]) -> String {
-    Value::Array(
-        parts
-            .iter()
-            .map(|p| json!({"partNumber": p.part_number, "etag": p.etag, "sha256Hex": p.sha256_hex}))
-            .collect(),
-    )
-    .to_string()
+    Value::Array(parts.iter().map(|p| json!({"partNumber": p.part_number, "etag": p.etag, "sha256Hex": p.sha256_hex})).collect())
+        .to_string()
 }
 
 fn parts_from_json(s: &str) -> Vec<CompletedPart> {
@@ -208,8 +203,7 @@ fn segment_from_row(row: &Row<'_>) -> rusqlite::Result<SegmentMeta> {
     })
 }
 
-const UPLOAD_COLUMNS: &str =
-    "recording_id, backend, attempts, not_before_ms, remote_recording_id, upload_id, completed_parts, last_error";
+const UPLOAD_COLUMNS: &str = "recording_id, backend, attempts, not_before_ms, remote_recording_id, upload_id, completed_parts, last_error";
 
 fn job_from_row(row: &Row<'_>) -> rusqlite::Result<UploadJob> {
     Ok(UploadJob {
@@ -260,17 +254,14 @@ impl SqliteOutbox {
     fn migrate(&mut self) -> Result<()> {
         let tx = self.conn.transaction().map_err(db)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);").map_err(db)?;
-        let version: Option<i64> =
-            tx.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0)).map_err(db)?;
+        let version: Option<i64> = tx.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0)).map_err(db)?;
         match version {
             None => {
                 tx.execute_batch(SCHEMA_V1).map_err(db)?;
                 tx.execute("INSERT INTO schema_version (version) VALUES (?1)", params![SCHEMA_VERSION]).map_err(db)?;
             }
             Some(v) if v > SCHEMA_VERSION => {
-                return Err(PipelineError::Storage(format!(
-                    "journal schema {v} is newer than this build supports ({SCHEMA_VERSION})"
-                )));
+                return Err(PipelineError::Storage(format!("journal schema {v} is newer than this build supports ({SCHEMA_VERSION})")));
             }
             Some(_) => {}
         }
@@ -278,10 +269,7 @@ impl SqliteOutbox {
     }
 
     fn recording_exists(conn: &Connection, id: &str) -> Result<bool> {
-        conn.query_row("SELECT 1 FROM recordings WHERE id = ?1", params![id], |_| Ok(()))
-            .optional()
-            .map(|r| r.is_some())
-            .map_err(db)
+        conn.query_row("SELECT 1 FROM recordings WHERE id = ?1", params![id], |_| Ok(())).optional().map(|r| r.is_some()).map_err(db)
     }
 
     fn load_recording(conn: &Connection, id: &str) -> Result<Option<RecordingInfo>> {
@@ -289,16 +277,12 @@ impl SqliteOutbox {
         let Some(mut info) = conn.query_row(&sql, params![id], recording_from_row).optional().map_err(db)? else {
             return Ok(None);
         };
-        info.segment_count = conn
-            .query_row("SELECT COUNT(*) FROM segments WHERE recording_id = ?1", params![id], |r| r.get(0))
-            .map_err(db)?;
-        let mut stmt = conn
-            .prepare("SELECT at_ms, label, created_at_ms FROM bookmarks WHERE recording_id = ?1 ORDER BY at_ms, seq")
-            .map_err(db)?;
+        info.segment_count =
+            conn.query_row("SELECT COUNT(*) FROM segments WHERE recording_id = ?1", params![id], |r| r.get(0)).map_err(db)?;
+        let mut stmt =
+            conn.prepare("SELECT at_ms, label, created_at_ms FROM bookmarks WHERE recording_id = ?1 ORDER BY at_ms, seq").map_err(db)?;
         info.bookmarks = stmt
-            .query_map(params![id], |r| {
-                Ok(Bookmark { at_ms: from_i64(r.get(0)?), label: r.get(1)?, created_at_ms: r.get(2)? })
-            })
+            .query_map(params![id], |r| Ok(Bookmark { at_ms: from_i64(r.get(0)?), label: r.get(1)?, created_at_ms: r.get(2)? }))
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
@@ -393,8 +377,7 @@ impl Outbox for SqliteOutbox {
         };
         let mut counts: HashMap<String, u32> = HashMap::new();
         {
-            let mut stmt =
-                tx.prepare("SELECT recording_id, COUNT(*) FROM segments GROUP BY recording_id").map_err(db)?;
+            let mut stmt = tx.prepare("SELECT recording_id, COUNT(*) FROM segments GROUP BY recording_id").map_err(db)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))).map_err(db)?;
             for row in rows {
                 let (id, n) = row.map_err(db)?;
@@ -403,15 +386,10 @@ impl Outbox for SqliteOutbox {
         }
         let mut marks: HashMap<String, Vec<Bookmark>> = HashMap::new();
         {
-            let mut stmt = tx
-                .prepare("SELECT recording_id, at_ms, label, created_at_ms FROM bookmarks ORDER BY at_ms, seq")
-                .map_err(db)?;
+            let mut stmt = tx.prepare("SELECT recording_id, at_ms, label, created_at_ms FROM bookmarks ORDER BY at_ms, seq").map_err(db)?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        Bookmark { at_ms: from_i64(r.get(1)?), label: r.get(2)?, created_at_ms: r.get(3)? },
-                    ))
+                    Ok((r.get::<_, String>(0)?, Bookmark { at_ms: from_i64(r.get(1)?), label: r.get(2)?, created_at_ms: r.get(3)? }))
                 })
                 .map_err(db)?;
             for row in rows {
@@ -429,10 +407,8 @@ impl Outbox for SqliteOutbox {
 
     fn delete_recording(&mut self, id: &str) -> Result<()> {
         let tx = self.conn.transaction().map_err(db)?;
-        let dir: Option<String> = tx
-            .query_row("SELECT dir FROM recordings WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()
-            .map_err(db)?;
+        let dir: Option<String> =
+            tx.query_row("SELECT dir FROM recordings WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(db)?;
         let Some(dir) = dir else {
             return Err(PipelineError::NotFound(format!("recording {id}")));
         };
@@ -531,26 +507,19 @@ impl Outbox for SqliteOutbox {
     fn add_speech_spans(&mut self, recording_id: &str, spans: &[SpeechSpan]) -> Result<()> {
         let tx = self.conn.transaction().map_err(db)?;
         {
-            let mut stmt = tx
-                .prepare("INSERT INTO speech_spans (recording_id, start_ms, end_ms) VALUES (?1, ?2, ?3)")
-                .map_err(db)?;
+            let mut stmt = tx.prepare("INSERT INTO speech_spans (recording_id, start_ms, end_ms) VALUES (?1, ?2, ?3)").map_err(db)?;
             for s in spans {
-                stmt.execute(params![recording_id, to_i64(s.start_ms, "span start")?, to_i64(s.end_ms, "span end")?])
-                    .map_err(db)?;
+                stmt.execute(params![recording_id, to_i64(s.start_ms, "span start")?, to_i64(s.end_ms, "span end")?]).map_err(db)?;
             }
         }
         tx.commit().map_err(db)
     }
 
     fn speech_spans(&self, recording_id: &str) -> Result<Vec<SpeechSpan>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT start_ms, end_ms FROM speech_spans WHERE recording_id = ?1 ORDER BY start_ms, seq")
-            .map_err(db)?;
+        let mut stmt =
+            self.conn.prepare("SELECT start_ms, end_ms FROM speech_spans WHERE recording_id = ?1 ORDER BY start_ms, seq").map_err(db)?;
         let rows = stmt
-            .query_map(params![recording_id], |r| {
-                Ok(SpeechSpan { start_ms: from_i64(r.get(0)?), end_ms: from_i64(r.get(1)?) })
-            })
+            .query_map(params![recording_id], |r| Ok(SpeechSpan { start_ms: from_i64(r.get(0)?), end_ms: from_i64(r.get(1)?) }))
             .map_err(db)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
     }
@@ -618,14 +587,9 @@ impl Outbox for SqliteOutbox {
     fn interrupted_recordings(&self) -> Result<Vec<RecordingInfo>> {
         let tx = self.conn.unchecked_transaction().map_err(db)?;
         let ids: Vec<String> = {
-            let mut stmt = tx
-                .prepare("SELECT id FROM recordings WHERE state IN (?1, ?2) ORDER BY created_at_ms, rowid")
-                .map_err(db)?;
+            let mut stmt = tx.prepare("SELECT id FROM recordings WHERE state IN (?1, ?2) ORDER BY created_at_ms, rowid").map_err(db)?;
             let rows = stmt
-                .query_map(
-                    params![state_str(RecordingState::Recording), state_str(RecordingState::Paused)],
-                    |r| r.get(0),
-                )
+                .query_map(params![state_str(RecordingState::Recording), state_str(RecordingState::Paused)], |r| r.get(0))
                 .map_err(db)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
         };

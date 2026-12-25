@@ -13,8 +13,8 @@ use audio_pipeline::ipc::{
     ProcessCaptureSupport, RecorderStatus, RecordingInfo, RecordingState, SourceKind, SourceSpec, StartRequest,
 };
 use audio_pipeline::{
-    AudioBlock, AudioPlatform, BlockFlags, CaptureSource, EngineConfig, EventSink, PipelineError, Recorder,
-    Result as PipelineResult, SourceHealth, StreamFormat,
+    AudioBlock, AudioPlatform, BlockFlags, CaptureSource, EngineConfig, EventSink, PipelineError, Recorder, Result as PipelineResult,
+    SourceHealth, StreamFormat,
 };
 
 use crate::auth::token_store::{MemoryBackend, TokenStore};
@@ -94,12 +94,7 @@ pub fn status(phase: Phase) -> RecorderStatus {
 /// A consented request to record Zoom.
 pub fn start_request() -> StartRequest {
     StartRequest {
-        source: SourceSpec::ProcessTree {
-            root_pid: 1234,
-            root_started_at_ms: None,
-            exe_name: "Zoom.exe".into(),
-            label: "Zoom".into(),
-        },
+        source: SourceSpec::ProcessTree { root_pid: 1234, root_started_at_ms: None, exe_name: "Zoom.exe".into(), label: "Zoom".into() },
         microphone_id: None,
         record_microphone: true,
         consent_confirmed: true,
@@ -436,7 +431,12 @@ struct FakeExporter;
 
 impl Exporter for FakeExporter {
     fn export(&self, id: &str, format: ExportFormat, dir: &Path) -> PipelineResult<ExportResult> {
-        Ok(ExportResult { recording_id: id.to_string(), path: dir.join(format!("{id}.opus")).to_string_lossy().into_owned(), bytes: 1, format })
+        Ok(ExportResult {
+            recording_id: id.to_string(),
+            path: dir.join(format!("{id}.opus")).to_string_lossy().into_owned(),
+            bytes: 1,
+            format,
+        })
     }
 }
 
@@ -451,7 +451,9 @@ pub struct Harness {
 }
 
 impl Harness {
-    fn new(make_services: impl FnOnce(&Paths, &crate::settings::SettingsStore, &Log, &Arc<AtomicUsize>) -> Result<Services, IpcError>) -> Self {
+    fn new(
+        make_services: impl FnOnce(&Paths, &crate::settings::SettingsStore, &Log, &Arc<AtomicUsize>) -> Result<Services, IpcError>,
+    ) -> Self {
         let dir = TestDir::new("harness");
         let paths = Paths::new(dir.path().join("data"));
         let settings = SettingsStore::with_value(paths.settings_file(), default_settings(&dir.path().join("recordings")));

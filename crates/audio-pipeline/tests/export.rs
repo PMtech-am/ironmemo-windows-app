@@ -155,11 +155,11 @@ fn compaction_shrinks_long_silences_and_remaps_bookmarks() {
         (secs(6.0), Signal::Silence),
         (secs(3.0), Signal::Speech { clip, gain: 1.0 }),
     ]);
-    let builder = SyntheticPlatform::builder()
-        .unpaced()
-        .gated()
-        .microphone(SourceScript::new(mic, 16_000, 1))
-        .app(SourceScript::new(Signal::Silence, 48_000, 2));
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(mic, 16_000, 1)).app(SourceScript::new(
+        Signal::Silence,
+        48_000,
+        2,
+    ));
     let mut rig = Rig::new(builder, "compaction");
     let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
     rig.run_to(secs(2.0));

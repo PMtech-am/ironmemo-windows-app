@@ -95,13 +95,23 @@ fn outbox_persists_across_reopen() {
     assert!(segs[0].sealed && !segs[1].sealed);
     assert_eq!((segs[0].duration_samples, segs[0].sha256_hex.as_deref()), (1_440_000, Some("aa")));
     assert_eq!((segs[1].mic_sample_rate, segs[1].remote_sample_rate, segs[1].output_sample_rate), (16_000, 44_100, 48_000));
-    assert_eq!(o.speech_spans("a").expect("spans"), vec![SpeechSpan { start_ms: 0, end_ms: 900 }, SpeechSpan { start_ms: 3_000, end_ms: 4_500 }]);
+    assert_eq!(
+        o.speech_spans("a").expect("spans"),
+        vec![SpeechSpan { start_ms: 0, end_ms: 900 }, SpeechSpan { start_ms: 3_000, end_ms: 4_500 }]
+    );
     let interrupted = o.interrupted_recordings().expect("interrupted");
-    assert_eq!(interrupted.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"], "recording/paused rows are found for recovery");
+    assert_eq!(
+        interrupted.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"],
+        "recording/paused rows are found for recovery"
+    );
 
     // Clearing the error and finishing.
-    o.update_recording("a", &RecordingPatch { state: Some(RecordingState::SavedLocal), last_error: Some(String::new()), ..RecordingPatch::default() })
-        .expect("update");
+    o.update_recording(
+        "a",
+        &RecordingPatch { state: Some(RecordingState::SavedLocal), last_error: Some(String::new()), ..RecordingPatch::default() },
+    )
+    .expect("update");
     let a = o.get_recording("a").expect("get").expect("a");
     assert_eq!((a.state, a.last_error), (RecordingState::SavedLocal, None));
     assert!(matches!(o.update_recording("missing", &RecordingPatch::default()), Err(PipelineError::NotFound(_))));

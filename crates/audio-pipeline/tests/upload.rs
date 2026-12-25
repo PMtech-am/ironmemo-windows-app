@@ -319,14 +319,17 @@ fn ironmemo_backend_uploads_against_mock_server() {
             }),
         ),
         // stapel-auth's UserSerializer (`username` is generated and is not a display name).
-        ("GET", "/auth/api/v1/me/") => json_answer(200, json!({ "id": "u-1", "username": "user_550e8400", "email": "tester@example.test", "is_anonymous": false })),
+        ("GET", "/auth/api/v1/me/") => {
+            json_answer(200, json!({ "id": "u-1", "username": "user_550e8400", "email": "tester@example.test", "is_anonymous": false }))
+        }
         _ => stapel_error(404, "error.404.not_found", "Requested resource not found", json!({})),
     });
     let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
     assert_eq!(backend.id(), "ironmemo");
     let request = request_for(&file, &data, UploadResume::default());
     let progress = Mutex::new(Vec::new());
-    let outcome = backend.upload(&request, &|sent, total| progress.lock().unwrap_or_else(|p| p.into_inner()).push((sent, total))).expect("upload");
+    let outcome =
+        backend.upload(&request, &|sent, total| progress.lock().unwrap_or_else(|p| p.into_inner()).push((sent, total))).expect("upload");
     let receipt = match outcome {
         UploadOutcome::Uploaded(receipt) => receipt,
         other => panic!("expected an upload, got {other:?}"),
@@ -346,7 +349,11 @@ fn ironmemo_backend_uploads_against_mock_server() {
             assert_eq!(req.header("x-ironmemo-client"), None, "storage gets only what the presigned URL needs");
         } else {
             assert_eq!(req.header("authorization"), Some("Bearer test-access"));
-            assert!(req.header("x-ironmemo-client").is_some_and(|c| c.starts_with("desktop-windows/")), "{:?}", req.header("x-ironmemo-client"));
+            assert!(
+                req.header("x-ironmemo-client").is_some_and(|c| c.starts_with("desktop-windows/")),
+                "{:?}",
+                req.header("x-ironmemo-client")
+            );
         }
         let keyed = req.method == "POST" && req.path() == CREATE;
         assert_eq!(req.header("idempotency-key").is_some(), keyed, "only the create carries an Idempotency-Key");
@@ -417,7 +424,10 @@ fn ironmemo_backend_maps_402_to_rejected() {
     // Out of credits when the server recording is created.
     let server = MockServer::start(|req, _base| match req.path() {
         WORKSPACES => workspaces_answer(),
-        _ => json_answer(402, json!({ "code": "error.402.insufficient_credits", "message": "Not enough credits to process this recording." })),
+        _ => json_answer(
+            402,
+            json!({ "code": "error.402.insufficient_credits", "message": "Not enough credits to process this recording." }),
+        ),
     });
     let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
     let outcome = backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}).expect("an outcome, not an error");
@@ -680,7 +690,12 @@ fn ironmemo_backend_links_files_the_server_already_holds() {
     // The owner already holds the file: refused at create, nothing is created or sent.
     let server = MockServer::start(|req, _base| match req.path() {
         WORKSPACES => workspaces_answer(),
-        CREATE => stapel_error(409, "error.409.recording_upload_duplicate", "You already uploaded this file.", json!({ "recording_id": "rec-old" })),
+        CREATE => stapel_error(
+            409,
+            "error.409.recording_upload_duplicate",
+            "You already uploaded this file.",
+            json!({ "recording_id": "rec-old" }),
+        ),
         _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
     });
     let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
@@ -691,7 +706,12 @@ fn ironmemo_backend_links_files_the_server_already_holds() {
     let server = MockServer::start(|req, _base| match req.path() {
         WORKSPACES => workspaces_answer(),
         CREATE => json_answer(201, json!({ "id": "rec-42", "status": "created" })),
-        SESSION => stapel_error(409, "error.409.recording_upload_duplicate", "You already uploaded this file.", json!({ "recording_id": "rec-old" })),
+        SESSION => stapel_error(
+            409,
+            "error.409.recording_upload_duplicate",
+            "You already uploaded this file.",
+            json!({ "recording_id": "rec-old" }),
+        ),
         _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
     });
     let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
@@ -870,7 +890,10 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
     // Deleted, in a workspace this account is not in, or failed: the next attempt creates a new recording.
     for (status, body) in [
         (404, json!({ "localizable_error": "error.404.not_found", "error": "Not found.", "params": {} })),
-        (403, json!({ "localizable_error": "error.403.forbidden_workspace", "error": "You are not a member of this workspace.", "params": {} })),
+        (
+            403,
+            json!({ "localizable_error": "error.403.forbidden_workspace", "error": "You are not a member of this workspace.", "params": {} }),
+        ),
         (200, json!({ "id": "rec-42", "status": "error", "failure_reason": "upload_abandoned" })),
     ] {
         let answer_body = body.clone();
@@ -985,7 +1008,11 @@ impl UploadBackend for Flaky {
             return Ok(UploadOutcome::RetryLater {
                 after_ms: 0,
                 reason: "Offline.".into(),
-                resume: UploadResume { remote_recording_id: Some("srv-1".into()), upload_id: Some(format!("u-{n}")), completed_parts: vec![] },
+                resume: UploadResume {
+                    remote_recording_id: Some("srv-1".into()),
+                    upload_id: Some(format!("u-{n}")),
+                    completed_parts: vec![],
+                },
             });
         }
         self.inner.upload(request, progress)
@@ -1104,7 +1131,10 @@ fn make_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {
     let (duration, bytes, sha) = writer.seal().expect("seal");
     outbox.seal_segment(id, 0, duration, bytes, &sha).expect("seal row");
     outbox
-        .update_recording(id, &RecordingPatch { state: Some(RecordingState::SavedLocal), duration_ms: Some(2_000), ..RecordingPatch::default() })
+        .update_recording(
+            id,
+            &RecordingPatch { state: Some(RecordingState::SavedLocal), duration_ms: Some(2_000), ..RecordingPatch::default() },
+        )
         .expect("saved");
 }
 
@@ -1152,7 +1182,11 @@ fn uploader_parks_refusals_routes_local_export_and_cancels() {
         make_recording(&mut outbox, &root, id);
     }
     let export_dir = dir.path().join("exported");
-    let picky = Arc::new(Picky { inner: LocalExportBackend::new(export_dir.clone()), allow: AtomicBool::new(false), calls: Mutex::new(Vec::new()) });
+    let picky = Arc::new(Picky {
+        inner: LocalExportBackend::new(export_dir.clone()),
+        allow: AtomicBool::new(false),
+        calls: Mutex::new(Vec::new()),
+    });
     let local: Arc<dyn UploadBackend> = Arc::new(LocalExportBackend::new(export_dir.join("local")));
     let events = Arc::new(Collector::default());
     let handle = Uploader::spawn(

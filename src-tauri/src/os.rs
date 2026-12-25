@@ -71,9 +71,7 @@ pub fn play_wav_async(path: &Path) -> bool {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call (SND_ASYNC copies the name
     // before returning); `hmod` must be null with SND_FILENAME.
-    let ok = unsafe {
-        ffi::PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), ffi::SND_FILENAME | ffi::SND_ASYNC | ffi::SND_NODEFAULT)
-    };
+    let ok = unsafe { ffi::PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), ffi::SND_FILENAME | ffi::SND_ASYNC | ffi::SND_NODEFAULT) };
     ok != 0
 }
 
@@ -130,10 +128,7 @@ mod tests {
     #[test]
     fn distribution_is_inferred_from_the_install_location() {
         assert_eq!(detect_distribution(None), "msi");
-        assert_eq!(
-            detect_distribution(Some(Path::new(r"C:\Program Files\WindowsApps\IronMemo_1.0_x64\app.exe"))),
-            "msix"
-        );
+        assert_eq!(detect_distribution(Some(Path::new(r"C:\Program Files\WindowsApps\IronMemo_1.0_x64\app.exe"))), "msix");
         assert_eq!(detect_distribution(Some(Path::new(r"Z:\no-such-dir\ironmemo-recorder.exe"))), "msi");
         if option_env!("IRONMEMO_DISTRIBUTION").is_none() {
             assert_eq!(distribution(), "dev", "test builds are debug builds");

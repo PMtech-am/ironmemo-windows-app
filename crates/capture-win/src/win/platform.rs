@@ -35,9 +35,7 @@ impl WindowsAudioPlatform {
     /// Probe the OS build and check that the audio device enumerator can be created.
     pub fn new() -> Result<Self> {
         let os_build = os::build();
-        run_in_mta("capture-win-probe", || {
-            DeviceEnumerator::new().map(drop).map_err(|e| wasapi_error("audio device enumerator", &e))
-        })?;
+        run_in_mta("capture-win-probe", || DeviceEnumerator::new().map(drop).map_err(|e| wasapi_error("audio device enumerator", &e)))?;
         Ok(Self { os_build, process_capture: process_capture_support(os_build), keep_awake: Mutex::new(None) })
     }
 }
@@ -117,13 +115,10 @@ impl AudioPlatform for WindowsAudioPlatform {
         // is then in the snapshot.
         let sessions = run_in_mta("capture-win-sessions", || {
             let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error("audio device enumerator", &e))?;
-            Ok(render_sessions(&enumerator, false)
-                .into_iter()
-                .map(|s| SessionEntry { pid: s.pid, active: s.active })
-                .collect::<Vec<_>>())
+            Ok(render_sessions(&enumerator, false).into_iter().map(|s| SessionEntry { pid: s.pid, active: s.active }).collect::<Vec<_>>())
         })?;
-        let entries = process_snapshot(true)
-            .map_err(|e| PipelineError::SourceUnavailable(format!("process snapshot failed: {}", e.message())))?;
+        let entries =
+            process_snapshot(true).map_err(|e| PipelineError::SourceUnavailable(format!("process snapshot failed: {}", e.message())))?;
         let table = ProcessTable::new(entries);
         let groups = group_sources(&table, &sessions, std::process::id());
         Ok(groups

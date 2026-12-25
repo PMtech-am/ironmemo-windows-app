@@ -35,9 +35,9 @@ use super::{recover, Command, MixerMsg, Reporter, Role, SessionShared, SharedOut
 use crate::impls::resample::RubatoResampler;
 use crate::impls::util::{lock, position_of, samples_to_ms};
 use crate::{
-    AppEvent, AudioBlock, AudioPlatform, EngineConfig, Levels, PipelineError, RecordingInfo, RecordingPatch,
-    RecordingState, Resampler, Result, SourceHealth, WarningCode, DURATION_WARNING_LEAD_SECS, LEVELS_EVENT_HZ,
-    LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES, OPUS_FRAME_SAMPLES, PIPELINE_SAMPLE_RATE,
+    AppEvent, AudioBlock, AudioPlatform, EngineConfig, Levels, PipelineError, RecordingInfo, RecordingPatch, RecordingState, Resampler,
+    Result, SourceHealth, WarningCode, DURATION_WARNING_LEAD_SECS, LEVELS_EVENT_HZ, LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES,
+    OPUS_FRAME_SAMPLES, PIPELINE_SAMPLE_RATE,
 };
 
 const RATE: i64 = PIPELINE_SAMPLE_RATE as i64;
@@ -303,8 +303,7 @@ impl Feed {
         }
         let ratio = f64::from(PIPELINE_SAMPLE_RATE) / f64::from(block.sample_rate);
         let deviation = pos - (self.anchor + self.expected.round() as i64);
-        let realign =
-            !self.aligned || block.flags.discontinuity || block.sample_rate != self.rate || deviation.abs() > REALIGN;
+        let realign = !self.aligned || block.flags.discontinuity || block.sample_rate != self.rate || deviation.abs() > REALIGN;
         if realign {
             self.flush(buf, lower, upper)?;
             if self.resampler.is_none() || block.sample_rate != self.rate {
@@ -821,11 +820,7 @@ impl Mixer {
             }
             SourceHealth::TargetExited => {
                 if role == Role::Remote {
-                    self.reporter.raise(
-                        WarningCode::SourceExited,
-                        "The captured application exited; the microphone keeps recording.",
-                        at,
-                    );
+                    self.reporter.raise(WarningCode::SourceExited, "The captured application exited; the microphone keeps recording.", at);
                 }
             }
             SourceHealth::ExclusiveMode => {
@@ -1161,11 +1156,7 @@ impl Mixer {
         match self.platform.free_disk_bytes(&self.dir) {
             Ok(free) if free < LOW_DISK_STOP_BYTES => {
                 self.reporter.clear(WarningCode::LowDisk, at);
-                self.reporter.raise(
-                    WarningCode::LowDisk,
-                    "Free disk space is critically low; the recording was stopped and saved.",
-                    at,
-                );
+                self.reporter.raise(WarningCode::LowDisk, "Free disk space is critically low; the recording was stopped and saved.", at);
                 Err(StopReason::LowDisk)
             }
             Ok(free) if free < LOW_DISK_WARN_BYTES => {

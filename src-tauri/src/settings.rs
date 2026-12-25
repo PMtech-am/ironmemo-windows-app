@@ -180,11 +180,7 @@ pub fn validate(settings: &Settings) -> Result<(), IpcError> {
         )));
     }
     if !SEGMENT_RANGE.contains(&settings.segment_seconds) {
-        return Err(invalid_argument(format!(
-            "segmentSeconds must be within {}..={}",
-            SEGMENT_RANGE.start(),
-            SEGMENT_RANGE.end()
-        )));
+        return Err(invalid_argument(format!("segmentSeconds must be within {}..={}", SEGMENT_RANGE.start(), SEGMENT_RANGE.end())));
     }
     if settings.recordings_dir.is_empty()
         || settings.recordings_dir.len() > MAX_TEXT_LEN

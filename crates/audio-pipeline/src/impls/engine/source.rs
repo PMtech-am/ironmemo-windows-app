@@ -115,17 +115,7 @@ fn start_thread(
     };
     let join = std::thread::Builder::new().name(name).spawn(move || {
         let waiting = source.is_none();
-        let mut worker = Worker {
-            platform,
-            spec,
-            role,
-            gen,
-            tx,
-            stop: flag,
-            last_end_ns: None,
-            recovering: waiting,
-            retrying: waiting,
-        };
+        let mut worker = Worker { platform, spec, role, gen, tx, stop: flag, last_end_ns: None, recovering: waiting, retrying: waiting };
         worker.run(source);
     })?;
     Ok(SourceHandle { role, gen, stop, join: Some(join) })
@@ -219,8 +209,7 @@ impl Worker {
                         tracing::debug!(role = ?self.role, error = %e, "stop of the lost source failed");
                     }
                     // A replacement that failed before delivering anything is not reopened in a tight loop.
-                    let outcome =
-                        if self.recovering { self.give_up_or_retry("the device failed again".into()) } else { self.reopen() };
+                    let outcome = if self.recovering { self.give_up_or_retry("the device failed again".into()) } else { self.reopen() };
                     match outcome {
                         Reopen::Opened(next) => {
                             source = next;
@@ -273,8 +262,7 @@ impl Worker {
                     audio_since_poll += block.duration();
                     last_data = Instant::now();
                     idle_reported = false;
-                    self.last_end_ns =
-                        Some(block.timestamp_ns.saturating_add(u64::try_from(block.duration().as_nanos()).unwrap_or(0)));
+                    self.last_end_ns = Some(block.timestamp_ns.saturating_add(u64::try_from(block.duration().as_nanos()).unwrap_or(0)));
                     if !self.send(MixerMsg::Block { role: self.role, gen: self.gen, block }) {
                         return Exit::Stop;
                     }

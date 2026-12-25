@@ -73,6 +73,7 @@ for needle, why in [
     ("tauri build", "Tauri bundle (NSIS/MSI)"),
     ("makeappx", "MSIX packaging"),
     ("check-ipc-sync.mjs", "IPC contract gate"),
+    ("check-fmt.mjs", "format gate (D49)"),
 ]:
     if needle not in joined:
         problems.append(f"no step runs {needle!r} ({why})")

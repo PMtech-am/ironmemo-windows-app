@@ -47,10 +47,7 @@ pub mod os {
     /// application manifest (Tauri's default manifest has no `supportedOS`, so GetVersionEx reports 6.2).
     /// Returns `None` if the call fails.
     pub fn version() -> Option<(u32, u32, u32)> {
-        let mut info = OSVERSIONINFOW {
-            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-            ..Default::default()
-        };
+        let mut info = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
         // SAFETY: `info` is a properly sized OSVERSIONINFOW owned by this frame.
         let status = unsafe { RtlGetVersion(&mut info) };
         if status.is_ok() {

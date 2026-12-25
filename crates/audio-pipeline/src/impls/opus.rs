@@ -59,8 +59,7 @@ impl LibopusEncoder {
         if rc != unsafe_ffi::OPUS_OK {
             return Err(PipelineError::Codec(format!("OPUS_GET_LOOKAHEAD failed ({rc})")));
         }
-        enc.pre_skip = u16::try_from(lookahead)
-            .map_err(|_| PipelineError::Codec(format!("unexpected opus lookahead {lookahead}")))?;
+        enc.pre_skip = u16::try_from(lookahead).map_err(|_| PipelineError::Codec(format!("unexpected opus lookahead {lookahead}")))?;
         Ok(enc)
     }
 

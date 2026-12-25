@@ -164,8 +164,5 @@ fn default_position(app: &AppHandle) -> Option<IndicatorPosition> {
     let scale = monitor.scale_factor();
     let width = (FULL_SIZE.0 * scale).round() as i32;
     let margin = (EDGE_MARGIN * scale).round() as i32;
-    Some(IndicatorPosition {
-        x: area.position.x + area.size.width as i32 - width - margin,
-        y: area.position.y + margin,
-    })
+    Some(IndicatorPosition { x: area.position.x + area.size.width as i32 - width - margin, y: area.position.y + margin })
 }

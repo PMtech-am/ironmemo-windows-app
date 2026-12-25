@@ -32,8 +32,7 @@ mod helper {
     use capture_win::hresult::{hresult_hex, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED};
     use capture_win::render::{render_tone, ToneSpec, MAX_TONE};
     use wasapi::{
-        calculate_period_100ns, initialize_mta, Device, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError,
-        WaveFormat,
+        calculate_period_100ns, initialize_mta, Device, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
     };
     use windows::Win32::Media::Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED;
 
@@ -205,9 +204,8 @@ mod helper {
         };
 
         let (default_period, _min_period) = client.get_device_period().map_err(|e| failed("device period", &e))?;
-        let period = client
-            .calculate_aligned_period_near(default_period, Some(128), &format)
-            .map_err(|e| failed("period alignment", &e))?;
+        let period =
+            client.calculate_aligned_period_near(default_period, Some(128), &format).map_err(|e| failed("period alignment", &e))?;
         let mut mode = StreamMode::EventsExclusive { period_hns: period };
         match client.initialize_client(&format, Direction::Render, mode, None) {
             Ok(()) => {}
@@ -247,9 +245,7 @@ mod helper {
         let deadline = Instant::now() + duration;
         let result = (|| {
             while Instant::now() < deadline {
-                event
-                    .wait_for_event(1_000)
-                    .map_err(|_| Outcome::Failed("the device stopped requesting audio (event timeout)".into()))?;
+                event.wait_for_event(1_000).map_err(|_| Outcome::Failed("the device stopped requesting audio (event timeout)".into()))?;
                 render.write_to_device(&silence, None).map_err(|e| failed("write", &e))?;
             }
             Ok(())

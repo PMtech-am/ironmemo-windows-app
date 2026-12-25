@@ -20,11 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::{
-    AppSource, AudioBlock, AudioPlatform, BlockFlags, CaptureSource, MicrophoneInfo, PipelineError,
-    PlatformCapabilities, Result, SourceHealth, SourceKind, SourceSpec, StreamFormat,
-};
 use crate::ipc::ProcessCaptureSupport;
+use crate::{
+    AppSource, AudioBlock, AudioPlatform, BlockFlags, CaptureSource, MicrophoneInfo, PipelineError, PlatformCapabilities, Result,
+    SourceHealth, SourceKind, SourceSpec, StreamFormat,
+};
 
 /// Virtual time zero as a monotonic timestamp (non-zero so that "0" never looks like a valid time).
 pub const EPOCH_NS: u64 = 1_000_000_000;
@@ -722,12 +722,7 @@ impl CaptureSource for SyntheticSource {
                     if now >= deadline {
                         return Ok(None);
                     }
-                    st = self
-                        .inner
-                        .cond
-                        .wait_timeout(st, deadline - now)
-                        .map(|(g, _)| g)
-                        .unwrap_or_else(|p| p.into_inner().0);
+                    st = self.inner.cond.wait_timeout(st, deadline - now).map(|(g, _)| g).unwrap_or_else(|p| p.into_inner().0);
                 }
             }
         }
@@ -762,13 +757,7 @@ impl CaptureSource for SyntheticSource {
         if self.script.exit_at.is_some_and(|e| now >= e) {
             return SourceHealth::TargetExited;
         }
-        self.script
-            .health_events
-            .iter()
-            .rev()
-            .find(|(t, _)| *t <= now)
-            .map(|(_, h)| h.clone())
-            .unwrap_or(SourceHealth::Ok)
+        self.script.health_events.iter().rev().find(|(t, _)| *t <= now).map(|(_, h)| h.clone()).unwrap_or(SourceHealth::Ok)
     }
 }
 
@@ -813,10 +802,7 @@ mod tests {
     fn device_loss_fires_once_and_the_reopened_source_resumes_after_the_gap() {
         let p = SyntheticPlatform::builder()
             .unpaced()
-            .microphone(
-                SourceScript::new(Signal::Silence, 48_000, 1)
-                    .device_lost_at(Duration::from_millis(20), Duration::from_millis(100)),
-            )
+            .microphone(SourceScript::new(Signal::Silence, 48_000, 1).device_lost_at(Duration::from_millis(20), Duration::from_millis(100)))
             .build();
         let spec = SourceSpec::Microphone { device_id: None, label: "m".into() };
         let mut s = p.open(&spec).expect("open");

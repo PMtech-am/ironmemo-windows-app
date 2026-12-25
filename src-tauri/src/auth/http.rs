@@ -201,10 +201,8 @@ mod tests {
 
     #[test]
     fn code_exchange_posts_the_pkce_form_and_parses_the_grant() {
-        let (url, server) = serve_once(
-            "200 OK",
-            r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":"3600","token_type":"Bearer"}"#,
-        );
+        let (url, server) =
+            serve_once("200 OK", r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":"3600","token_type":"Bearer"}"#);
         let endpoint = UreqTokenEndpoint::with_agent(loopback_agent(), &url, "desktop-client");
         let grant = endpoint.exchange_code("auth-code-1", "verifier-1").unwrap();
         assert_eq!(grant.access_token, "at-1");
@@ -233,9 +231,14 @@ mod tests {
         assert!(server.join().unwrap().contains("grant_type=refresh_token"));
 
         assert!(matches!(interpret_response(503, None), Err(AuthError::Network(_))));
-        assert!(matches!(interpret_response(400, Some(serde_json::json!({"error":"invalid_client"}))), Err(AuthError::Protocol(m)) if m.contains("invalid_client")));
+        assert!(
+            matches!(interpret_response(400, Some(serde_json::json!({"error":"invalid_client"}))), Err(AuthError::Protocol(m)) if m.contains("invalid_client"))
+        );
         assert!(matches!(interpret_response(200, Some(serde_json::json!({"token_type":"bearer"}))), Err(AuthError::Protocol(_))));
-        assert!(matches!(interpret_response(200, Some(serde_json::json!({"access_token":"a","token_type":"mac"}))), Err(AuthError::Protocol(_))));
+        assert!(matches!(
+            interpret_response(200, Some(serde_json::json!({"access_token":"a","token_type":"mac"}))),
+            Err(AuthError::Protocol(_))
+        ));
         let grant = interpret_response(200, Some(serde_json::json!({"access_token":"a"}))).unwrap();
         assert_eq!(grant.expires_in, DEFAULT_EXPIRES_IN);
         assert!(grant.refresh_token.is_none());

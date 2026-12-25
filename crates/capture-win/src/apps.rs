@@ -46,15 +46,7 @@ const SHELL_OR_SYSTEM: [&str; 21] = [
 ];
 
 /// Chromium-family browsers: every tab is captured together (`SourceNote::AllBrowserTabs`).
-const BROWSERS: [&str; 7] = [
-    "chrome.exe",
-    "msedge.exe",
-    "brave.exe",
-    "opera.exe",
-    "vivaldi.exe",
-    "chromium.exe",
-    "arc.exe",
-];
+const BROWSERS: [&str; 7] = ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chromium.exe", "arc.exe"];
 
 /// Executable names of the recognised meeting apps (lowercase).
 const KNOWN_EXES: [(&str, KnownApp); 11] = [
@@ -137,10 +129,7 @@ pub fn known_app(exe_name: &str, package_family: Option<&str>) -> Option<KnownAp
     }
     let family = package_family?;
     let package = family.split('_').next().unwrap_or(family);
-    KNOWN_PACKAGES
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(package))
-        .map(|(_, app)| *app)
+    KNOWN_PACKAGES.iter().find(|(name, _)| name.eq_ignore_ascii_case(package)).map(|(_, app)| *app)
 }
 
 /// Display label of a recognised app.
@@ -391,13 +380,7 @@ mod tests {
     }
 
     fn packaged(pid: u32, parent: u32, exe: &str, created: u64, family: &str) -> ProcEntry {
-        ProcEntry {
-            pid,
-            parent_pid: parent,
-            exe_name: exe.to_string(),
-            created: Some(created),
-            package_family: Some(family.into()),
-        }
+        ProcEntry { pid, parent_pid: parent, exe_name: exe.to_string(), created: Some(created), package_family: Some(family.into()) }
     }
 
     fn session(pid: u32, active: bool) -> SessionEntry {
@@ -517,10 +500,7 @@ mod tests {
         let groups = group_sources(&table, &[session(8001, true)], 1);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].known_app, Some(KnownApp::Whatsapp));
-        assert_eq!(
-            known_app("Unknown.exe", Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm")),
-            Some(KnownApp::Whatsapp)
-        );
+        assert_eq!(known_app("Unknown.exe", Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm")), Some(KnownApp::Whatsapp));
         assert_eq!(known_app("x.exe", Some("MSTeams_8wekyb3d8bbwe")), Some(KnownApp::Teams));
         assert_eq!(known_app("x.exe", Some("Contoso.App_abc")), None);
     }
@@ -547,8 +527,7 @@ mod tests {
         procs.push(p(1500, 1000, "ironmemo-recorder.exe", Some(20)));
         procs.push(p(1600, 4, "svchost.exe", None));
         let table = ProcessTable::new(procs);
-        let sessions =
-            [session(1500, true), session(1600, true), session(1000, true), session(0, true), session(4242, true)];
+        let sessions = [session(1500, true), session(1600, true), session(1000, true), session(0, true), session(4242, true)];
         assert!(group_sources(&table, &sessions, 1500).is_empty());
     }
 

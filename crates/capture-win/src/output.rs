@@ -76,8 +76,7 @@ pub fn should_move(current: &OutputCandidate, best: &OutputCandidate) -> bool {
     if best.id == current.id {
         return false;
     }
-    best.activity > current.activity
-        || (best.activity == current.activity && best.is_console_default && !current.is_console_default)
+    best.activity > current.activity || (best.activity == current.activity && best.is_console_default && !current.is_console_default)
 }
 
 #[cfg(test)]
@@ -122,7 +121,11 @@ mod tests {
 
     #[test]
     fn ties_go_to_the_console_default_then_communications() {
-        let quiet = [c("a", false, false, OutputActivity::Silent), c("comms", false, true, OutputActivity::Silent), c("console", true, false, OutputActivity::Silent)];
+        let quiet = [
+            c("a", false, false, OutputActivity::Silent),
+            c("comms", false, true, OutputActivity::Silent),
+            c("console", true, false, OutputActivity::Silent),
+        ];
         assert_eq!(choose_output(&quiet), Some(2));
         let no_console = [c("a", false, false, OutputActivity::Other), c("comms", false, true, OutputActivity::Other)];
         assert_eq!(choose_output(&no_console), Some(1));

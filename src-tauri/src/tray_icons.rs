@@ -270,14 +270,7 @@ mod tests {
 
     #[test]
     fn every_state_renders_a_distinct_icon() {
-        let states = [
-            TrayState::Idle,
-            TrayState::Recording,
-            TrayState::Paused,
-            TrayState::Uploading,
-            TrayState::Offline,
-            TrayState::Error,
-        ];
+        let states = [TrayState::Idle, TrayState::Recording, TrayState::Paused, TrayState::Uploading, TrayState::Offline, TrayState::Error];
         let icons: Vec<Vec<u8>> = states.iter().map(|s| render(&view(*s), None)).collect();
         for (state, icon) in states.iter().zip(&icons) {
             assert_eq!(icon.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);

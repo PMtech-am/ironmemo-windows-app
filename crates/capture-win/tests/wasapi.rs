@@ -289,14 +289,15 @@ fn spectral_peak(samples: &[f32], sample_rate: u32) -> (f64, f64) {
     fft.process(&mut input, &mut spectrum).expect("fft");
     let magnitude: Vec<f64> = spectrum.iter().map(|c| c.norm()).collect();
     // Bin 0 (DC) is left out of the search.
-    let (k, _) = magnitude[1..]
-        .iter()
-        .enumerate()
-        .fold((1, 0.0_f64), |best, (i, &m)| if m > best.1 { (i + 1, m) } else { best });
+    let (k, _) = magnitude[1..].iter().enumerate().fold((1, 0.0_f64), |best, (i, &m)| if m > best.1 { (i + 1, m) } else { best });
     let offset = if k + 1 < magnitude.len() {
         let (a, b, c) = (magnitude[k - 1].max(1e-30).ln(), magnitude[k].max(1e-30).ln(), magnitude[k + 1].max(1e-30).ln());
         let denominator = a - 2.0 * b + c;
-        if denominator.abs() > f64::EPSILON { 0.5 * (a - c) / denominator } else { 0.0 }
+        if denominator.abs() > f64::EPSILON {
+            0.5 * (a - c) / denominator
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -404,12 +405,7 @@ fn dead_pid_is_rejected() {
     player.kill();
     // The `Child` still holds a handle, so the PID cannot be reused yet: the process object is exited.
     for root_started_at_ms in [Some(started), None] {
-        let spec = SourceSpec::ProcessTree {
-            root_pid: pid,
-            root_started_at_ms,
-            exe_name: HELPER_EXE.into(),
-            label: "tone-player".into(),
-        };
+        let spec = SourceSpec::ProcessTree { root_pid: pid, root_started_at_ms, exe_name: HELPER_EXE.into(), label: "tone-player".into() };
         match platform.open(&spec) {
             Err(PipelineError::SourceUnavailable(message)) => println!("exited child {pid}: {message}"),
             Err(other) => panic!("exited child {pid}: wrong error {other:?}"),
@@ -575,9 +571,8 @@ fn exclusive_mode_is_reported() {
         Ok(mut source) => match source.start() {
             Err(PipelineError::ExclusiveMode) => "start".to_string(),
             Err(other) => panic!("starting loopback of an exclusively held device: wrong error {other:?}"),
-            Ok(()) => wait_for_exclusive(source.as_mut()).unwrap_or_else(|| {
-                panic!("loopback of an exclusively held device reports nothing: health {:?}", source.health())
-            }),
+            Ok(()) => wait_for_exclusive(source.as_mut())
+                .unwrap_or_else(|| panic!("loopback of an exclusively held device reports nothing: health {:?}", source.health())),
         },
     };
     println!("device already exclusive: reported at {at_open}");
@@ -653,10 +648,7 @@ fn app_sources_list_playing_child() {
             source.notes
         );
     }
-    let entry = sources
-        .iter()
-        .find(|s| s.root_pid == pid)
-        .unwrap_or_else(|| panic!("the playing child {pid} is not a listed root"));
+    let entry = sources.iter().find(|s| s.root_pid == pid).unwrap_or_else(|| panic!("the playing child {pid} is not a listed root"));
     assert!(entry.exe_name.eq_ignore_ascii_case(HELPER_EXE), "exe {}", entry.exe_name);
     assert_eq!(entry.label, "tone-player");
     assert!(entry.has_audio_session && entry.playing, "{entry:?}");
@@ -726,10 +718,7 @@ fn own_process_tone_is_captured() {
     source.stop().expect("stop");
     save_evidence("own_process_tone_is_captured", &captured);
     assert_tone("own process", &captured);
-    assert!(matches!(
-        platform.play_test_tone(1_000.0, Duration::ZERO, 0.1),
-        Err(PipelineError::InvalidArgument(_))
-    ));
+    assert!(matches!(platform.play_test_tone(1_000.0, Duration::ZERO, 0.1), Err(PipelineError::InvalidArgument(_))));
 }
 
 #[test]

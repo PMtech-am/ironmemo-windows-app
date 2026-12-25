@@ -61,8 +61,8 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
+      - name: cargo fmt (frozen contract files keep their layout, D49)
+        run: node scripts/gates/check-fmt.mjs
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

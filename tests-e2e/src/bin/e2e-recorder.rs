@@ -40,12 +40,10 @@ fn run() -> Result<(), String> {
     };
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("data dir: {e}"))?;
 
-    let platform: Arc<dyn AudioPlatform> =
-        Arc::new(capture_win::WindowsAudioPlatform::new().map_err(|e| format!("platform: {e}"))?);
+    let platform: Arc<dyn AudioPlatform> = Arc::new(capture_win::WindowsAudioPlatform::new().map_err(|e| format!("platform: {e}"))?);
     let outbox = SqliteOutbox::open(&outbox_path(&data_dir)).map_err(|e| format!("outbox: {e}"))?;
     let events: Arc<dyn EventSink> = Arc::new(StderrSink);
-    let mut engine =
-        Engine::new(platform, Box::new(outbox), events, engine_config(&data_dir)).map_err(|e| format!("engine: {e}"))?;
+    let mut engine = Engine::new(platform, Box::new(outbox), events, engine_config(&data_dir)).map_err(|e| format!("engine: {e}"))?;
 
     let request = StartRequest {
         source: SourceSpec::ProcessTree {

@@ -188,10 +188,7 @@ impl TrayTracker {
         let upload_percent = if self.uploading.is_empty() {
             None
         } else {
-            let (sent, total) = self
-                .uploading
-                .values()
-                .fold((0u64, 0u64), |(s, t), (a, b)| (s.saturating_add(*a), t.saturating_add(*b)));
+            let (sent, total) = self.uploading.values().fold((0u64, 0u64), |(s, t), (a, b)| (s.saturating_add(*a), t.saturating_add(*b)));
             let percent = sent.min(total).saturating_mul(100).checked_div(total).unwrap_or(0);
             Some(u8::try_from(percent).unwrap_or(100))
         };
@@ -338,13 +335,7 @@ mod tests {
     }
 
     fn progress(id: &str, state: RecordingState, sent: u64, total: u64) -> AppEvent {
-        AppEvent::UploadProgress(UploadProgress {
-            recording_id: id.into(),
-            sent_bytes: sent,
-            total_bytes: total,
-            state,
-            message: None,
-        })
+        AppEvent::UploadProgress(UploadProgress { recording_id: id.into(), sent_bytes: sent, total_bytes: total, state, message: None })
     }
 
     #[test]

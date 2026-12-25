@@ -169,7 +169,10 @@ mod tests {
         assert!(harness.calls().iter().all(|c| !c.starts_with("vad_compaction")), "nothing changed, nothing sent");
         after.vad_compaction = !before.vad_compaction;
         apply_live_settings(services, &before, &after);
-        assert_eq!(harness.calls().last().map(String::as_str), Some(if after.vad_compaction { "vad_compaction true" } else { "vad_compaction false" }));
+        assert_eq!(
+            harness.calls().last().map(String::as_str),
+            Some(if after.vad_compaction { "vad_compaction true" } else { "vad_compaction false" })
+        );
     }
 
     #[cfg(not(feature = "integrated"))]
@@ -178,10 +181,8 @@ mod tests {
         use audio_pipeline::ipc::IpcErrorCode;
         let paths = Paths::new(PathBuf::from(r"D:\Data"));
         let settings = default_settings(Path::new(r"D:\Rec"));
-        let tokens = Arc::new(crate::auth::token_store::TokenStore::new(
-            Box::new(crate::auth::token_store::MemoryBackend::default()),
-            None,
-        ));
+        let tokens =
+            Arc::new(crate::auth::token_store::TokenStore::new(Box::new(crate::auth::token_store::MemoryBackend::default()), None));
         let events: Arc<dyn EventSink> = Arc::new(crate::test_support::CollectingSink::default());
         let ctx = ServiceContext { paths: &paths, settings: &settings, events, tokens };
         let err = build_services(&ctx).err().expect("no engine in this build");

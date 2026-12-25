@@ -628,8 +628,7 @@ mod tests {
     #[test]
     fn writer_output_scans_clean_and_torn_tails_are_detected() {
         let packet = [0xfcu8, 1, 2, 3, 4, 5];
-        let mut w = OggOpusWriter::new(Cursor::new(Vec::new()), 7, &OpusHead::new(2, 312), &OpusTags::new("v"))
-            .expect("writer");
+        let mut w = OggOpusWriter::new(Cursor::new(Vec::new()), 7, &OpusHead::new(2, 312), &OpusTags::new("v")).expect("writer");
         for _ in 0..120 {
             w.push_packet(&packet).expect("push");
         }
@@ -653,8 +652,7 @@ mod tests {
     #[test]
     fn finish_rewrites_the_last_page_when_nothing_is_pending() {
         let packet = [0xfcu8, 9, 9];
-        let mut w = OggOpusWriter::new(Cursor::new(Vec::new()), 9, &OpusHead::new(2, 312), &OpusTags::new("v"))
-            .expect("writer");
+        let mut w = OggOpusWriter::new(Cursor::new(Vec::new()), 9, &OpusHead::new(2, 312), &OpusTags::new("v")).expect("writer");
         for _ in 0..3 {
             w.push_packet(&packet).expect("push");
         }

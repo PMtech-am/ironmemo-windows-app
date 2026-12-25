@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use audio_pipeline::{AudioBlock, BlockFlags, CaptureSource, PipelineError, Result, SourceHealth, SourceSpec, StreamFormat};
 use wasapi::{
-    AudioCaptureClient, AudioClient, BufferInfo, Device, DeviceEnumerator, Direction, DisconnectReason, EventCallbacks,
-    EventRegistration, Handle, Role, SampleType, StreamMode, WasapiError, WaveFormat,
+    AudioCaptureClient, AudioClient, BufferInfo, Device, DeviceEnumerator, Direction, DisconnectReason, EventCallbacks, EventRegistration,
+    Handle, Role, SampleType, StreamMode, WasapiError, WaveFormat,
 };
 use windows::core::w;
 use windows::Win32::Foundation::HANDLE;
@@ -274,14 +274,9 @@ impl CaptureSource for WasapiSource {
         if self.target.as_ref().is_some_and(ProcessHandle::has_exited) {
             return Err(PipelineError::TargetExited);
         }
-        let commands = self
-            .commands
-            .as_ref()
-            .ok_or_else(|| PipelineError::InvalidState("the source has no capture thread".into()))?;
+        let commands = self.commands.as_ref().ok_or_else(|| PipelineError::InvalidState("the source has no capture thread".into()))?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        commands
-            .send(Command::Start(reply_tx))
-            .map_err(|_| PipelineError::SourceUnavailable("the capture thread has ended".into()))?;
+        commands.send(Command::Start(reply_tx)).map_err(|_| PipelineError::SourceUnavailable("the capture thread has ended".into()))?;
         match reply_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => {
                 self.started = true;
@@ -315,10 +310,7 @@ impl CaptureSource for WasapiSource {
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
-                let fatal = self
-                    .shared
-                    .fatal()
-                    .unwrap_or_else(|| Fatal::Failed("the capture thread ended unexpectedly".into()));
+                let fatal = self.shared.fatal().unwrap_or_else(|| Fatal::Failed("the capture thread ended unexpectedly".into()));
                 let error = fatal.to_error();
                 self.fatal = Some(fatal);
                 Err(error)
@@ -586,7 +578,12 @@ impl Stream {
         Fatal::from_failure(self.resolve(wasapi_failure(error)), self.context)
     }
 
-    fn capture_loop(&mut self, commands: &Receiver<Command>, blocks: &SyncSender<Message>, shared: &Shared) -> std::result::Result<(), Fatal> {
+    fn capture_loop(
+        &mut self,
+        commands: &Receiver<Command>,
+        blocks: &SyncSender<Message>,
+        shared: &Shared,
+    ) -> std::result::Result<(), Fatal> {
         let started = Instant::now();
         let started_ns = qpc_now_ns();
         loop {
@@ -627,7 +624,11 @@ impl Stream {
         match fill_plan(self.next_expected_ns, started_ns, drained_at_ns, self.filling) {
             Fill::Wait => true,
             Fill::Skip { to } => {
-                tracing::info!("{}: no capture for {} s (system sleep?); the gap is left to the engine", self.context, (to - self.next_expected_ns.unwrap_or(started_ns)) / 1_000_000_000);
+                tracing::info!(
+                    "{}: no capture for {} s (system sleep?); the gap is left to the engine",
+                    self.context,
+                    (to - self.next_expected_ns.unwrap_or(started_ns)) / 1_000_000_000
+                );
                 self.next_expected_ns = Some(to);
                 self.filling = false;
                 self.pending_discontinuity = true;
@@ -811,10 +812,8 @@ fn estimate_timestamp(next_expected_ns: Option<u64>, clock_ns: u64) -> (u64, boo
 /// Activate per-process loopback (include tree) and initialise it: float32 / 48 kHz / stereo with
 /// autoconvert, PCM16 if the float format is refused. `GetMixFormat` does not work on this client.
 fn open_process_client(pid: u32, context: &str) -> Result<(AudioClient, WaveFormat)> {
-    let candidates = [
-        WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None),
-        WaveFormat::new(16, 16, SampleType::Int, 48_000, 2, None),
-    ];
+    let candidates =
+        [WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None), WaveFormat::new(16, 16, SampleType::Int, 48_000, 2, None)];
     let mut last_error = None;
     for format in candidates {
         // `include_tree = true` is PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE (false would EXCLUDE).
@@ -1129,11 +1128,7 @@ impl ProcessMonitor {
         }
         let elapsed = now.duration_since(self.window_start);
         if elapsed >= DETECTOR_WINDOW {
-            let rms = if self.window_samples == 0 {
-                0.0
-            } else {
-                (self.window_sum_squares / self.window_samples as f64).sqrt() as f32
-            };
+            let rms = if self.window_samples == 0 { 0.0 } else { (self.window_sum_squares / self.window_samples as f64).sqrt() as f32 };
             let suspected = self.detector.update(rms, self.window_peak, elapsed);
             shared.protected_audio.store(suspected, Ordering::Relaxed);
             self.window_start = now;

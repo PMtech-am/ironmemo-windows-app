@@ -48,10 +48,7 @@ pub fn position_of(ts_ns: u64, origin_ns: u64) -> i64 {
 
 /// Current wall-clock time as Unix epoch milliseconds (0 if the clock is before 1970).
 pub fn unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)).unwrap_or(0)
 }
 
 /// Lowercase hex SHA-256 of a byte slice.
@@ -135,9 +132,7 @@ pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     }
     let upper = out.split('.').next().unwrap_or("").to_ascii_uppercase();
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && upper.as_bytes()[3].is_ascii_digit());
+        || ((upper.starts_with("COM") || upper.starts_with("LPT")) && upper.len() == 4 && upper.as_bytes()[3].is_ascii_digit());
     if reserved {
         out.insert(0, '_');
     }

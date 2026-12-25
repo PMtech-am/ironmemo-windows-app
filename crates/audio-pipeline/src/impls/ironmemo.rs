@@ -204,10 +204,19 @@ enum Forget {
 
 /// Why an attempt stopped before the receipt.
 enum Stop {
-    Retry { after_ms: u64, reason: String, forget: Forget },
-    Reject { code: String, message: String },
+    Retry {
+        after_ms: u64,
+        reason: String,
+        forget: Forget,
+    },
+    Reject {
+        code: String,
+        message: String,
+    },
     /// The server already holds this file in the recording `remote_id`: nothing more to send.
-    AlreadyStored { remote_id: String },
+    AlreadyStored {
+        remote_id: String,
+    },
     Fail(PipelineError),
 }
 
@@ -443,8 +452,8 @@ impl IronMemoBackend {
             return Err(classify(&reply));
         }
         let v = parse_json(&reply.body).ok_or_else(|| unexpected("the workspace list is not JSON"))?;
-        let id = pick_workspace(&v)
-            .ok_or_else(|| Stop::Reject { code: "client.no_workspace".into(), message: NO_WORKSPACE_MESSAGE.into() })?;
+        let id =
+            pick_workspace(&v).ok_or_else(|| Stop::Reject { code: "client.no_workspace".into(), message: NO_WORKSPACE_MESSAGE.into() })?;
         *self.workspace.lock().unwrap_or_else(|p| p.into_inner()) = Some(id.clone());
         Ok(id)
     }
@@ -568,7 +577,8 @@ impl IronMemoBackend {
             return Err(classify(&reply));
         }
         let v = parse_json(&reply.body).ok_or_else(|| unexpected("the upload session is not JSON"))?;
-        let storage_url = find_text(&v, &["presigned_url", "url", "upload_url"]).ok_or_else(|| unexpected("the upload session has no address"))?;
+        let storage_url =
+            find_text(&v, &["presigned_url", "url", "upload_url"]).ok_or_else(|| unexpected("the upload session has no address"))?;
         let upload_id = find_text(&v, &["upload_id", "id"]).ok_or_else(|| unexpected("the upload session has no id"))?;
         Ok(Session { storage_url, upload_id })
     }
@@ -820,13 +830,7 @@ fn entitlement_from(v: &Value) -> Entitlement {
         (Some(false), Some(0)) if nothing_left(credits_balance) => Some(false),
         _ => None,
     });
-    Entitlement {
-        plan: find_text(v, &["plan", "plan_name", "tier"]),
-        credits_balance,
-        free_cap_seconds,
-        credits_per_minute,
-        can_record,
-    }
+    Entitlement { plan: find_text(v, &["plan", "plan_name", "tier"]), credits_balance, free_cap_seconds, credits_per_minute, can_record }
 }
 
 /// Counts bytes as the transport pulls them from the file.
@@ -861,12 +865,7 @@ fn read_reply(mut response: ureq::http::Response<ureq::Body>) -> std::result::Re
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
     let retry_after_ms = header("retry-after").and_then(|v| v.parse::<u64>().ok()).map(|s| s.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS));
     let etag = header("etag");
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY_BYTES)
-        .read_to_string()
-        .map_err(|e| transport_stop(&e))?;
+    let body = response.body_mut().with_config().limit(MAX_BODY_BYTES).read_to_string().map_err(|e| transport_stop(&e))?;
     Ok(Reply { status, body, retry_after_ms, etag })
 }
 
@@ -1069,9 +1068,15 @@ mod tests {
         assert!(matches!(IronMemoBackend::new("ftp://127.0.0.1", Arc::clone(&tokens)), Err(PipelineError::InvalidArgument(_))));
         assert!(matches!(IronMemoBackend::new("not a url", Arc::clone(&tokens)), Err(PipelineError::InvalidArgument(_))));
         let backend = IronMemoBackend::new("https://api.example.test/prefix?x=1#f", tokens).expect("backend");
-        assert_eq!(backend.url(&["recordings", "api", "recordings", "a b/c"]).expect("url").as_str(), "https://api.example.test/prefix/recordings/api/recordings/a%20b%2Fc");
+        assert_eq!(
+            backend.url(&["recordings", "api", "recordings", "a b/c"]).expect("url").as_str(),
+            "https://api.example.test/prefix/recordings/api/recordings/a%20b%2Fc"
+        );
         assert_eq!(backend.url(&["auth", "api", "v1", "me", ""]).expect("url").as_str(), "https://api.example.test/prefix/auth/api/v1/me/");
-        assert_eq!(backend.url(&["workspaces", "api", "v1", ""]).expect("url").as_str(), "https://api.example.test/prefix/workspaces/api/v1/");
+        assert_eq!(
+            backend.url(&["workspaces", "api", "v1", ""]).expect("url").as_str(),
+            "https://api.example.test/prefix/workspaces/api/v1/"
+        );
     }
 
     #[test]
@@ -1164,7 +1169,8 @@ mod tests {
             _ => panic!("needs-reupload in the stapel shape asks for a fresh session"),
         }
         assert!(matches!(classify(&reply(409, r#"{"code":"error.409.other"}"#)), Stop::Reject { .. }));
-        let duplicate = format!(r#"{{"localizable_error":"{UPLOAD_DUPLICATE}","error":"Already uploaded","params":{{"recording_id":"rec-1"}}}}"#);
+        let duplicate =
+            format!(r#"{{"localizable_error":"{UPLOAD_DUPLICATE}","error":"Already uploaded","params":{{"recording_id":"rec-1"}}}}"#);
         assert_eq!(duplicate_of(&reply(409, &duplicate)).as_deref(), Some("rec-1"));
         assert_eq!(duplicate_of(&reply(400, &duplicate)), None, "only a 409 is the duplicate refusal");
         assert_eq!(duplicate_of(&reply(409, r#"{"code":"error.409.other","params":{"recording_id":"rec-1"}}"#)), None);
@@ -1173,9 +1179,7 @@ mod tests {
     #[test]
     fn the_workspace_follows_the_servers_order() {
         let ws = |id: &str, kind: &str, role: &str| json!({ "id": id, "type": kind, "my_role": role });
-        let list = |items: Vec<Value>, preferred: &str, default: &str| {
-            json!({ "workspaces": items, "is_guest": false, "preferred_workspace_id": preferred, "default_workspace_id": default })
-        };
+        let list = |items: Vec<Value>, preferred: &str, default: &str| json!({ "workspaces": items, "is_guest": false, "preferred_workspace_id": preferred, "default_workspace_id": default });
         let team = ws("w-team", "work", "member");
         let personal = ws("w-personal", "personal", "owner");
         let viewer = ws("w-view", "work", "viewer");
@@ -1203,7 +1207,9 @@ mod tests {
         );
         assert_eq!((e.free_cap_seconds, e.credits_balance, e.credits_per_minute, e.can_record), (Some(360), Some(40.0), Some(2.0), None));
         // The wallet covers the hour: no free cap applies.
-        let e = parse(r#"{"full_length_allowed":true,"free_cap_seconds":600,"remaining_seconds":null,"credits_required":60,"credits_balance":500,"covered_by":"credits"}"#);
+        let e = parse(
+            r#"{"full_length_allowed":true,"free_cap_seconds":600,"remaining_seconds":null,"credits_required":60,"credits_balance":500,"covered_by":"credits"}"#,
+        );
         assert_eq!((e.free_cap_seconds, e.credits_balance, e.credits_per_minute, e.can_record), (None, Some(500.0), Some(1.0), Some(true)));
         // Nothing left to process: the live answer to an anonymous `?duration_seconds=3600` (app.ironmemo.com,
         // 2026-12-24 17:26 UTC-5), byte for byte.
@@ -1235,7 +1241,8 @@ mod tests {
 
     #[test]
     fn wrapped_and_numeric_fields_are_found() {
-        let v: Value = serde_json::from_str(r#"{"data":{"id":42,"presigned_url":"https://s.example.test/o"},"credits":"12.5"}"#).expect("json");
+        let v: Value =
+            serde_json::from_str(r#"{"data":{"id":42,"presigned_url":"https://s.example.test/o"},"credits":"12.5"}"#).expect("json");
         assert_eq!(find_text(&v, &["recording_id", "id"]).as_deref(), Some("42"));
         assert_eq!(find_text(&v, &["presigned_url"]).as_deref(), Some("https://s.example.test/o"));
         assert_eq!(find_number(&v, &["credits"]), Some(12.5));

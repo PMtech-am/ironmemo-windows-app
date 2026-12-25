@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use audio_pipeline::ipc::{
-    AppEvent, IpcError, Phase, ProcessCaptureSupport, SelfTestKind, SelfTestResult, Settings, SettingsPatch,
-};
+use audio_pipeline::ipc::{AppEvent, IpcError, Phase, ProcessCaptureSupport, SelfTestKind, SelfTestResult, Settings, SettingsPatch};
 use audio_pipeline::EventSink;
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_autostart::ManagerExt as _;
@@ -87,20 +85,13 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let current = store.get();
 
     let oauth = OAuthConfig::from_environment();
-    let endpoint = oauth
-        .as_ref()
-        .map(|c| Arc::new(UreqTokenEndpoint::new(&c.token_url, &c.client_id)) as Arc<dyn TokenEndpoint>);
+    let endpoint = oauth.as_ref().map(|c| Arc::new(UreqTokenEndpoint::new(&c.token_url, &c.client_id)) as Arc<dyn TokenEndpoint>);
     let tokens = Arc::new(TokenStore::new(platform_backend(), endpoint));
     tracing::info!(sign_in_available = oauth.is_some(), "sign-in configuration loaded");
 
     let (reactor, reactor_rx) = ReactorHandle::channel();
     let events: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.clone(), reactor.clone()));
-    let services = build_services(&ServiceContext {
-        paths: &paths,
-        settings: &current,
-        events: events.clone(),
-        tokens: tokens.clone(),
-    });
+    let services = build_services(&ServiceContext { paths: &paths, settings: &current, events: events.clone(), tokens: tokens.clone() });
     match &services {
         Ok(_) => tracing::info!("audio engine ready"),
         Err(err) => tracing::warn!(reason = %err.message, "audio engine unavailable"),
@@ -307,8 +298,7 @@ pub fn update_settings(app: &AppHandle, state: &AppState, patch: &SettingsPatch)
         return Ok(current);
     }
     if next.recordings_dir != current.recordings_dir {
-        std::fs::create_dir_all(&next.recordings_dir)
-            .map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
+        std::fs::create_dir_all(&next.recordings_dir).map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
     }
     let hotkeys_changed = next.hotkeys != current.hotkeys;
     let autostart_changed = next.launch_at_login != current.launch_at_login;
@@ -373,9 +363,7 @@ pub fn run_self_test(state: &AppState, kind: SelfTestKind, device_id: Option<Str
             tracing::warn!("microphone test clip could not be played back");
         }
     }
-    if kind == SelfTestKind::ProcessLoopback
-        && services.platform.capabilities().process_capture == ProcessCaptureSupport::Experimental
-    {
+    if kind == SelfTestKind::ProcessLoopback && services.platform.capabilities().process_capture == ProcessCaptureSupport::Experimental {
         state.settings.update(|s| s.process_capture_self_test = Some(result.ok))?;
     }
     Ok(result)

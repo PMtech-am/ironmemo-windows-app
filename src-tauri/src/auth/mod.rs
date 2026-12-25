@@ -262,12 +262,8 @@ impl AuthManager {
 
 /// Keep `[a-z0-9_]` of an OAuth error code (RFC 6749 codes are of that form), bounded in length.
 fn sanitize_error_code(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(MAX_ERROR_CODE_LEN)
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let cleaned: String =
+        raw.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(MAX_ERROR_CODE_LEN).collect::<String>().to_ascii_lowercase();
     if cleaned.is_empty() {
         "unknown_error".to_string()
     } else {

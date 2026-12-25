@@ -20,10 +20,7 @@ impl MtaGuard {
         // `CoUninitialize` in `Drop`, which runs on this same thread because the guard is not `Send`.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_err() {
-            return Err(PipelineError::SourceUnavailable(format!(
-                "COM initialisation failed with HRESULT {}",
-                hresult_hex(hr.0)
-            )));
+            return Err(PipelineError::SourceUnavailable(format!("COM initialisation failed with HRESULT {}", hresult_hex(hr.0))));
         }
         Ok(Self { _not_send: PhantomData })
     }
@@ -48,8 +45,6 @@ pub(crate) fn run_in_mta<T: Send>(name: &str, f: impl FnOnce() -> Result<T> + Se
                 f()
             })
             .map_err(PipelineError::Io)?;
-        handle
-            .join()
-            .unwrap_or_else(|_| Err(PipelineError::SourceUnavailable(format!("{name}: helper thread panicked"))))
+        handle.join().unwrap_or_else(|_| Err(PipelineError::SourceUnavailable(format!("{name}: helper thread panicked"))))
     })
 }

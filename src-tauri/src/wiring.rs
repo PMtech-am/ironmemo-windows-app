@@ -163,10 +163,7 @@ pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
         recorder_config: Mutex::new(config),
         factory: Box::new(factory),
         history: Box::new(OutboxHistory { outbox: Mutex::new(SqliteOutbox::open(&database)?) }),
-        uploads: Box::new(UploaderQueue {
-            outbox: Mutex::new(SqliteOutbox::open(&database)?),
-            handle: Mutex::new(Some(handle)),
-        }),
+        uploads: Box::new(UploaderQueue { outbox: Mutex::new(SqliteOutbox::open(&database)?), handle: Mutex::new(Some(handle)) }),
         exporter: Box::new(OutboxExporter { outbox: Mutex::new(SqliteOutbox::open(&database)?) }),
         account: Some(ironmemo as Arc<dyn AccountApi>),
     })

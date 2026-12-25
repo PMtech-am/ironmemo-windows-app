@@ -32,10 +32,9 @@ use crate::impls::opus::LibopusEncoder;
 use crate::impls::util::{civil_utc, lock, position_of, samples_to_ms, unix_ms};
 use crate::ipc::Phase;
 use crate::{
-    AppEvent, AudioBlock, AudioPlatform, Bookmark, EngineConfig, EventSink, NewRecording, Outbox, PipelineError,
-    Recorder, RecorderStatus, RecordingInfo, RecordingPatch, RecordingState, Result, SourceHealth, SourceKind,
-    SourceSpec, StartRequest, Warning, WarningCode, LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES, OUTPUT_CHANNELS,
-    SEGMENT_SECONDS_DEFAULT, SEGMENT_SECONDS_MAX,
+    AppEvent, AudioBlock, AudioPlatform, Bookmark, EngineConfig, EventSink, NewRecording, Outbox, PipelineError, Recorder, RecorderStatus,
+    RecordingInfo, RecordingPatch, RecordingState, Result, SourceHealth, SourceKind, SourceSpec, StartRequest, Warning, WarningCode,
+    LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES, OUTPUT_CHANNELS, SEGMENT_SECONDS_DEFAULT, SEGMENT_SECONDS_MAX,
 };
 
 /// Outbox shared by the engine threads (the engine owns one connection, docs/06.5 §3).
@@ -243,9 +242,7 @@ impl Session {
     }
 
     fn take_outcome(&self) -> Result<RecordingInfo> {
-        lock(&self.shared.outcome)
-            .take()
-            .unwrap_or_else(|| Err(PipelineError::Storage("the recording engine stopped unexpectedly".into())))
+        lock(&self.shared.outcome).take().unwrap_or_else(|| Err(PipelineError::Storage("the recording engine stopped unexpectedly".into())))
     }
 }
 
@@ -272,8 +269,7 @@ fn normalize_config(mut config: EngineConfig) -> Result<EngineConfig> {
     if config.max_duration_minutes == 0 {
         config.max_duration_minutes = crate::MAX_DURATION_MINUTES_DEFAULT;
     }
-    config.max_duration_minutes =
-        config.max_duration_minutes.clamp(*MAX_DURATION_RANGE.start(), *MAX_DURATION_RANGE.end());
+    config.max_duration_minutes = config.max_duration_minutes.clamp(*MAX_DURATION_RANGE.start(), *MAX_DURATION_RANGE.end());
     if config.silence_watchdog_secs == 0 {
         config.silence_watchdog_secs = crate::SILENCE_WATCHDOG_SECS;
     }
@@ -480,9 +476,12 @@ impl Engine {
                 dir: dir.clone(),
                 start_ns,
                 sources: std::mem::take(&mut spawned),
-                mic: request
-                    .record_microphone
-                    .then(|| mixer::TrackInit { gen: 0, label: mic_name.clone(), rate: mic_rate, lost: mic_lost }),
+                mic: request.record_microphone.then(|| mixer::TrackInit {
+                    gen: 0,
+                    label: mic_name.clone(),
+                    rate: mic_rate,
+                    lost: mic_lost,
+                }),
                 remote: mixer::TrackInit { gen: 0, label: label.clone(), rate: remote_rate, lost: false },
                 encoder: enc,
                 analysis: ana,
@@ -544,9 +543,7 @@ impl Recorder for Engine {
             return Err(PipelineError::ConsentRequired);
         }
         if request.source.kind() == SourceKind::Microphone {
-            return Err(PipelineError::InvalidArgument(
-                "the remote side must be an application or the system output".into(),
-            ));
+            return Err(PipelineError::InvalidArgument("the remote side must be an application or the system output".into()));
         }
         self.reporter.update(|s| s.phase = Phase::Starting);
         let result = self.start_inner(request);
@@ -558,9 +555,7 @@ impl Recorder for Engine {
 
     fn switch_source(&mut self, source: &SourceSpec) -> Result<RecorderStatus> {
         if source.kind() == SourceKind::Microphone {
-            return Err(PipelineError::InvalidArgument(
-                "the remote side must be an application or the system output".into(),
-            ));
+            return Err(PipelineError::InvalidArgument("the remote side must be an application or the system output".into()));
         }
         let platform = Arc::clone(&self.platform);
         let session = self.active()?;
@@ -593,8 +588,7 @@ impl Recorder for Engine {
         session.pauses.push((pos, None));
         session.paused = true;
         let id = session.shared.recording_id.clone();
-        lock(&self.outbox)
-            .update_recording(&id, &RecordingPatch { state: Some(RecordingState::Paused), ..Default::default() })?;
+        lock(&self.outbox).update_recording(&id, &RecordingPatch { state: Some(RecordingState::Paused), ..Default::default() })?;
         self.reporter.update(|s| s.phase = Phase::Paused);
         Ok(())
     }
@@ -612,8 +606,7 @@ impl Recorder for Engine {
         }
         session.paused = false;
         let id = session.shared.recording_id.clone();
-        lock(&self.outbox)
-            .update_recording(&id, &RecordingPatch { state: Some(RecordingState::Recording), ..Default::default() })?;
+        lock(&self.outbox).update_recording(&id, &RecordingPatch { state: Some(RecordingState::Recording), ..Default::default() })?;
         self.reporter.update(|s| s.phase = Phase::Recording);
         Ok(())
     }
@@ -641,11 +634,7 @@ impl Recorder for Engine {
         }
         let pos = session.position(at_ns);
         let at_ms = samples_to_ms(session.recorded_at(pos));
-        let bookmark = Bookmark {
-            at_ms,
-            label: label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty()),
-            created_at_ms: unix_ms(),
-        };
+        let bookmark = Bookmark { at_ms, label: label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty()), created_at_ms: unix_ms() };
         let id = session.shared.recording_id.clone();
         lock(&self.outbox).add_bookmark(&id, &bookmark)?;
         self.reporter.update(|s| s.bookmark_count += 1);

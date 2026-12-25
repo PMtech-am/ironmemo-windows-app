@@ -6,8 +6,7 @@
 //! rebuilding the idle recorder.
 
 use audio_pipeline::ipc::{
-    AppEvent, Bookmark, IpcError, IpcErrorCode, Phase, RecorderStatus, RecordingInfo, RecordingState, SourceKind,
-    SourceSpec, StartRequest,
+    AppEvent, Bookmark, IpcError, IpcErrorCode, Phase, RecorderStatus, RecordingInfo, RecordingState, SourceKind, SourceSpec, StartRequest,
 };
 
 use crate::error::{invalid_argument, invalid_state};
@@ -27,10 +26,7 @@ pub fn check_consent(request: &StartRequest) -> Result<(), IpcError> {
     if request.consent_confirmed {
         Ok(())
     } else {
-        Err(IpcError::new(
-            IpcErrorCode::ConsentRequired,
-            "confirm that all participants were informed and agreed to the recording",
-        ))
+        Err(IpcError::new(IpcErrorCode::ConsentRequired, "confirm that all participants were informed and agreed to the recording"))
     }
 }
 
@@ -130,8 +126,7 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
             *built_with = desired;
         }
     }
-    std::fs::create_dir_all(&settings.recordings_dir)
-        .map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
+    std::fs::create_dir_all(&settings.recordings_dir).map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
     let info = recorder.start(&request)?;
     let status = recorder.status();
     drop(recorder);

@@ -62,10 +62,7 @@ pub fn to_render_rate(samples: &[f32], rate: u32) -> Result<Vec<f32>, String> {
 /// RMS envelope in consecutive frames of `frame` samples (a trailing partial frame is dropped).
 pub fn rms_envelope(samples: &[f32], frame: usize) -> Vec<f64> {
     assert!(frame > 0, "frame length must be positive");
-    samples
-        .chunks_exact(frame)
-        .map(|c| (c.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / frame as f64).sqrt())
-        .collect()
+    samples.chunks_exact(frame).map(|c| (c.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / frame as f64).sqrt()).collect()
 }
 
 /// Pearson correlation of two equally long series; 0 when either is constant.
@@ -238,9 +235,8 @@ mod tests {
         let frame = (rate / 50) as usize;
         let reference = rms_envelope(&samples, frame);
         assert_eq!(reference.len(), 300);
-        let looped_from = |start: usize| -> Vec<f32> {
-            (0..10 * rate as usize).map(|i| samples[(start + i) % samples.len()] * 0.4).collect()
-        };
+        let looped_from =
+            |start: usize| -> Vec<f32> { (0..10 * rate as usize).map(|i| samples[(start + i) % samples.len()] * 0.4).collect() };
         // 10 s of the looped clip starting exactly 68 frames (1.36 s) in, scaled: a perfect match at that lag.
         let (corr, lag) = best_cyclic_correlation(&rms_envelope(&looped_from(68 * frame), frame), &reference);
         assert!(corr > 0.999, "aligned correlation {corr}");

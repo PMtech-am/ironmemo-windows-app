@@ -161,7 +161,7 @@ job'а черновика релиза. Actions закреплены полны�
 
 | Job | Что делает |
 |---|---|
-| `checks` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace --locked`, сборка UI, гейты: `check-ipc-sync --handlers`, `check-freeze`, `check-os-agnostic`, `verify-workspace`, `verify-layout`, `scan-trackers`, `scan-token-logging`, `check-msix-manifest`, `scan-placeholders`, `check-workflow` |
+| `checks` | `cargo fmt --check` через гейт `check-fmt` (замороженные файлы контракта сохраняют свою вёрстку, D49), `cargo clippy -D warnings`, `cargo test --workspace --locked`, сборка UI, гейты: `check-ipc-sync --handlers`, `check-freeze`, `check-os-agnostic`, `verify-workspace`, `verify-layout`, `scan-trackers`, `scan-token-logging`, `check-msix-manifest`, `scan-placeholders`, `check-workflow` |
 | `build` (Environment `release-windows`) | `scan-secrets`; `npm ci`; `tauri build --no-bundle` (без секретов); `ci-signing.ps1`; `tauri bundle` NSIS + MSI (подпись, если есть секреты); тестовый MSIX (канал C) и, если заданы переменные Partner Center, Store-MSIX (канал B); `verify-artifacts`; `SHA256SUMS.txt`; загрузка артефактов; тест тихой установки на чистом раннере |
 | `release` (только теги `v*`) | черновик GitHub Release со всеми файлами и `SHA256SUMS.txt` |
 
