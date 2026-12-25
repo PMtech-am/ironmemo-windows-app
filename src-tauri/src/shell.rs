@@ -263,17 +263,21 @@ fn finish_login(app: &AppHandle, state: &AppState, code: &str, verifier: &str) {
 }
 
 /// Keep a new sign-in (the code exchange now, a QR sign-in later). The uploads still waiting may have been meant for
-/// another account, so they are parked first (decision D47): the park request goes before the new credential, so an
-/// upload in flight stops with the sign-in message once the store moves the account generation.
+/// another account, so they are parked before the new credential is written and again after it, with no upload
+/// starting in between (decisions D47, D69); an upload in flight stops with the sign-in message once the store moves
+/// the account generation.
 pub(crate) fn keep_grant(state: &AppState, grant: &TokenGrant) -> Result<(), AuthError> {
     if grant.refresh_token.as_deref().is_none_or(str::is_empty) {
         // Without it the account would count as signed out at once (`is_signed_in` reads the stored one).
         return Err(AuthError::Protocol("the server returned no refresh credential".to_string()));
     }
-    if let Ok(services) = state.services() {
-        services.uploads.park_all(crate::services::SIGNED_IN_MESSAGE);
+    let mut stored = Ok(());
+    let mut write = || stored = state.tokens.store_grant(grant).map_err(|e| AuthError::Store(e.0));
+    match state.services() {
+        Ok(services) => services.uploads.account_change(crate::services::SIGNED_IN_MESSAGE, &mut write),
+        Err(_) => write(),
     }
-    state.tokens.store_grant(grant).map_err(|e| AuthError::Store(e.0))
+    stored
 }
 
 /// `login`: open the system browser on the authorization page.
@@ -411,8 +415,11 @@ mod tests {
         assert!(keep_grant(&harness.state, &grant(Some("refresh-b"))).is_ok());
         assert!(harness.state.tokens.is_signed_in());
         assert_ne!(harness.state.tokens.generation(), before, "the uploader sees the account change");
-        let park = format!("park_all {}", crate::services::SIGNED_IN_MESSAGE);
-        assert!(harness.calls().contains(&park), "calls: {:?}", harness.calls());
+        // Parked before the credential write and again after it (the fake runs the write in between, D69).
+        let calls = harness.calls();
+        let first = calls.iter().position(|c| *c == format!("park_all {}", crate::services::SIGNED_IN_MESSAGE));
+        let again = calls.iter().position(|c| *c == format!("park_all again {}", crate::services::SIGNED_IN_MESSAGE));
+        assert!(first.is_some() && again > first, "calls: {calls:?}");
     }
 
     #[test]

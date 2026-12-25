@@ -261,15 +261,18 @@ pub async fn logout(state: State<'_, Shared>) -> Result<Account, IpcError> {
     blocking(move || sign_out(&state)).await
 }
 
-/// Sign out: every upload still waiting is parked (nothing more is sent for it, decision D47), then the stored
-/// sign-in is removed. The park request goes first, so an upload in flight stops with the sign-out message once the
-/// removal moves the account generation.
+/// Sign out: every upload still waiting is parked (nothing more is sent for it, decision D47) before the stored
+/// sign-in is removed and again after it, with no upload starting in between (D69); an upload in flight stops with
+/// the sign-out message once the removal moves the account generation.
 pub fn sign_out(state: &AppState) -> Result<Account, IpcError> {
     state.auth.cancel();
-    if let Ok(services) = state.services() {
-        services.uploads.park_all(crate::services::SIGNED_OUT_MESSAGE);
+    let mut cleared = Ok(());
+    let mut remove = || cleared = state.tokens.clear();
+    match state.services() {
+        Ok(services) => services.uploads.account_change(crate::services::SIGNED_OUT_MESSAGE, &mut remove),
+        Err(_) => remove(),
     }
-    state.tokens.clear().map_err(|e| storage(e.to_string()))?;
+    cleared.map_err(|e| storage(e.to_string()))?;
     account::clear(state);
     let snapshot = account::snapshot(state);
     state.events.emit(AppEvent::Account(snapshot.clone()));
@@ -388,8 +391,11 @@ mod tests {
         assert!(sign_out(&harness.state).is_ok());
         assert!(!harness.state.tokens.is_signed_in());
         assert_ne!(harness.state.tokens.generation(), before, "the uploader sees the account change");
-        let park = format!("park_all {}", crate::services::SIGNED_OUT_MESSAGE);
-        assert!(harness.calls().contains(&park), "calls: {:?}", harness.calls());
+        // Parked before the removal and again after it (the fake runs the removal in between, D69).
+        let calls = harness.calls();
+        let first = calls.iter().position(|c| *c == format!("park_all {}", crate::services::SIGNED_OUT_MESSAGE));
+        let again = calls.iter().position(|c| *c == format!("park_all again {}", crate::services::SIGNED_OUT_MESSAGE));
+        assert!(first.is_some() && again > first, "calls: {calls:?}");
     }
 
     #[test]

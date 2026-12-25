@@ -127,9 +127,11 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
         }
     }
     std::fs::create_dir_all(&settings.recordings_dir).map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
+    let generation = state.tokens.generation();
     let info = recorder.start(&request)?;
     let status = recorder.status();
     drop(recorder);
+    *lock(&state.auto_upload) = Some((info.id.clone(), generation));
     // The engine reports its own status too; this snapshot reaches the windows and the tray at once.
     state.events.emit(AppEvent::Status(status));
     Ok(info)
@@ -194,14 +196,20 @@ pub fn stop(state: &AppState) -> Result<RecordingInfo, IpcError> {
 /// "Upload automatically after Stop": queue a recording that just ended, whoever ended it (Stop in the UI, tray,
 /// hotkey or indicator, quit, or the engine itself at the duration cap or on low disk). Only a recording still
 /// `savedLocal` is queued, under a lock, so `stop` and the end-of-recording watcher of the tray thread can both
-/// ask without queueing twice. Returns the queued recording.
+/// ask without queueing twice. A recording during which someone signed in or out is not queued (D75): it stays
+/// `savedLocal` until the person presses Upload, like the uploads a sign-in parks (D47). Returns the queued recording.
 pub fn queue_auto_upload(state: &AppState, id: &str) -> Option<RecordingInfo> {
     let settings = state.settings.get();
     if !settings.auto_upload_after_stop || settings.local_mode || !state.tokens.is_signed_in() {
         return None;
     }
     let services = state.services().ok()?;
-    let _serial = lock(&state.auto_upload);
+    // Held to the end of the call: `stop` and the end-of-recording watcher must not both queue the recording.
+    let started = lock(&state.auto_upload);
+    if started.as_ref().is_some_and(|(started_id, generation)| started_id == id && *generation != state.tokens.generation()) {
+        tracing::info!(recording = %id, "the sign-in changed during the recording; it is not uploaded automatically");
+        return None;
+    }
     match services.history.get(id) {
         Ok(Some(info)) if info.state == RecordingState::SavedLocal => {}
         Ok(_) => return None,
@@ -222,7 +230,9 @@ pub fn queue_auto_upload(state: &AppState, id: &str) -> Option<RecordingInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::http::TokenGrant;
     use crate::test_support::{start_request, Harness};
+    use std::time::Duration;
 
     #[test]
     fn start_requires_consent() {
@@ -319,6 +329,27 @@ mod tests {
         start(&harness.state, &start_request()).unwrap();
         let local = lock(&harness.state.services().unwrap().recorder).stop().unwrap();
         assert_eq!(queue_auto_upload(&harness.state, &local.id), None, "local mode never uploads");
+    }
+
+    #[test]
+    fn a_recording_during_which_the_account_changed_is_not_uploaded_automatically() {
+        let harness = Harness::with_engine();
+        harness.state.settings.update(|s| s.auto_upload_after_stop = true).unwrap();
+        harness.state.tokens.save_refresh_token("refresh-a").unwrap();
+        start(&harness.state, &start_request()).unwrap();
+        // Another account signs in while the recording runs (D75).
+        let b =
+            TokenGrant { access_token: "access-b".into(), refresh_token: Some("refresh-b".into()), expires_in: Duration::from_secs(300) };
+        harness.state.tokens.store_grant(&b).unwrap();
+        let info = stop(&harness.state).unwrap();
+        assert_eq!(info.state, RecordingState::SavedLocal, "it waits for the person's Upload");
+        assert!(harness.calls().iter().all(|c| !c.starts_with("enqueue")), "calls: {:?}", harness.calls());
+
+        // The next recording, started under the new sign-in, goes out as before.
+        start(&harness.state, &start_request()).unwrap();
+        let next = stop(&harness.state).unwrap();
+        assert_eq!(next.state, RecordingState::Queued);
+        assert!(harness.calls().contains(&format!("enqueue {}", next.id)));
     }
 
     #[test]

@@ -304,8 +304,16 @@ impl TokenStore {
     pub fn store_grant(&self, grant: &TokenGrant) -> Result<(), CredentialError> {
         let _writes = lock(&self.writes);
         // Before the write: an upload that reads the new credential must already see the new generation.
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.next_generation();
         self.write_grant(grant)
+    }
+
+    /// Move the account generation and drop the access credential in one step (D71): whoever sees the new generation
+    /// can no longer get the previous sign-in's access credential from memory.
+    fn next_generation(&self) {
+        let mut access = lock(&self.access);
+        *access = None;
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Keep a refresh result unless a sign-in or logout happened since `generation` was read.
@@ -345,8 +353,7 @@ impl TokenStore {
     }
 
     fn clear_locked(&self) -> Result<(), CredentialError> {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.access) = None;
+        self.next_generation();
         let mut first_error = None;
         for index in 0..MAX_CHUNKS {
             if let Err(e) = self.backend.delete(&chunk_account(index)) {
@@ -373,8 +380,17 @@ impl TokenProvider for TokenStore {
         if let Some(value) = self.fresh_access() {
             return Ok(Some(value));
         }
-        let generation = self.generation.load(Ordering::SeqCst);
-        let Some(refresh) = self.load_refresh_token().map_err(|e| PipelineError::Storage(e.to_string()))? else {
+        // The generation and the stored refresh credential are read together, under `writes` (D71): while a sign-in
+        // is being written the generation has already moved but the store may still hold the previous account's
+        // credential, and refreshing that one would store it under the new generation, over the new sign-in.
+        let (generation, refresh) = {
+            let _writes = lock(&self.writes);
+            if let Some(value) = self.fresh_access() {
+                return Ok(Some(value));
+            }
+            (self.generation.load(Ordering::SeqCst), self.load_refresh_token().map_err(|e| PipelineError::Storage(e.to_string()))?)
+        };
+        let Some(refresh) = refresh else {
             return Ok(None);
         };
         let Some(endpoint) = &self.endpoint else {
@@ -620,5 +636,86 @@ mod tests {
         let before = expired.generation();
         assert_eq!(expired.access_token().unwrap(), None);
         assert_ne!(expired.generation(), before, "removing an expired sign-in moves it");
+    }
+
+    /// Holds the write of one value (the new sign-in's refresh credential) until released, like a slow Credential
+    /// Manager.
+    struct GatedBackend {
+        inner: Arc<MemoryBackend>,
+        gated_value: &'static str,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl CredentialBackend for GatedBackend {
+        fn get(&self, account: &str) -> Result<Option<String>, CredentialError> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), CredentialError> {
+            if secret == self.gated_value {
+                if let Some(entered) = lock(&self.entered).take() {
+                    entered.send(()).unwrap();
+                }
+                let _ = lock(&self.release).recv_timeout(Duration::from_secs(10));
+            }
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), CredentialError> {
+            self.inner.delete(account)
+        }
+    }
+
+    /// Account A signed in (with `a_access` cached when given); account B's sign-in is held inside its credential write
+    /// while `reader` runs on another thread for 300 ms; returns what the reader got and what the store holds after.
+    fn read_during_sign_in(a_access: bool) -> (Option<String>, Option<String>) {
+        let memory = Arc::new(MemoryBackend::default());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let backend = GatedBackend {
+            inner: memory,
+            gated_value: "refresh-b",
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        };
+        let endpoint = Arc::new(FakeEndpoint { calls: AtomicUsize::new(0), refuse: false });
+        let store = Arc::new(TokenStore::new(Box::new(backend), Some(endpoint)));
+        store.save_refresh_token("refresh-a").unwrap();
+        if a_access {
+            assert_eq!(store.access_token().unwrap().as_deref(), Some("access-1"), "account A's access credential is cached");
+        }
+        let b =
+            TokenGrant { access_token: "access-b".into(), refresh_token: Some("refresh-b".into()), expires_in: Duration::from_secs(300) };
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || store.store_grant(&b))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("the sign-in write started");
+        let reader = {
+            let store = store.clone();
+            std::thread::spawn(move || store.access_token().unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        writer.join().unwrap().expect("sign-in stored");
+        let got = reader.join().unwrap();
+        (got, store.load_refresh_token().unwrap())
+    }
+
+    #[test]
+    fn a_reader_during_a_sign_in_never_gets_the_previous_access_credential() {
+        // D71: the generation moved before the write; account A's cached access credential must be gone with it.
+        let (got, stored) = read_during_sign_in(true);
+        assert_eq!(got.as_deref(), Some("access-b"), "the reader waits for the new sign-in");
+        assert_eq!(stored.as_deref(), Some("refresh-b"));
+    }
+
+    #[test]
+    fn a_refresh_during_a_sign_in_never_stores_the_previous_account() {
+        // D71: without a cached access credential the reader refreshes; it must not refresh account A's stored credential
+        // under the new generation and write it over account B's sign-in.
+        let (got, stored) = read_during_sign_in(false);
+        assert_ne!(stored.as_deref(), Some("refresh-a-rotated"), "account A came back over the new sign-in");
+        assert_eq!(stored.as_deref(), Some("refresh-b"));
+        assert_eq!(got.as_deref(), Some("access-b"));
     }
 }

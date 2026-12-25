@@ -13,6 +13,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 
+use crate::impls::uploader::{ParkedJobs, UploadJournal, PARKED};
 use crate::impls::util::{staging_file_name, storage_err, unix_ms, STAGING_DIR};
 use crate::{
     Bookmark, CompletedPart, NewRecording, Outbox, PipelineError, RecordingInfo, RecordingPatch, RecordingState, Result, SegmentMeta,
@@ -601,5 +602,49 @@ impl Outbox for SqliteOutbox {
         }
         tx.commit().map_err(db)?;
         Ok(out)
+    }
+}
+
+impl UploadJournal for SqliteOutbox {
+    fn park_server_jobs(&mut self, message: &str, local_backends: &[&str]) -> Result<ParkedJobs> {
+        // Every statement binds `?1` message, `?2` the parked marker, `?3...` the local backends (SQLite counts
+        // parameters up to the highest number used, so the unused ones bind harmlessly).
+        let server = |column: &str| {
+            if local_backends.is_empty() {
+                "1 = 1".to_string()
+            } else {
+                let marks: Vec<String> = (0..local_backends.len()).map(|i| format!("?{}", i + 3)).collect();
+                format!("{column} NOT IN ({})", marks.join(", "))
+            }
+        };
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&message, &PARKED];
+        values.extend(local_backends.iter().map(|b| b as &dyn rusqlite::ToSql));
+        let tx = self.conn.transaction().map_err(db)?;
+        let failed: Vec<String> = {
+            let sql = format!(
+                "SELECT r.id FROM uploads u JOIN recordings r ON r.id = u.recording_id \
+                 WHERE {} AND r.state IN ('queued', 'uploading', 'failed') AND ?1 IS NOT NULL AND ?2 IS NOT NULL \
+                 ORDER BY u.enqueued_at_ms, u.rowid",
+                server("u.backend")
+            );
+            let mut stmt = tx.prepare(&sql).map_err(db)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0)).map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<String>>>().map_err(db)?
+        };
+        let sql = format!(
+            "UPDATE uploads SET not_before_ms = ?2, last_error = ?1, remote_recording_id = NULL, upload_id = NULL, \
+             completed_parts = '[]' WHERE {}",
+            server("backend")
+        );
+        let jobs = tx.execute(&sql, rusqlite::params_from_iter(values.iter())).map_err(db)?;
+        for id in &failed {
+            tx.execute(
+                "UPDATE recordings SET state = ?1, last_error = ?2 WHERE id = ?3",
+                params![state_str(RecordingState::Failed), message, id],
+            )
+            .map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(ParkedJobs { jobs, failed })
     }
 }

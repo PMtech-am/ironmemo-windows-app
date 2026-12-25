@@ -17,17 +17,20 @@
 //!   retry after topping up credits continues the same server recording instead of creating a duplicate.
 //! * [`UploaderHandle::cancel`] drops a job and returns the recording to `savedLocal`. An attempt already in
 //!   flight cannot be interrupted through the frozen backend trait: its result is discarded unless it uploaded.
-//! * [`UploaderHandle::park_all`] (sign-out, or a sign-in that may bring another account; decision D47) parks every
-//!   server job that is waiting, with the given message and its resume state; local exports run on. With
-//!   [`Uploader::spawn_watching`] the worker notes the account generation when a server attempt starts; once it
-//!   changes, [`account_changed`] tells the backend (on the worker thread) to send nothing more for that attempt,
-//!   and the retry it reports is parked instead, so an upload started under one sign-in never continues with
-//!   another sign-in's credential.
+//! * [`UploaderHandle::begin_account_change`] (sign-in or sign-out; decisions D47, D69, D70) parks every server job
+//!   in one journal transaction ([`UploadJournal::park_server_jobs`]) before the credential store changes and again
+//!   after it, and no upload starts in between, so a job queued meanwhile is parked as well; a park the journal
+//!   refuses stays pending and nothing is sent until it is stored. A parked job forgets the server recording and
+//!   session of the previous sign-in: Upload then starts afresh under the account signed in at that moment (the same
+//!   account finds its recording again through the `Idempotency-Key`). Local exports are left alone.
+//!   [`UploaderHandle::park_all`] parks the same way without the barrier. With [`Uploader::spawn_watching`] the
+//!   worker notes the account generation when a server attempt starts; once it changes, [`account_changed`] tells the
+//!   backend (on the worker thread) to send nothing more for that attempt, and the retry it reports is parked
+//!   instead, so an upload started under one sign-in never continues with another sign-in's credential.
 //! * [`UploaderHandle::shutdown`] stops and joins (an attempt in flight finishes first); dropping the handle
 //!   only signals the stop and lets the thread end on its own.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -39,7 +42,9 @@ use std::time::{Duration, Instant};
 use crate::impls::export::{assemble_upload_copy, LOCAL_BACKEND_ID};
 use crate::impls::util::{lock, unix_ms};
 use crate::ipc::{AppEvent, RecordingState, UploadProgress};
-use crate::{EventSink, Outbox, PipelineError, RecordingPatch, UploadBackend, UploadJob, UploadOutcome, UploadReceipt, UploadResume};
+use crate::{
+    EventSink, Outbox, PipelineError, RecordingPatch, Result, UploadBackend, UploadJob, UploadOutcome, UploadReceipt, UploadResume,
+};
 
 /// Backend name the `UploadJob` docs use for the local exporter (its id is [`LOCAL_BACKEND_ID`]).
 pub const LOCAL_EXPORT_ALIAS: &str = "local-export";
@@ -62,16 +67,41 @@ const BUSY_RETRY_MS: i64 = 30_000;
 /// `uploadProgress` at most this often while bytes flow (the first and the last are always sent).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// `not_before_ms` of a parked job: never due until `enqueue_upload` resets it.
-const PARKED: i64 = i64::MAX;
+pub(crate) const PARKED: i64 = i64::MAX;
 
 /// `lastError` of an upload parked because the sign-in changed while it ran and no sign-out or sign-in message was
 /// given (an expired sign-in was removed, for example).
 pub const ACCOUNT_CHANGED_MESSAGE: &str =
     "The sign-in changed during the upload. Check which account is signed in and press Upload to send this recording.";
 
+/// How long [`UploaderHandle::begin_account_change`] waits for the first park to be stored before the credential
+/// store may change (an attempt in flight keeps the worker busy longer; its generation check covers it).
+const PARK_ACK_WAIT: Duration = Duration::from_secs(1);
+/// Re-check interval while a sign-in or sign-out is being written.
+const SWITCH_POLL: Duration = Duration::from_millis(100);
+
 /// Reads the current account generation: it changes with every sign-in and sign-out, never with a refresh (the
 /// app's token store provides it).
 pub type AccountGeneration = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// What one [`UploadJournal::park_server_jobs`] call changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParkedJobs {
+    /// Server jobs parked (waiting ones and ones parked before).
+    pub jobs: usize,
+    /// Recordings that became `failed` with the message (they were `queued`, `uploading` or `failed`).
+    pub failed: Vec<String>,
+}
+
+/// The journal of the upload worker: the frozen [`Outbox`] plus the one operation the account guard needs (D69).
+pub trait UploadJournal: Outbox {
+    /// In one transaction: every job whose backend is not in `local_backends` becomes parked (never due until
+    /// [`Outbox::enqueue_upload`]) with `message` as its last error and forgets its server recording, session and parts
+    /// (D70); its recording becomes `failed` with `message` unless it is in another state than `queued`,
+    /// `uploading` or `failed` (one still being recorded ends as `savedLocal`). Jobs of `local_backends` are not
+    /// touched.
+    fn park_server_jobs(&mut self, message: &str, local_backends: &[&str]) -> Result<ParkedJobs>;
+}
 
 /// The generation a server attempt started under and the source to compare it with.
 pub(crate) type AttemptSlot = Option<(u64, AccountGeneration)>;
@@ -110,19 +140,24 @@ pub struct Uploader;
 impl Uploader {
     /// Start the worker thread on its own outbox connection (no account generation: see
     /// [`Uploader::spawn_watching`]).
-    pub fn spawn(outbox: Box<dyn Outbox>, backends: Vec<Arc<dyn UploadBackend>>, events: Arc<dyn EventSink>) -> UploaderHandle {
+    pub fn spawn(outbox: Box<dyn UploadJournal>, backends: Vec<Arc<dyn UploadBackend>>, events: Arc<dyn EventSink>) -> UploaderHandle {
         Self::spawn_watching(outbox, backends, events, None)
     }
 
     /// Start the worker thread on its own outbox connection; with `account`, a server attempt that sees the account
     /// generation change is parked instead of retried (see the module documentation).
     pub fn spawn_watching(
-        outbox: Box<dyn Outbox>,
+        outbox: Box<dyn UploadJournal>,
         backends: Vec<Arc<dyn UploadBackend>>,
         events: Arc<dyn EventSink>,
         account: Option<AccountGeneration>,
     ) -> UploaderHandle {
-        let shared = Arc::new(Shared { control: Mutex::new(Control::default()), wake: Condvar::new(), compaction: AtomicBool::new(true) });
+        let shared = Arc::new(Shared {
+            control: Mutex::new(Control::default()),
+            wake: Condvar::new(),
+            parked: Condvar::new(),
+            compaction: AtomicBool::new(true),
+        });
         let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared), account };
         let join = match std::thread::Builder::new().name("im-uploader".into()).spawn(move || worker.run()) {
             Ok(handle) => Some(handle),
@@ -159,14 +194,40 @@ impl UploaderHandle {
         self.shared.wake.notify_all();
     }
 
-    /// Park every server job that is waiting (sign-out, or a sign-in that may bring another account): it becomes
-    /// `failed` with `message`, keeps its resume state and runs again only when the user presses Upload
-    /// ([`Outbox::enqueue_upload`]). Local exports and jobs already parked are left alone; an attempt in flight
-    /// finishes first and, under [`Uploader::spawn_watching`], is parked with `message` too once the account
-    /// generation moved.
+    /// Park every server job ([`UploadJournal::park_server_jobs`]): it becomes `failed` with `message`, forgets the
+    /// server recording of the previous sign-in and runs again only when the user presses Upload
+    /// ([`Outbox::enqueue_upload`]). Local exports are left alone; an attempt in flight finishes first and, under
+    /// [`Uploader::spawn_watching`], is parked with `message` too once the account generation moved. A sign-in or
+    /// sign-out uses [`Self::begin_account_change`] instead, which also closes the queue while the credential changes.
     pub fn park_all(&self, message: &str) {
-        lock(&self.shared.control).park = Some(message.to_string());
+        request_park(&self.shared, message, false);
+    }
+
+    /// A sign-in or sign-out is about to write the credential store (decision D69): park every server job now and
+    /// start no upload until [`AccountChange::finish`] (or dropping the guard) has parked once more after the write,
+    /// so a job queued in between (a recording that just ended, an Upload click) is parked too instead of going out
+    /// under the new sign-in. Overlapping changes keep the queue closed until the last of them is finished and its
+    /// park stored. Waits up to [`PARK_ACK_WAIT`] for the first park to be stored, so a crash during the write does
+    /// not leave the earlier account's uploads due under the new one; an attempt already in flight is covered by its
+    /// generation check instead.
+    pub fn begin_account_change(&self, message: &str) -> AccountChange {
+        let epoch = {
+            let mut control = lock(&self.shared.control);
+            control.changes = control.changes.saturating_add(1);
+            control.park_epoch += 1;
+            control.park = Some(message.to_string());
+            control.park_epoch
+        };
         self.shared.wake.notify_all();
+        if self.join.is_some() {
+            let guard = lock(&self.shared.control);
+            let waited = self.shared.parked.wait_timeout_while(guard, PARK_ACK_WAIT, |c| c.parked_epoch < epoch && !c.stop);
+            let (control, timeout) = waited.unwrap_or_else(PoisonError::into_inner);
+            if timeout.timed_out() && control.parked_epoch < epoch {
+                tracing::info!("the upload queue is busy; the account changes before its uploads are parked");
+            }
+        }
+        AccountChange { shared: Arc::clone(&self.shared), message: message.to_string(), finished: false }
     }
 
     /// Follow the `vadCompaction` setting for the next attempts (default on).
@@ -206,9 +267,53 @@ impl Drop for UploaderHandle {
     }
 }
 
+/// A sign-in or sign-out in progress ([`UploaderHandle::begin_account_change`]): the queue stays closed until the
+/// second park, requested by [`Self::finish`] or on drop, is stored.
+pub struct AccountChange {
+    shared: Arc<Shared>,
+    message: String,
+    finished: bool,
+}
+
+impl AccountChange {
+    /// The credential store has changed (or failed to): park once more and open the queue after that park is stored.
+    pub fn finish(mut self) {
+        self.release();
+    }
+
+    fn release(&mut self) {
+        if !std::mem::replace(&mut self.finished, true) {
+            request_park(&self.shared, &self.message, true);
+        }
+    }
+}
+
+impl Drop for AccountChange {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Ask the worker for a park with `message`; with `release`, the closed queue of an account change opens once this
+/// park is stored.
+fn request_park(shared: &Shared, message: &str, release: bool) {
+    {
+        let mut control = lock(&shared.control);
+        control.park_epoch += 1;
+        control.park = Some(message.to_string());
+        if release {
+            control.changes = control.changes.saturating_sub(1);
+            control.release_epoch = Some(control.park_epoch);
+        }
+    }
+    shared.wake.notify_all();
+}
+
 struct Shared {
     control: Mutex<Control>,
     wake: Condvar,
+    /// Signalled when a park was stored ([`Control::parked_epoch`]).
+    parked: Condvar,
     compaction: AtomicBool,
 }
 
@@ -217,8 +322,22 @@ struct Control {
     kicked: bool,
     stop: bool,
     cancels: Vec<String>,
-    /// Message of a pending [`UploaderHandle::park_all`].
+    /// Message of a requested park that the worker has not taken yet.
     park: Option<String>,
+    /// Number of the latest park request and of the latest one stored.
+    park_epoch: u64,
+    parked_epoch: u64,
+    /// Sign-ins or sign-outs being written: no upload starts while any is (D69) ...
+    changes: u32,
+    /// ... nor before the park with this number, requested after the latest of them, is stored.
+    release_epoch: Option<u64>,
+}
+
+impl Control {
+    /// No upload may start: a sign-in or sign-out is being written, or the park after it is not stored yet (D69).
+    fn closed(&self) -> bool {
+        self.changes > 0 || self.release_epoch.is_some()
+    }
 }
 
 /// What to do with a job after one pass.
@@ -233,12 +352,12 @@ enum Step {
     Busy,
     /// Stop or a park was requested before the upload began: leave the job as it was (a park then parks it).
     Interrupted,
-    /// The sign-in changed during the attempt: park like `Fail`, keeping the resume state the backend reported.
-    Park { message: String, resume: Option<UploadResume> },
+    /// The sign-in changed during the attempt: park like `Fail` and forget the server state of that sign-in (D70).
+    Park { message: String },
 }
 
 struct Worker {
-    outbox: Box<dyn Outbox>,
+    outbox: Box<dyn UploadJournal>,
     backends: Vec<Arc<dyn UploadBackend>>,
     events: Arc<dyn EventSink>,
     shared: Arc<Shared>,
@@ -249,20 +368,38 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         self.reset_stale();
+        // A park the journal refused: retried, and nothing is dispatched until it is stored (D69, fail closed).
+        let mut pending: Option<(String, u64)> = None;
         loop {
-            let (stop, cancels, park) = {
+            let (stop, cancels, requested) = {
                 let mut control = lock(&self.shared.control);
                 control.kicked = false;
-                (control.stop, std::mem::take(&mut control.cancels), control.park.take())
+                let epoch = control.park_epoch;
+                (control.stop, std::mem::take(&mut control.cancels), control.park.take().map(|message| (message, epoch)))
             };
             for id in &cancels {
                 self.apply_cancel(id);
             }
-            if let Some(message) = park {
-                self.apply_park(&message);
+            if requested.is_some() {
+                pending = requested;
+            }
+            if let Some((message, epoch)) = pending.take() {
+                if self.apply_park(&message) {
+                    self.park_stored(epoch);
+                } else {
+                    pending = Some((message, epoch));
+                }
             }
             if stop {
                 break;
+            }
+            if pending.is_some() {
+                self.wait(ERROR_WAIT);
+                continue;
+            }
+            if lock(&self.shared.control).closed() {
+                self.wait_switch();
+                continue;
             }
             let now = unix_ms();
             match self.outbox.next_upload(now) {
@@ -297,12 +434,35 @@ impl Worker {
         drop(result.unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// Sleep while a sign-in or sign-out is being written, until it ends, a park, a cancel or the stop request.
+    fn wait_switch(&self) {
+        let guard = lock(&self.shared.control);
+        let result =
+            self.shared.wake.wait_timeout_while(guard, SWITCH_POLL, |c| c.closed() && !c.stop && c.cancels.is_empty() && c.park.is_none());
+        drop(result.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The park with number `epoch` is stored: wake [`UploaderHandle::begin_account_change`] and, when it was the
+    /// park after the credential write, open the queue again.
+    fn park_stored(&self, epoch: u64) {
+        {
+            let mut control = lock(&self.shared.control);
+            control.parked_epoch = control.parked_epoch.max(epoch);
+            if control.release_epoch.is_some_and(|release| epoch >= release) {
+                control.release_epoch = None;
+            }
+        }
+        self.shared.parked.notify_all();
+    }
+
     fn stop_requested(&self) -> bool {
         lock(&self.shared.control).stop
     }
 
+    /// A park was requested and not applied yet, or a sign-in or sign-out is being written.
     fn park_requested(&self) -> bool {
-        lock(&self.shared.control).park.is_some()
+        let control = lock(&self.shared.control);
+        control.park.is_some() || control.closed()
     }
 
     /// The account generation moved since `started` (never without a generation source).
@@ -424,10 +584,10 @@ impl Worker {
         match step {
             // The backend stopped sending because the sign-in changed (or a retry came back after it changed): the
             // job waits for the user instead of continuing under the new sign-in.
-            Step::Retry { resume, .. } if self.account_moved(started) => {
+            Step::Retry { .. } if self.account_moved(started) => {
                 let message = lock(&self.shared.control).park.clone().unwrap_or_else(|| ACCOUNT_CHANGED_MESSAGE.to_string());
                 tracing::info!(recording = %id, "the sign-in changed during the upload; the job is parked");
-                Step::Park { message, resume }
+                Step::Park { message }
             }
             step => step,
         }
@@ -451,10 +611,9 @@ impl Worker {
             }
             // A cancel during the attempt wins over every other result (the next loop pass applies it).
             _ if cancelled => true,
-            Step::Park { message, resume } => {
-                if let Some(resume) = resume {
-                    job.resume = resume;
-                }
+            Step::Park { message } => {
+                // The server recording and session belong to the sign-in that started the attempt (D70).
+                job.resume = UploadResume::default();
                 self.park_job(job, &message)
             }
             Step::Retry { after_ms, reason, resume } => {
@@ -509,64 +668,24 @@ impl Worker {
         stored.is_ok()
     }
 
-    /// [`UploaderHandle::park_all`]: park every waiting server job. The outbox hands out only the first due job, so
-    /// local exports are set aside (made not due) while the queue is walked and get their time back afterwards.
-    fn apply_park(&mut self, message: &str) {
-        let mut seen = HashSet::new();
-        let mut set_aside = Vec::new();
-        let mut parked = 0usize;
-        loop {
-            let mut job = match self.outbox.next_upload(PARKED - 1) {
-                Ok(Some(job)) => job,
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot read the upload queue to park it");
-                    break;
+    /// Park every server job in one journal transaction (D69, D70); `false` when the journal refused it (the caller
+    /// keeps the park pending and sends nothing meanwhile).
+    fn apply_park(&mut self, message: &str) -> bool {
+        match self.outbox.park_server_jobs(message, &[LOCAL_BACKEND_ID, LOCAL_EXPORT_ALIAS]) {
+            Ok(parked) => {
+                for id in &parked.failed {
+                    self.progress(id, 0, 0, RecordingState::Failed, Some(message.to_string()));
                 }
-            };
-            if !seen.insert(job.recording_id.clone()) {
-                // The journal did not take the last change: stop instead of walking in circles.
-                break;
-            }
-            let id = job.recording_id.clone();
-            if is_local(&job.backend) {
-                let due = job.not_before_ms;
-                job.not_before_ms = PARKED;
-                match self.outbox.update_upload(&job) {
-                    Ok(()) => set_aside.push((job, due)),
-                    Err(e) => tracing::warn!(recording = %id, error = %e, "cannot set a local export aside while parking"),
+                if parked.jobs > 0 {
+                    tracing::info!(parked = parked.jobs, "server uploads parked");
+                    self.events.emit(AppEvent::RecordingsChanged);
                 }
-                continue;
+                true
             }
-            job.not_before_ms = PARKED;
-            job.last_error = Some(message.to_string());
-            if let Err(e) = self.outbox.update_upload(&job) {
-                tracing::warn!(recording = %id, error = %e, "cannot park a waiting upload");
-                continue;
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot park the server uploads; none starts until they are parked");
+                false
             }
-            parked += 1;
-            let state = match self.outbox.get_recording(&id) {
-                Ok(rec) => rec.map(|r| r.state),
-                Err(e) => {
-                    tracing::warn!(recording = %id, error = %e, "cannot read a parked recording");
-                    None
-                }
-            };
-            // A recording still being recorded keeps its state: it ends as `savedLocal` and Upload sends it then.
-            if matches!(state, Some(RecordingState::Queued | RecordingState::Uploading | RecordingState::Failed)) {
-                self.set_recording(&id, RecordingState::Failed, Some(message.to_string()), None);
-                self.progress(&id, 0, 0, RecordingState::Failed, Some(message.to_string()));
-            }
-        }
-        for (mut job, due) in set_aside {
-            job.not_before_ms = due;
-            if let Err(e) = self.outbox.update_upload(&job) {
-                tracing::warn!(recording = %job.recording_id, error = %e, "cannot put a local export back in the queue");
-            }
-        }
-        if parked > 0 {
-            tracing::info!(parked, "waiting uploads parked");
-            self.events.emit(AppEvent::RecordingsChanged);
         }
     }
 

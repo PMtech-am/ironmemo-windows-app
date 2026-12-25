@@ -65,8 +65,9 @@ pub struct AppState {
     pub hotkeys: Mutex<HashMap<u32, HotkeyAction>>,
     /// Quit is in progress.
     pub quitting: AtomicBool,
-    /// Serialises the "upload automatically after Stop" decision (Stop and the end-of-recording watcher).
-    pub auto_upload: Mutex<()>,
+    /// The recording started last and the account generation it started under (D75); the lock also serialises the
+    /// "upload automatically after Stop" decision (Stop and the end-of-recording watcher).
+    pub auto_upload: Mutex<Option<(String, u64)>>,
 }
 
 impl AppState {

@@ -427,8 +427,10 @@ impl UploadQueue for FakeUploads {
         lock(&self.log).push(format!("vad_compaction {enabled}"));
     }
 
-    fn park_all(&self, message: &str) {
+    fn account_change(&self, message: &str, change: &mut dyn FnMut()) {
         lock(&self.log).push(format!("park_all {message}"));
+        change();
+        lock(&self.log).push(format!("park_all again {message}"));
     }
 
     fn shutdown(&self) {

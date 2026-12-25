@@ -103,6 +103,14 @@ const WRAPPERS: [&str; 8] = ["data", "result", "recording", "upload_session", "s
 /// Text of the refusal when no workspace accepts new recordings.
 const NO_WORKSPACE_MESSAGE: &str =
     "This IronMemo account has no workspace that accepts new recordings. Open IronMemo on the web once, then try again.";
+/// Creates that may replace a failed recording, each under its own derived key (D73).
+const REPLACEMENT_KEYS: u32 = 3;
+/// Text of the refusal when every recording created for the file came back failed.
+const REPLACEMENTS_FAILED_MESSAGE: &str = "The server reported every recording created for this file as failed, so it was not \
+     sent again. Press Upload again tomorrow, or export the recording and upload the file on the website.";
+/// Text of the refusal when finalize reports another file than the one sent (D74).
+const OTHER_FILE_MESSAGE: &str =
+    "The server stored a different file than the one sent. Check the recording on the website before uploading it again.";
 
 /// The only place an HTTP agent is built (docs/04 §10.3): our ureq has `native-tls` without the default
 /// rustls provider, so the TLS provider and the root store must be chosen explicitly (Windows schannel and
@@ -485,20 +493,19 @@ impl IronMemoBackend {
         let workspace_id = self.workspace()?;
         let key = idempotency_key(&request.recording_id);
         let mut created = self.post_create(request, fingerprint, &workspace_id, key.as_deref())?;
-        if matches!(created, Created::Unusable) {
-            // The key keeps handing back the failed recording for a day. The replacement gets a key of its own, so a
-            // lost answer to this create does not leave an orphan behind either.
-            let replacement = key.as_deref().map(replacement_key);
+        // The key keeps handing back the failed recording for a day. Each replacement gets a key of its own, derived
+        // the same way on every try (`-r`, `-r2`, `-r3`), so a lost answer to one of them leaves no orphan behind;
+        // there is no create without a key, whose lost answer could not be found again (D73).
+        let mut round = 1;
+        while matches!(created, Created::Unusable) && round <= REPLACEMENT_KEYS {
+            let replacement = key.as_deref().map(|k| replacement_key(k, round));
             created = self.post_create(request, fingerprint, &workspace_id, replacement.as_deref())?;
-        }
-        if matches!(created, Created::Unusable) {
-            // The replacement failed as well: one create without a key.
-            created = self.post_create(request, fingerprint, &workspace_id, None)?;
+            round += 1;
         }
         match created {
             Created::Fresh(id) => Ok(id),
             Created::Stored(id) => Err(Stop::AlreadyStored { remote_id: id }),
-            Created::Unusable => Err(unexpected("the new recording is already marked as failed")),
+            Created::Unusable => Err(Stop::Reject { code: "client.recordings_failed".into(), message: REPLACEMENTS_FAILED_MESSAGE.into() }),
         }
     }
 
@@ -592,6 +599,9 @@ impl IronMemoBackend {
                 message: "The server asked for an unencrypted upload; the recording was not sent.".into(),
             });
         }
+        // The session was asked for under this sign-in; once it changed nothing goes out (D72). Bytes the transport
+        // has already taken still reach the presigned address of that session, never with another credential.
+        same_account()?;
         tracing::info!(storage = %redact_url(&url), bytes = request.file_size, "sending the recording to storage");
         let file = File::open(&request.file)?;
         let mut reader = ProgressReader { inner: file.take(request.file_size), sent: 0, total: request.file_size, progress };
@@ -640,7 +650,9 @@ impl IronMemoBackend {
         let url = self.url(&["recordings", "api", "recordings", remote_id, "upload-sessions", upload_id, "finalize"])?;
         let reply = self.api(Method::Post, &url, Some(&json!({ "file_size_bytes": request.file_size })), None)?;
         if is_success(reply.status) {
-            // Today's server echoes no hash; should one appear, a different file must be sent again.
+            // Today's server echoes no hash. Should one appear and differ, the recording is finalized with another
+            // file: it cannot take this one any more, and a retry would only find it "stored" and count it as sent
+            // (D74).
             let v = parse_json(&reply.body);
             let other_sha = v
                 .as_ref()
@@ -649,11 +661,7 @@ impl IronMemoBackend {
             let other_fingerprint = !fingerprint.is_empty()
                 && v.as_ref().and_then(|v| find_text(v, &["fingerprint"])).is_some_and(|f| !f.eq_ignore_ascii_case(fingerprint));
             if other_sha || other_fingerprint {
-                return Err(Stop::Retry {
-                    after_ms: 0,
-                    reason: "The server stored a different file; it will be sent again.".into(),
-                    forget: Forget::Session,
-                });
+                return Err(Stop::Reject { code: "client.finalize_mismatch".into(), message: OTHER_FILE_MESSAGE.into() });
             }
             return Ok(Finalized::Done);
         }
@@ -762,10 +770,12 @@ fn idempotency_key(recording_id: &str) -> Option<String> {
     (!id.is_empty()).then(|| format!("ironmemo-desktop-{id}").chars().take(MAX_IDEMPOTENCY_KEY).collect())
 }
 
-/// Key of the one create that replaces a failed recording: `key` + `-r`, still at most 128 characters.
-fn replacement_key(key: &str) -> String {
-    let base: String = key.chars().take(MAX_IDEMPOTENCY_KEY - 2).collect();
-    format!("{base}-r")
+/// Key of the `round`-th create that replaces a failed recording (D73): `key` + `-r`, `-r2`, `-r3`, still at most
+/// 128 characters. Local ids are UUIDs, and `r` is not a hex digit, so no other recording's key looks like one.
+fn replacement_key(key: &str, round: u32) -> String {
+    let suffix = if round <= 1 { "-r".to_string() } else { format!("-r{round}") };
+    let base: String = key.chars().take(MAX_IDEMPOTENCY_KEY - suffix.len()).collect();
+    format!("{base}{suffix}")
 }
 
 /// Upload diagnostics known before the first byte (the server's closed `diag` schema; unknown keys are dropped).
@@ -1101,12 +1111,16 @@ mod tests {
         assert_eq!(idempotency_key("a b\r\nc").as_deref(), Some("ironmemo-desktop-abc"), "no spaces or control characters");
         assert_eq!(idempotency_key("  "), None);
         assert_eq!(idempotency_key(&"x".repeat(500)).map(|k| k.len()), Some(MAX_IDEMPOTENCY_KEY));
-        // The replacement of a failed recording has a fixed key of its own, also within the limit.
-        assert_eq!(replacement_key("ironmemo-desktop-3f2c-1"), "ironmemo-desktop-3f2c-1-r");
+        // Each replacement of a failed recording has a fixed key of its own, also within the limit (D73).
+        assert_eq!(replacement_key("ironmemo-desktop-3f2c-1", 1), "ironmemo-desktop-3f2c-1-r");
+        assert_eq!(replacement_key("ironmemo-desktop-3f2c-1", 2), "ironmemo-desktop-3f2c-1-r2");
+        assert_eq!(replacement_key("ironmemo-desktop-3f2c-1", 3), "ironmemo-desktop-3f2c-1-r3");
         let long = idempotency_key(&"x".repeat(500)).expect("key");
-        let replacement = replacement_key(&long);
-        assert_eq!(replacement.len(), MAX_IDEMPOTENCY_KEY);
-        assert!(replacement.ends_with("-r") && replacement != long);
+        for (round, suffix) in [(1, "-r"), (2, "-r2"), (3, "-r3")] {
+            let replacement = replacement_key(&long, round);
+            assert_eq!(replacement.len(), MAX_IDEMPOTENCY_KEY);
+            assert!(replacement.ends_with(suffix) && replacement != long);
+        }
     }
 
     #[test]

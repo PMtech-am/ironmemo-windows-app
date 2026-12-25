@@ -578,16 +578,18 @@ fn ironmemo_backend_resumes_and_maps_transient_failures() {
     assert_eq!(progress.into_inner().unwrap_or_else(|p| p.into_inner()).last(), Some(&(50_000, 50_000)));
     assert!(script.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "the first server saw exactly its seven scripted requests");
 
-    // A finalize that reports another file's hash means the upload must be repeated with a fresh session.
+    // A finalize that reports another file's hash: the recording is finalized with another file, it cannot take
+    // this one any more, and a retry would only find it stored and count it as sent. A person decides (D74).
     let server = MockServer::start(|_req, _base| json_answer(200, json!({ "sha256": "00".repeat(32) })));
     let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
     match backend.upload(&request_for(&file, &data, resume.clone()), &|_, _| {}).expect("outcome") {
-        UploadOutcome::RetryLater { resume: kept, .. } => {
-            assert_eq!(kept.remote_recording_id.as_deref(), Some("rec-42"));
-            assert_eq!((kept.upload_id, kept.completed_parts.len()), (None, 0), "the stored file is not trusted any more");
+        UploadOutcome::Rejected { code, message } => {
+            assert_eq!(code, "client.finalize_mismatch");
+            assert!(message.contains("different file"), "{message}");
         }
-        other => panic!("expected a retry, got {other:?}"),
+        other => panic!("expected a refusal, got {other:?}"),
     }
+    assert_eq!(server.routes(), vec![route("POST", FINALIZE)], "refused at finalize, nothing sent again");
 
     // 401: one retry with the refreshed credential, then success.
     let server = MockServer::start(|req, base| match (req.header("authorization"), req.path()) {
@@ -767,7 +769,7 @@ fn ironmemo_backend_links_files_the_server_already_holds() {
     let create_keys: Vec<Option<&str>> = seen.iter().filter(|r| r.path() == CREATE).map(|r| r.header("idempotency-key")).collect();
     assert_eq!(create_keys, vec![Some("ironmemo-desktop-local-1"), Some("ironmemo-desktop-local-1-r")]);
 
-    // The replacement an earlier try made has failed as well: one create without a key.
+    // The replacement an earlier try made has failed as well: the next derived key (D73).
     let creates = Arc::new(Mutex::new(0u32));
     let creates_in = Arc::clone(&creates);
     let server = MockServer::start(move |req, base| match req.path() {
@@ -790,8 +792,39 @@ fn ironmemo_backend_links_files_the_server_already_holds() {
     assert_eq!(uploaded_as(backend.upload(&request, &|_, _| {}).expect("outcome")), "rec-42");
     let seen = server.requests();
     let create_keys: Vec<Option<&str>> = seen.iter().filter(|r| r.path() == CREATE).map(|r| r.header("idempotency-key")).collect();
-    assert_eq!(create_keys, vec![Some("ironmemo-desktop-local-1"), Some("ironmemo-desktop-local-1-r"), None]);
+    assert_eq!(
+        create_keys,
+        vec![Some("ironmemo-desktop-local-1"), Some("ironmemo-desktop-local-1-r"), Some("ironmemo-desktop-local-1-r2")]
+    );
     assert_eq!(*creates.lock().unwrap_or_else(|p| p.into_inner()), 3);
+
+    // Every key hands back a failed recording: refused after three replacements. There is no create without a key,
+    // whose lost answer would leave a recording nobody can find again (D73).
+    let server = MockServer::start(|req, _base| match req.path() {
+        WORKSPACES => workspaces_answer(),
+        CREATE => json_answer(200, json!({ "id": "rec-dead", "status": "error", "failure_reason": "upload_abandoned" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.upload(&request, &|_, _| {}).expect("outcome") {
+        UploadOutcome::Rejected { code, message } => {
+            assert_eq!(code, "client.recordings_failed");
+            assert!(message.contains("export the recording"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let seen = server.requests();
+    let create_keys: Vec<Option<&str>> = seen.iter().filter(|r| r.path() == CREATE).map(|r| r.header("idempotency-key")).collect();
+    assert_eq!(
+        create_keys,
+        vec![
+            Some("ironmemo-desktop-local-1"),
+            Some("ironmemo-desktop-local-1-r"),
+            Some("ironmemo-desktop-local-1-r2"),
+            Some("ironmemo-desktop-local-1-r3"),
+        ]
+    );
+    assert_eq!(seen.len(), 5, "the workspace list and four creates, nothing sent");
 }
 
 #[test]
@@ -1328,11 +1361,12 @@ fn uploader_parks_waiting_server_jobs_at_sign_out_and_keeps_local_exports() {
     for id in ["running", "waiting"] {
         assert_eq!(state(&outbox, id).and_then(|s| s.1).as_deref(), Some(SIGNED_OUT_TEXT), "{id}");
     }
-    // Parked, not lost: never due by itself, and the attempt that was running kept the server recording it made.
+    // Parked, not lost: never due by itself. The server recording the running attempt made belongs to the sign-in
+    // that is ending and is forgotten (D70): Upload starts afresh under whoever is signed in then.
     assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "nothing is due any more");
     let parked = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
     assert_eq!(parked.recording_id, "running", "the oldest parked job comes first");
-    assert_eq!(parked.resume.remote_recording_id.as_deref(), Some("srv-9"));
+    assert_eq!(parked.resume, UploadResume::default());
     assert_eq!(parked.last_error.as_deref(), Some(SIGNED_OUT_TEXT));
     handle.shutdown();
 }
@@ -1361,14 +1395,15 @@ fn an_upload_sends_nothing_more_once_the_sign_in_changed() {
     let generation = Arc::new(AtomicU64::new(1));
     let slot: Arc<Mutex<Option<UploaderHandle>>> = Arc::new(Mutex::new(None));
     let (server_slot, server_generation) = (Arc::clone(&slot), Arc::clone(&generation));
-    // Another account signs in while the workspace list is on its way: the app parks first, then the token store
-    // moves the generation (as `keep_grant` and `TokenStore::store_grant` do).
+    // Another account signs in while the workspace list is on its way: the app closes the queue and parks, the
+    // token store moves the generation, the app parks again (as `keep_grant` and `TokenStore::store_grant` do).
     let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
         ("GET", WORKSPACES) => {
-            if let Some(handle) = server_slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                handle.park_all(SIGNED_IN_TEXT);
-            }
+            let change = server_slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|h| h.begin_account_change(SIGNED_IN_TEXT));
             server_generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(change) = change {
+                change.finish();
+            }
             workspaces_answer()
         }
         ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
@@ -1403,8 +1438,8 @@ fn an_upload_stops_sending_the_file_once_the_sign_in_changed() {
     make_recording(&mut outbox, &root, "meeting");
     let generation = Arc::new(AtomicU64::new(1));
     let server_generation = Arc::clone(&generation);
-    // The sign-in expires (or changes) right after the upload session was handed out: the file must not go to
-    // storage, and finalize must not follow under the new sign-in.
+    // The sign-in expires (or changes) right after the upload session was handed out: the file does not go to
+    // storage at all (D72), and finalize does not follow under the new sign-in.
     let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
         ("GET", WORKSPACES) => workspaces_answer(),
         ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
@@ -1425,14 +1460,217 @@ fn an_upload_stops_sending_the_file_once_the_sign_in_changed() {
     assert_eq!(state(&outbox).and_then(|s| s.1).as_deref(), Some(ACCOUNT_CHANGED_MESSAGE));
     let routes = server.routes();
     assert!(!routes.contains(&route("POST", FINALIZE)), "no finalize after the change: {routes:?}");
-    assert!(
-        server.requests().iter().all(|r| r.method != "PUT" || r.body.is_empty()),
-        "no byte of the file reached storage after the change"
-    );
+    assert!(!routes.contains(&route("PUT", STORAGE)), "nothing was sent to storage after the change: {routes:?}");
     let job = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
-    assert_eq!(job.resume.remote_recording_id.as_deref(), Some("rec-42"), "the server recording is kept for the retry");
-    assert_eq!(job.resume.upload_id.as_deref(), Some("up-7"));
-    assert!(job.resume.completed_parts.is_empty(), "the file was not stored");
+    assert_eq!(job.resume, UploadResume::default(), "the server recording of the earlier sign-in is forgotten (D70)");
     assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked until the user presses Upload");
+    handle.shutdown();
+}
+
+/// A scripted server that takes a whole upload of `rec-42` and records every request.
+fn full_run_server() -> MockServer {
+    MockServer::start(|req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(base),
+        ("PUT", STORAGE) => empty_answer(200, &[]),
+        ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    })
+}
+
+#[test]
+fn a_sign_in_parks_an_upload_queued_while_the_credential_is_written() {
+    let dir = temp_dir("uploader-account-gap");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "late");
+    let generation = Arc::new(AtomicU64::new(1));
+    let server = full_run_server();
+    let handle = watched_uploader(&db, &server.base, &generation);
+    let state = |o: &SqliteOutbox| o.get_recording("late").ok().flatten().map(|r| (r.state, r.last_error));
+
+    // A sign-in starts writing the credential store (as `keep_grant` does) and a recording that just ended is
+    // queued in that gap, before the token store moves the generation (D69).
+    let change = handle.begin_account_change(SIGNED_IN_TEXT);
+    outbox.enqueue_upload("late", "ironmemo").expect("enqueue");
+    handle.kick();
+    thread::sleep(Duration::from_millis(500));
+    assert!(server.requests().is_empty(), "nothing starts while the credential is written: {:?}", server.routes());
+    assert_eq!(state(&outbox).map(|s| s.0), Some(RecordingState::Queued));
+    generation.fetch_add(1, Ordering::SeqCst);
+    change.finish();
+
+    let parked = wait_until(Duration::from_secs(30), || state(&outbox).is_some_and(|s| s.0 == RecordingState::Failed));
+    assert!(parked, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    assert_eq!(state(&outbox).and_then(|s| s.1).as_deref(), Some(SIGNED_IN_TEXT));
+    assert!(server.requests().is_empty(), "the job queued in the gap never went out: {:?}", server.routes());
+    assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked until the user presses Upload");
+
+    // The queue is open again: Upload sends the recording under the account signed in now.
+    outbox.enqueue_upload("late", "ironmemo").expect("enqueue");
+    handle.kick();
+    let sent = wait_until(Duration::from_secs(30), || state(&outbox).is_some_and(|s| s.0 == RecordingState::Uploaded));
+    assert!(sent, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    handle.shutdown();
+}
+
+#[test]
+fn overlapping_account_changes_keep_the_queue_closed_until_the_last_one_ends() {
+    let dir = temp_dir("uploader-account-overlap");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "late");
+    let generation = Arc::new(AtomicU64::new(1));
+    let server = full_run_server();
+    let handle = watched_uploader(&db, &server.base, &generation);
+    let state = |o: &SqliteOutbox| o.get_recording("late").ok().flatten().map(|r| (r.state, r.last_error));
+
+    // A sign-out and a sign-in overlap; the sign-out ends first while the sign-in is still being written.
+    let sign_out = handle.begin_account_change(SIGNED_OUT_TEXT);
+    let sign_in = handle.begin_account_change(SIGNED_IN_TEXT);
+    generation.fetch_add(1, Ordering::SeqCst);
+    sign_out.finish();
+    // Time for the idle worker to store the sign-out's second park; a queue that opened then would send the job.
+    thread::sleep(Duration::from_millis(300));
+    outbox.enqueue_upload("late", "ironmemo").expect("enqueue");
+    handle.kick();
+    thread::sleep(Duration::from_millis(500));
+    assert!(server.requests().is_empty(), "the queue stays closed while a sign-in is written: {:?}", server.routes());
+    generation.fetch_add(1, Ordering::SeqCst);
+    sign_in.finish();
+
+    let parked = wait_until(Duration::from_secs(30), || {
+        state(&outbox).is_some_and(|s| s.0 == RecordingState::Failed && s.1.as_deref() == Some(SIGNED_IN_TEXT))
+    });
+    assert!(parked, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    assert!(server.requests().is_empty(), "nothing went out: {:?}", server.routes());
+    handle.shutdown();
+}
+
+#[test]
+fn uploads_stay_put_while_the_journal_refuses_to_park_them() {
+    let dir = temp_dir("uploader-park-refused");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    // Not due when the worker starts, so it waits instead of sending.
+    let mut job = outbox.next_upload(i64::MAX).expect("queue").expect("job");
+    job.not_before_ms = unix_ms() + 3_600_000;
+    outbox.update_upload(&job).expect("postpone");
+    let generation = Arc::new(AtomicU64::new(1));
+    let server = full_run_server();
+    let handle = watched_uploader(&db, &server.base, &generation);
+    let state = |o: &SqliteOutbox| o.get_recording("meeting").ok().flatten().map(|r| (r.state, r.last_error));
+
+    // The journal refuses to park (a full disk, a database another program locked): the park stays pending.
+    let sql = rusqlite::Connection::open(&db).expect("sqlite");
+    sql.execute_batch(
+        "CREATE TRIGGER refuse_park BEFORE UPDATE OF not_before_ms ON uploads \
+         WHEN NEW.not_before_ms = 9223372036854775807 BEGIN SELECT RAISE(ABORT, 'test: park refused'); END;",
+    )
+    .expect("trigger");
+    handle.park_all(SIGNED_OUT_TEXT);
+    // The job becomes due meanwhile: nothing may go out under the sign-in that is ending (D69, fail closed).
+    job.not_before_ms = 0;
+    outbox.update_upload(&job).expect("due now");
+    handle.kick();
+    thread::sleep(Duration::from_millis(1_500));
+    assert!(server.requests().is_empty(), "nothing is sent while the park is pending: {:?}", server.routes());
+    assert_eq!(state(&outbox).map(|s| s.0), Some(RecordingState::Queued));
+
+    // The journal takes writes again: the pending park is stored, still without a request.
+    sql.execute_batch("DROP TRIGGER refuse_park;").expect("drop the trigger");
+    handle.kick();
+    let parked = wait_until(Duration::from_secs(30), || state(&outbox).is_some_and(|s| s.0 == RecordingState::Failed));
+    assert!(parked, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    assert_eq!(state(&outbox).and_then(|s| s.1).as_deref(), Some(SIGNED_OUT_TEXT));
+    assert!(server.requests().is_empty(), "the job never went out: {:?}", server.routes());
+    assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked until the user presses Upload");
+    handle.shutdown();
+}
+
+#[test]
+fn parking_never_touches_local_exports() {
+    let dir = temp_dir("uploader-park-local");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    for id in ["server", "local"] {
+        make_recording(&mut outbox, &root, id);
+    }
+    outbox.enqueue_upload("server", "ironmemo").expect("enqueue");
+    outbox.enqueue_upload("local", "local-export").expect("enqueue");
+    // Neither is due while the test runs; the local export has a retry history the park must keep.
+    let later = unix_ms() + 3_600_000;
+    for _ in 0..2 {
+        let mut job = outbox.next_upload(i64::MAX).expect("queue").expect("job");
+        job.not_before_ms = later;
+        if job.backend == "local-export" {
+            job.attempts = 2;
+            job.last_error = Some("Disk busy.".into());
+        }
+        outbox.update_upload(&job).expect("postpone");
+    }
+    // Counts every change of a local export row, whatever statement makes it.
+    let sql = rusqlite::Connection::open(&db).expect("sqlite");
+    sql.execute_batch(
+        "CREATE TABLE probe (n INTEGER); \
+         CREATE TRIGGER count_local AFTER UPDATE ON uploads WHEN OLD.backend = 'local-export' \
+         BEGIN INSERT INTO probe VALUES (1); END;",
+    )
+    .expect("probe");
+    let handle = Uploader::spawn(Box::new(SqliteOutbox::open(&db).expect("open")), Vec::new(), Arc::new(Collector::default()));
+    let state = |o: &SqliteOutbox, id: &str| o.get_recording(id).ok().flatten().map(|r| r.state);
+
+    handle.park_all(SIGNED_OUT_TEXT);
+    let parked = wait_until(Duration::from_secs(30), || state(&outbox, "server") == Some(RecordingState::Failed));
+    assert!(parked, "the server job is parked: {:?}", state(&outbox, "server"));
+    handle.shutdown();
+    let touched: i64 = sql.query_row("SELECT COUNT(*) FROM probe", [], |r| r.get(0)).expect("probe count");
+    assert_eq!(touched, 0, "no statement of the park changed the local export");
+    let local = outbox.next_upload(i64::MAX).expect("queue").expect("local job");
+    assert_eq!((local.recording_id.as_str(), local.attempts, local.not_before_ms), ("local", 2, later));
+    assert_eq!(local.last_error.as_deref(), Some("Disk busy."));
+    assert_eq!(state(&outbox, "local"), Some(RecordingState::Queued));
+}
+
+#[test]
+fn a_retry_under_another_sign_in_forgets_the_earlier_server_recording() {
+    let dir = temp_dir("uploader-account-resume");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    // An earlier attempt under this sign-in made the server recording and asked to come back later.
+    let mut job = outbox.next_upload(i64::MAX).expect("queue").expect("job");
+    job.resume = UploadResume { remote_recording_id: Some("rec-42".into()), ..UploadResume::default() };
+    outbox.update_upload(&job).expect("store the resume");
+    let generation = Arc::new(AtomicU64::new(1));
+    let server_generation = Arc::clone(&generation);
+    // The sign-in changes while the retry asks what became of that recording.
+    let server = MockServer::start(move |req, _base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("GET", RECORDING) => {
+            server_generation.fetch_add(1, Ordering::SeqCst);
+            recording_answer("created")
+        }
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let handle = watched_uploader(&db, &server.base, &generation);
+    handle.kick();
+    let state = |o: &SqliteOutbox| o.get_recording("meeting").ok().flatten().map(|r| (r.state, r.last_error));
+    let parked = wait_until(Duration::from_secs(30), || state(&outbox).is_some_and(|s| s.0 == RecordingState::Failed));
+    assert!(parked, "state: {:?}, routes: {:?}", state(&outbox), server.routes());
+    assert_eq!(state(&outbox).and_then(|s| s.1).as_deref(), Some(ACCOUNT_CHANGED_MESSAGE));
+    let routes = server.routes();
+    assert!(routes.iter().all(|(method, _)| method == "GET"), "nothing created or sent under the new sign-in: {routes:?}");
+    let job = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
+    assert_eq!(job.resume, UploadResume::default(), "the recording of the earlier sign-in is forgotten (D70)");
     handle.shutdown();
 }

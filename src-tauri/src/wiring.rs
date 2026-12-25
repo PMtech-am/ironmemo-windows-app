@@ -113,9 +113,11 @@ impl UploadQueue for UploaderQueue {
         }
     }
 
-    fn park_all(&self, message: &str) {
-        if let Some(handle) = lock(&self.handle).as_ref() {
-            handle.park_all(message);
+    fn account_change(&self, message: &str, change: &mut dyn FnMut()) {
+        let guard = lock(&self.handle).as_ref().map(|handle| handle.begin_account_change(message));
+        change();
+        if let Some(guard) = guard {
+            guard.finish();
         }
     }
 

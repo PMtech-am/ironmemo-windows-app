@@ -55,9 +55,11 @@ pub trait UploadQueue: Send + Sync {
     fn kick(&self);
     /// "Compress pauses when uploading": applies to upload copies assembled from now on.
     fn set_vad_compaction(&self, enabled: bool);
-    /// Park every waiting server upload with `message` (sign-out or sign-in, decision D47): nothing more is sent for
-    /// it until the user presses Upload; local exports run on.
-    fn park_all(&self, message: &str);
+    /// Around a sign-in or sign-out (decisions D47, D69): park every server upload with `message`, run `change` (the
+    /// credential store write), park again; no upload starts in between, so one queued meanwhile is parked too.
+    /// Nothing more is sent for a parked upload until the user presses Upload, and it starts afresh then (D70); local
+    /// exports run on.
+    fn account_change(&self, message: &str, change: &mut dyn FnMut());
     /// Stop the worker (quit).
     fn shutdown(&self);
 }
