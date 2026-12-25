@@ -19,8 +19,9 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::error::{auth_required, internal, invalid_argument, invalid_state, not_found, storage};
 use crate::recording::{self, validate_id};
+use crate::settings::FolderSource;
 use crate::state::AppState;
-use crate::{account, diagnostics, links, main_window, shell};
+use crate::{account, diagnostics, links, main_window, settings, shell};
 
 /// Managed state type.
 pub type Shared = Arc<AppState>;
@@ -77,7 +78,7 @@ pub async fn start_recording(state: State<'_, Shared>, request: StartRequest) ->
         // Credits pre-check on the last known numbers: it never delays or blocks the recording.
         let low = crate::credits::precheck(&state);
         let info = recording::start(&state, &request)?;
-        state.credits.start(state.clone(), low);
+        state.credits.start(state.clone(), &info.id, low);
         Ok(info)
     })
     .await
@@ -145,27 +146,50 @@ pub async fn rename_recording(state: State<'_, Shared>, id: String, title: Strin
 #[tauri::command]
 pub async fn upload_recording(state: State<'_, Shared>, id: String) -> Result<RecordingInfo, IpcError> {
     let state = state.inner().clone();
-    blocking(move || {
-        validate_id(&id)?;
-        let services = state.services()?;
-        if !state.tokens.is_signed_in() {
-            return Err(auth_required("sign in to upload recordings"));
+    blocking(move || upload(&state, &id)).await
+}
+
+/// `upload_recording` ("Upload", "Retry", "Retry now"): queue the recording for the IronMemo backend. A recording that
+/// is already `queued` waits for its backoff (up to 5 minutes) or the server's Retry-After (up to an hour), so it is
+/// queued again, which makes it due now and keeps its resume state (D104); one `uploading` only wakes the worker.
+pub(crate) fn upload(state: &AppState, id: &str) -> Result<RecordingInfo, IpcError> {
+    validate_id(id)?;
+    let services = state.services()?;
+    if !state.tokens.is_signed_in() {
+        return Err(auth_required("sign in to upload recordings"));
+    }
+    let info = recording_or_not_found(state, id)?;
+    match info.state {
+        RecordingState::Recording | RecordingState::Paused => Err(invalid_state("the recording is still running")),
+        RecordingState::Uploaded => Ok(info),
+        RecordingState::Uploading => {
+            services.uploads.kick();
+            Ok(info)
         }
-        let info = recording_or_not_found(&state, &id)?;
-        match info.state {
-            RecordingState::Recording | RecordingState::Paused => return Err(invalid_state("the recording is still running")),
-            RecordingState::Uploaded => return Ok(info),
-            RecordingState::Queued | RecordingState::Uploading => {
-                // Already queued: "Повторить сейчас" retries due jobs at once.
-                services.uploads.kick();
-                return Ok(info);
+        RecordingState::Queued | RecordingState::SavedLocal | RecordingState::Failed | RecordingState::Interrupted => {
+            services.uploads.enqueue(id)?;
+            recording_or_not_found(state, id)
+        }
+    }
+}
+
+/// The tray's "Retry" (Offline): every `queued` recording is queued again, so it is due now (D104); the worker is woken
+/// either way. Signed out, nothing can go out and the worker is only woken. Returns how many were queued again.
+pub(crate) fn retry_queued_uploads(state: &AppState) -> Result<usize, IpcError> {
+    let services = state.services()?;
+    let mut queued = 0;
+    if state.tokens.is_signed_in() {
+        for info in services.history.list()?.into_iter().filter(|r| r.state == RecordingState::Queued) {
+            match services.uploads.enqueue(&info.id) {
+                Ok(()) => queued += 1,
+                Err(err) => tracing::warn!(error = %err, "a waiting upload could not be retried"),
             }
-            _ => {}
         }
-        services.uploads.enqueue(&id)?;
-        recording_or_not_found(&state, &id)
-    })
-    .await
+    }
+    if queued == 0 {
+        services.uploads.kick();
+    }
+    Ok(queued)
 }
 
 #[tauri::command]
@@ -194,22 +218,46 @@ pub async fn export_recording(state: State<'_, Shared>, request: ExportRequest) 
 #[tauri::command]
 pub async fn delete_local_recording(state: State<'_, Shared>, id: String) -> Result<(), IpcError> {
     let state = state.inner().clone();
-    blocking(move || {
-        validate_id(&id)?;
-        let services = state.services()?;
-        let status = recording::status(&state);
-        if status.phase != Phase::Idle && status.recording_id.as_deref() == Some(id.as_str()) {
-            return Err(invalid_state("the recording is still running"));
-        }
-        if let Err(err) = services.uploads.cancel(&id) {
-            tracing::debug!(error = %err, "no upload to cancel before deleting");
-        }
-        services.history.delete(&id)?;
-        state.reactor.forget(&id);
-        state.events.emit(AppEvent::RecordingsChanged);
-        Ok(())
-    })
-    .await
+    blocking(move || delete_recording(&state, &id)).await
+}
+
+/// `delete_local_recording`: refused for the recording being written (judged after the engine call in progress). An
+/// upload of it is cancelled first: an attempt in flight stops (D90), and the uploader's "Upload cancelled." event
+/// ends the "Uploading" of the window and the tray even though the row is gone by then.
+pub(crate) fn delete_recording(state: &AppState, id: &str) -> Result<(), IpcError> {
+    validate_id(id)?;
+    let services = state.services()?;
+    let status = recording::settled_status(state);
+    if status.phase != Phase::Idle && status.recording_id.as_deref() == Some(id) {
+        return Err(invalid_state("the recording is still running"));
+    }
+    if let Err(err) = services.uploads.cancel(id) {
+        tracing::debug!(error = %err, "no upload to cancel before deleting");
+    }
+    services.history.delete(id)?;
+    state.reactor.forget(id);
+    state.events.emit(AppEvent::RecordingsChanged);
+    Ok(())
+}
+
+/// What `open_recordings_folder` hands to the shell (H9): an existing plain folder only. Never a file (the shell
+/// would run it), a symbolic link or junction (it could lead anywhere), or a `\\?\` or device path; and always with
+/// a trailing separator, so a file swapped in for the folder after this check names nothing the shell could run.
+/// Residual race: whoever controls the parent folder (the file server, for a share) can still replace the folder by
+/// another folder or a junction between this check and Explorer opening it; Explorer then shows that folder, and
+/// nothing is executed.
+fn openable_folder(dir: &Path) -> Result<String, IpcError> {
+    let text = dir.to_string_lossy();
+    settings::check_folder_path(&text, FolderSource::Stored).map_err(|_| invalid_argument("the folder path is not accepted"))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| not_found("the folder does not exist"))?;
+    if !meta.file_type().is_dir() {
+        return Err(invalid_argument("only a plain folder can be opened"));
+    }
+    let mut target = text.into_owned();
+    if !target.ends_with(['\\', '/']) {
+        target.push('\\');
+    }
+    Ok(target)
 }
 
 #[tauri::command]
@@ -227,7 +275,8 @@ pub async fn open_recordings_folder(app: AppHandle, state: State<'_, Shared>, id
                 dir
             }
         };
-        app.opener().open_path(dir.to_string_lossy().into_owned(), None::<&str>).map_err(|_| internal("the folder could not be opened"))
+        let target = openable_folder(&dir)?;
+        app.opener().open_path(target, None::<&str>).map_err(|_| internal("the folder could not be opened"))
     })
     .await
 }
@@ -381,7 +430,71 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::Harness;
+    use crate::test_support::{recording, Harness, TestDir};
+
+    fn stored(harness: &Harness, id: &str, state: RecordingState) {
+        let mut info = recording(id);
+        info.state = state;
+        harness.insert_recording(info);
+    }
+
+    #[test]
+    fn upload_queues_a_waiting_recording_again_and_only_wakes_a_running_one() {
+        let harness = Harness::with_engine();
+        harness.state.tokens.save_refresh_token("refresh-value").unwrap();
+        stored(&harness, "queued", RecordingState::Queued);
+        stored(&harness, "uploading", RecordingState::Uploading);
+        stored(&harness, "uploaded", RecordingState::Uploaded);
+        assert_eq!(upload(&harness.state, "queued").unwrap().state, RecordingState::Queued);
+        assert_eq!(upload(&harness.state, "uploading").unwrap().state, RecordingState::Uploading);
+        assert_eq!(upload(&harness.state, "uploaded").unwrap().state, RecordingState::Uploaded);
+        assert_eq!(harness.calls(), vec!["enqueue queued", "kick"], "a queued recording becomes due now (D104)");
+    }
+
+    #[test]
+    fn the_tray_retry_makes_every_waiting_upload_due_now() {
+        let harness = Harness::with_engine();
+        stored(&harness, "queued-a", RecordingState::Queued);
+        stored(&harness, "failed-b", RecordingState::Failed);
+        stored(&harness, "queued-c", RecordingState::Queued);
+        stored(&harness, "saved-d", RecordingState::SavedLocal);
+        assert_eq!(retry_queued_uploads(&harness.state).unwrap(), 0, "signed out nothing can go out");
+        assert_eq!(harness.calls(), vec!["kick"]);
+        harness.state.tokens.save_refresh_token("refresh-value").unwrap();
+        assert_eq!(retry_queued_uploads(&harness.state).unwrap(), 2);
+        assert_eq!(harness.calls()[1..], ["enqueue queued-a", "enqueue queued-c"], "only the waiting ones, each made due now");
+    }
+
+    #[test]
+    fn only_an_existing_plain_folder_is_opened() {
+        let dir = TestDir::new("open-folder");
+        let folder = std::path::absolute(dir.path().join("Recordings")).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = openable_folder(&folder).expect("a plain folder opens");
+        assert_eq!(target, format!("{}\\", folder.display()), "with a trailing separator");
+        assert!(std::fs::metadata(&target).unwrap().is_dir());
+
+        let file = folder.join("payload.exe");
+        std::fs::write(&file, b"MZ").unwrap();
+        assert_eq!(openable_folder(&file).unwrap_err().code, audio_pipeline::ipc::IpcErrorCode::InvalidArgument, "never a file");
+        // The trailing separator is what keeps a swapped-in file from being opened: Windows refuses `file\`.
+        assert!(std::fs::metadata(format!("{}\\", file.display())).is_err());
+        assert_eq!(openable_folder(&folder.join("missing")).unwrap_err().code, audio_pipeline::ipc::IpcErrorCode::NotFound);
+        assert!(openable_folder(Path::new(r"\\?\C:\Windows")).is_err(), "no verbatim paths");
+        assert!(openable_folder(Path::new(r"\\.\pipe\x")).is_err(), "no device paths");
+
+        #[cfg(windows)]
+        {
+            // A junction (no privilege needed, unlike a symbolic link) is not a plain folder.
+            let junction = folder.join("junction");
+            let made =
+                std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&folder).output().expect("cmd runs");
+            assert!(made.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&made.stderr));
+            assert!(junction.is_dir(), "the junction leads to a folder");
+            assert_eq!(openable_folder(&junction).unwrap_err().code, audio_pipeline::ipc::IpcErrorCode::InvalidArgument);
+            std::fs::remove_dir(&junction).unwrap();
+        }
+    }
 
     #[test]
     fn sign_out_parks_the_waiting_uploads_and_removes_the_sign_in() {

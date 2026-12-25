@@ -11,7 +11,9 @@
      It also records whether %LOCALAPPDATA%\<identifier>, the data folder and the work folder already exist.
   3. Runs "<setup> /S" in a Job Object and waits on the job handle until the installer has exited.
   4. Finds the installed exe through the uninstall key InstallLocation (fallback %LOCALAPPDATA%\<productName>),
-     launches it with IRONMEMO_DATA_DIR=<DataDir> and WEBVIEW2_USER_DATA_FOLDER=<DataDir>\webview2 in its own Job
+     checks that the setup exe, the installed uninstall.exe and the installed app exe each show the IronMemo icon in
+     Explorer (brand-icon.ps1: at least $BrandIconMinBluePixels IronMemo-blue pixels in the 32x32 shell icon; the
+     stock NSIS icon has 12, decision D82), launches it with IRONMEMO_DATA_DIR=<DataDir> and WEBVIEW2_USER_DATA_FOLDER=<DataDir>\webview2 in its own Job
      Object, and checks that the saved PID stays alive for -AliveSeconds (default 10 s, as in TEST.md section 6;
      this also covers "alive after 5 s").
   5. Stops the app with TerminateProcess on the saved process handle (never by image name), waits until its
@@ -718,6 +720,18 @@ try {
         if (-not $command -or $command.IndexOf($installedExe, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { $failures.Add("deep-link command under $k does not point at the installed exe") }
         else { Write-Step "deep link   : $k -> $command" }
     }
+    # Icons Explorer shows (D82): the setup, the installed uninstaller and the installed app carry the IronMemo icon.
+    . (Join-Path $PSScriptRoot 'brand-icon.ps1')
+    $iconFiles = [ordered]@{ setup = $Setup; uninstaller = $uninstallExe; app = $installedExe }
+    $iconCounts = @()
+    foreach ($kind in @($iconFiles.Keys)) {
+        $blue = Get-BrandBluePixels -Path $iconFiles[$kind]
+        $iconCounts += "$kind $blue"
+        if ($blue -lt $BrandIconMinBluePixels) {
+            $failures.Add("the $kind ($($iconFiles[$kind])) does not show the IronMemo icon: $blue IronMemo-blue pixels of 1024, at least $BrandIconMinBluePixels needed")
+        }
+    }
+    Write-Step ("icons       : IronMemo-blue pixels of 1024: {0} (at least {1} each)" -f ($iconCounts -join ', '), $BrandIconMinBluePixels)
 
     # ---- launch with the test data folder, check the saved PID after AliveSeconds ----
     $appEnv = @{ IRONMEMO_DATA_DIR = $DataDir; WEBVIEW2_USER_DATA_FOLDER = (Join-Path $DataDir 'webview2') }

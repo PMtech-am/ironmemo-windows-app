@@ -1,18 +1,25 @@
 //! Onboarding self-tests over the frozen `AudioPlatform` (docs/05 section 5, step 2).
 //!
-//! * Microphone: 5 s of capture with live `Levels` events; the clip is written as a 16-bit mono WAV into
-//!   `<data>\self-test\microphone-test.wav` (never uploaded) and played back locally by the caller. Passes
+//! * Microphone: 5 s of capture with live `Levels` events; the clip becomes a 16-bit mono WAV image in memory that
+//!   the caller plays back once and drops (decision D102: no voice clip on disk; `clipPath` stays empty). Passes
 //!   when the peak exceeds -40 dBFS and the RMS -70 dBFS (somebody spoke).
 //! * Process / system loopback: the app plays its own 1 kHz tone (`play_test_tone`) while capturing its own
 //!   process tree or the whole system output for 2.5 s; passes when the capture is louder than -40 dBFS RMS
 //!   and its dominant frequency (Goertzel scan) is within 20 Hz of the tone.
+//!
+//! [`SelfTestGate`] runs one self-test at a time and the same test again only after [`SELF_TEST_COOLDOWN`] (D102): a
+//! script in the window cannot keep the microphone open by calling `run_self_test` in a loop.
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use audio_pipeline::impls::engine::fold::MicFold;
 use audio_pipeline::ipc::{AppEvent, IpcError, Levels, SelfTestKind, SelfTestResult};
 use audio_pipeline::{AudioBlock, AudioPlatform, CaptureSource, EventSink, SourceSpec, LEVELS_EVENT_HZ};
+
+use crate::error::invalid_state;
+use crate::util::lock;
 
 /// Microphone test length.
 pub const MIC_TEST_AUDIO: Duration = Duration::from_secs(5);
@@ -38,10 +45,93 @@ const TONE_DEADLINE: Duration = Duration::from_secs(4);
 pub const TONE_PASS_RMS_DB: f32 = -40.0;
 /// Allowed deviation of the detected frequency.
 pub const TONE_TOLERANCE_HZ: f32 = 20.0;
-/// File name of the microphone clip.
+/// File name of the microphone clip that versions before D102 kept in `<data>\self-test`.
 pub const MIC_CLIP_NAME: &str = "microphone-test.wav";
 /// Silence floor of all level values.
 pub const FLOOR_DB: f32 = -100.0;
+/// The same self-test starts again only this long after its previous run ended (D102).
+pub const SELF_TEST_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// One self-test at a time, and the same test again only after [`SELF_TEST_COOLDOWN`] (D102). Per test rather than
+/// for all of them, so the onboarding sound check can follow the microphone check at once.
+pub struct SelfTestGate {
+    state: Mutex<GateState>,
+}
+
+struct GateState {
+    running: bool,
+    ended: [Option<Instant>; 3],
+}
+
+fn slot(kind: SelfTestKind) -> usize {
+    match kind {
+        SelfTestKind::Microphone => 0,
+        SelfTestKind::ProcessLoopback => 1,
+        SelfTestKind::SystemLoopback => 2,
+    }
+}
+
+impl SelfTestGate {
+    /// No test has run yet.
+    pub const fn new() -> Self {
+        Self { state: Mutex::new(GateState { running: false, ended: [None; 3] }) }
+    }
+
+    /// Admit a `kind` test at `now`, or refuse it (`InvalidState`) while any test runs or until the cooldown after the
+    /// last run of `kind` has passed. The cooldown starts when the returned pass is dropped.
+    pub fn try_begin(&self, kind: SelfTestKind, now: Instant) -> Result<GatePass<'_>, IpcError> {
+        let mut state = lock(&self.state);
+        if state.running {
+            return Err(invalid_state("a self-test is already running"));
+        }
+        if state.ended[slot(kind)].is_some_and(|ended| now.saturating_duration_since(ended) < SELF_TEST_COOLDOWN) {
+            return Err(invalid_state("this self-test ran a moment ago; try again in a few seconds"));
+        }
+        state.running = true;
+        Ok(GatePass { gate: self, kind })
+    }
+}
+
+impl Default for SelfTestGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An admitted self-test; dropping it ends the run and starts the cooldown.
+pub struct GatePass<'a> {
+    gate: &'a SelfTestGate,
+    kind: SelfTestKind,
+}
+
+impl Drop for GatePass<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.running = false;
+        state.ended[slot(self.kind)] = Some(Instant::now());
+    }
+}
+
+/// A finished self-test and, for the microphone, the clip to play back: a WAV image in memory, never on disk.
+pub struct Outcome {
+    /// What the window gets.
+    pub result: SelfTestResult,
+    /// The microphone clip (16-bit mono WAV), if anything was captured.
+    pub clip: Option<Vec<u8>>,
+}
+
+/// Remove the microphone clip that versions before D102 left in `dir` (`<data>\self-test`), then the folder if it is
+/// empty. Only that one file name is ever deleted; anything else in the folder stays.
+pub fn remove_legacy_clip(dir: &Path) {
+    let clip = dir.join(MIC_CLIP_NAME);
+    match std::fs::remove_file(&clip) {
+        Ok(()) => tracing::info!("the microphone test clip of an earlier version was deleted"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!(error = %err, "the microphone test clip of an earlier version could not be deleted"),
+    }
+    // Fails while the folder holds anything else, which is what we want.
+    let _ = std::fs::remove_dir(dir);
+}
 
 /// Which VU meter the levels feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,12 +308,7 @@ fn stop_quietly(source: &mut dyn CaptureSource) {
     }
 }
 
-fn microphone_test(
-    platform: &dyn AudioPlatform,
-    device_id: Option<String>,
-    clip_dir: &Path,
-    events: &dyn EventSink,
-) -> Result<SelfTestResult, IpcError> {
+fn microphone_test(platform: &dyn AudioPlatform, device_id: Option<String>, events: &dyn EventSink) -> Result<Outcome, IpcError> {
     let spec = SourceSpec::Microphone { device_id: device_id.filter(|d| !d.is_empty()), label: "Microphone test".to_string() };
     let mut source = platform.open(&spec)?;
     source.start()?;
@@ -231,15 +316,7 @@ fn microphone_test(
     stop_quietly(source.as_mut());
     let captured = captured?;
     let (rms_db, peak_db) = levels(&captured.samples);
-    let clip_path = if captured.sample_rate > 0 && !captured.samples.is_empty() {
-        std::fs::create_dir_all(clip_dir).map_err(|e| crate::error::io("self-test folder could not be created", &e))?;
-        let path = clip_dir.join(MIC_CLIP_NAME);
-        std::fs::write(&path, wav_bytes(captured.sample_rate, &captured.samples))
-            .map_err(|e| crate::error::io("self-test clip could not be written", &e))?;
-        Some(path.to_string_lossy().into_owned())
-    } else {
-        None
-    };
+    let clip = (captured.sample_rate > 0 && !captured.samples.is_empty()).then(|| wav_bytes(captured.sample_rate, &captured.samples));
     let ok = peak_db > MIC_PASS_PEAK_DB && rms_db > MIC_PASS_RMS_DB;
     let message = if captured.samples.is_empty() {
         "The microphone delivered no audio"
@@ -248,16 +325,17 @@ fn microphone_test(
     } else {
         "The microphone is silent: check that it is not muted"
     };
-    Ok(SelfTestResult {
+    let result = SelfTestResult {
         kind: SelfTestKind::Microphone,
         ok,
         rms_db,
         peak_db,
         peak_hz: None,
         duration_ms: captured.duration_ms(),
-        clip_path,
+        clip_path: None,
         message: message.to_string(),
-    })
+    };
+    Ok(Outcome { result, clip })
 }
 
 fn own_exe_name() -> String {
@@ -313,17 +391,18 @@ fn tone_test(platform: &dyn AudioPlatform, kind: SelfTestKind, events: &dyn Even
     })
 }
 
-/// Run one self-test.
+/// Run one self-test (the caller admits it through a [`SelfTestGate`] first).
 pub fn run(
     platform: &dyn AudioPlatform,
     kind: SelfTestKind,
     device_id: Option<String>,
-    clip_dir: &Path,
     events: &dyn EventSink,
-) -> Result<SelfTestResult, IpcError> {
+) -> Result<Outcome, IpcError> {
     match kind {
-        SelfTestKind::Microphone => microphone_test(platform, device_id, clip_dir, events),
-        SelfTestKind::ProcessLoopback | SelfTestKind::SystemLoopback => tone_test(platform, kind, events),
+        SelfTestKind::Microphone => microphone_test(platform, device_id, events),
+        SelfTestKind::ProcessLoopback | SelfTestKind::SystemLoopback => {
+            tone_test(platform, kind, events).map(|result| Outcome { result, clip: None })
+        }
     }
 }
 
@@ -333,15 +412,15 @@ mod tests {
     use crate::test_support::{sine, CollectingSink, FakePlatform, TestDir};
 
     #[test]
-    fn microphone_test_writes_a_clip_and_reports_levels() {
-        let dir = TestDir::new("self-test-mic");
+    fn microphone_test_keeps_the_clip_in_memory_and_reports_levels() {
         let platform = FakePlatform::with_signal(sine(440.0, 0.25, 48_000, 6.0));
         let events = CollectingSink::default();
-        let result = run(&platform, SelfTestKind::Microphone, None, dir.path(), &events).unwrap();
+        let Outcome { result, clip } = run(&platform, SelfTestKind::Microphone, None, &events).unwrap();
         assert!(result.ok, "{}", result.message);
         assert!(result.peak_db > -13.0 && result.peak_db < -11.0, "peak {}", result.peak_db);
         assert!(result.duration_ms >= 5_000);
-        let clip = std::fs::read(result.clip_path.as_ref().unwrap()).unwrap();
+        assert_eq!(result.clip_path, None, "no clip file (D102)");
+        let clip = clip.expect("the clip to play back");
         assert_eq!(&clip[0..4], b"RIFF");
         assert_eq!(&clip[8..16], b"WAVEfmt ");
         assert_eq!(u32::from_le_bytes(clip[24..28].try_into().unwrap()), 48_000);
@@ -355,9 +434,8 @@ mod tests {
         // D55: the self-test folds channels like the recording (D52); a plain average called the inverted pair
         // silent and the pair with an empty channel 6 dB too quiet.
         for gains in [[1.0, -1.0], [0.0, 1.0]] {
-            let dir = TestDir::new("self-test-array");
             let platform = FakePlatform::with_signal(sine(440.0, 0.25, 48_000, 6.0)).with_channel_gains(gains);
-            let result = run(&platform, SelfTestKind::Microphone, None, dir.path(), &CollectingSink::default()).unwrap();
+            let result = run(&platform, SelfTestKind::Microphone, None, &CollectingSink::default()).unwrap().result;
             assert!(result.ok, "{gains:?}: {}", result.message);
             assert!(result.peak_db > -13.0 && result.peak_db < -11.0, "{gains:?}: peak {}", result.peak_db);
         }
@@ -365,9 +443,8 @@ mod tests {
 
     #[test]
     fn a_silent_microphone_fails() {
-        let dir = TestDir::new("self-test-silent");
         let platform = FakePlatform::with_signal(vec![0.0; 48_000 * 6]);
-        let result = run(&platform, SelfTestKind::Microphone, Some(String::new()), dir.path(), &CollectingSink::default()).unwrap();
+        let result = run(&platform, SelfTestKind::Microphone, Some(String::new()), &CollectingSink::default()).unwrap().result;
         assert!(!result.ok);
         assert_eq!(result.peak_db, FLOOR_DB);
     }
@@ -375,16 +452,50 @@ mod tests {
     #[test]
     fn tone_tests_detect_the_frequency() {
         let platform = FakePlatform::with_signal(sine(1000.0, 0.3, 48_000, 3.0));
-        let result = run(&platform, SelfTestKind::ProcessLoopback, None, Path::new("unused"), &CollectingSink::default()).unwrap();
+        let outcome = run(&platform, SelfTestKind::ProcessLoopback, None, &CollectingSink::default()).unwrap();
+        let result = outcome.result;
+        assert!(outcome.clip.is_none());
         assert!(result.ok, "{}", result.message);
         let hz = result.peak_hz.unwrap();
         assert!((hz - 1000.0).abs() <= 2.0, "detected {hz}");
         assert_eq!(platform.tones_played(), 1);
 
         let wrong = FakePlatform::with_signal(sine(440.0, 0.3, 48_000, 3.0));
-        let result = run(&wrong, SelfTestKind::SystemLoopback, None, Path::new("unused"), &CollectingSink::default()).unwrap();
+        let result = run(&wrong, SelfTestKind::SystemLoopback, None, &CollectingSink::default()).unwrap().result;
         assert!(!result.ok);
         assert!((result.peak_hz.unwrap() - 440.0).abs() <= 2.0);
+    }
+
+    #[test]
+    fn the_gate_runs_one_test_at_a_time_and_spaces_out_repeats() {
+        let gate = SelfTestGate::new();
+        let start = Instant::now();
+        let first = gate.try_begin(SelfTestKind::Microphone, start).expect("the first test runs");
+        assert!(gate.try_begin(SelfTestKind::ProcessLoopback, start).is_err(), "not two at once");
+        drop(first);
+        let err = gate.try_begin(SelfTestKind::Microphone, Instant::now()).err().expect("too soon");
+        assert_eq!(err.code, audio_pipeline::ipc::IpcErrorCode::InvalidState);
+        drop(gate.try_begin(SelfTestKind::ProcessLoopback, Instant::now()).expect("another test may follow at once"));
+        let later = Instant::now() + SELF_TEST_COOLDOWN + Duration::from_millis(10);
+        assert!(gate.try_begin(SelfTestKind::Microphone, later).is_ok(), "the same test after the cooldown");
+    }
+
+    #[test]
+    fn the_clip_of_an_earlier_version_is_removed_and_nothing_else() {
+        let dir = TestDir::new("self-test-legacy");
+        let folder = dir.path().join("self-test");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(MIC_CLIP_NAME), b"RIFF").unwrap();
+        std::fs::write(folder.join("keep.txt"), b"not ours to delete").unwrap();
+        remove_legacy_clip(&folder);
+        assert!(!folder.join(MIC_CLIP_NAME).exists());
+        assert!(folder.join("keep.txt").exists(), "other files stay, and so does their folder");
+
+        std::fs::remove_file(folder.join("keep.txt")).unwrap();
+        std::fs::write(folder.join(MIC_CLIP_NAME), b"RIFF").unwrap();
+        remove_legacy_clip(&folder);
+        assert!(!folder.exists(), "the emptied folder goes too");
+        remove_legacy_clip(&folder);
     }
 
     #[test]

@@ -127,6 +127,7 @@ export const en: Dict = {
   },
   saved: {
     title: 'Recording saved',
+    titleStopped: 'Recording stopped by an error',
     bookmarks: (n: number) => `${n} ${s(n, 'bookmark', 'bookmarks')}`,
     titleLabel: 'Recording title',
     upload: 'Upload to IronMemo',
@@ -151,6 +152,7 @@ export const en: Dict = {
     failed: 'Error',
     savedLocal: 'Saved locally',
     interrupted: 'Recovered after a crash',
+    stoppedByError: 'Stopped by an error',
     recording: 'Recording',
     paused: 'Paused',
   },
@@ -177,7 +179,7 @@ export const en: Dict = {
     folder: 'Recordings folder',
     folderOpen: 'Open',
     folderChange: 'Change',
-    folderHint: 'Full folder path, for example D:\\IronMemo',
+    folderHint: 'Full path to a folder on this computer, for example D:\\IronMemo',
     launchAtLogin: 'Start with Windows',
     autoUpload: 'Upload automatically after “Stop”',
     maxDuration: 'Duration limit',
@@ -292,6 +294,29 @@ export const en: Dict = {
     invalidArgument: 'Invalid value.',
     io: 'Input/output error.',
     internal: 'Something went wrong.',
+  },
+  storageErrors: {
+    notResponding: 'The recording is not responding: the disk or the recordings folder is busy. Try again in a moment.',
+    stopPending: 'The disk is not responding. The recording will be closed and saved as soon as it responds.',
+    settingsReadOnly:
+      'The settings file could not be read at start-up, so changes are not saved in this session. Restart IronMemo Recorder.',
+  },
+  folderErrors: {
+    absolute: 'Enter the full path to a folder on this computer, for example D:\\IronMemo.',
+    devicePath: 'Device paths and \\\\?\\ paths cannot be used. Enter a regular folder, for example D:\\IronMemo.',
+    network: 'Network folders are not accepted. Choose a folder on a drive of this computer.',
+    badCharacter: 'A folder name cannot contain < > : " | ? *',
+    reservedName: 'A folder name cannot be a reserved Windows name (CON, NUL, COM1 and so on).',
+    trailingDot: 'A folder name cannot end with a dot or a space.',
+    other: 'This folder cannot be used for recordings. Enter the full path to a folder on this computer.',
+  },
+  refusals: {
+    elevatedAutostart:
+      'Start with Windows cannot be turned on while IronMemo Recorder runs as administrator: it would start for every user of this PC. Start it normally and turn it on again.',
+    machineAutostart:
+      'Start with Windows stays on for every user of this PC: it was turned on while the app ran as administrator. Only an administrator can turn it off.',
+    selfTestRunning: 'A test is already running. Wait for it to finish.',
+    selfTestCooldown: 'This test ran a moment ago. Try again in a few seconds.',
   },
   indicator: {
     label: 'Recording indicator',

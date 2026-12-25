@@ -16,6 +16,8 @@ import type {
 import type { Dict } from '../i18n';
 import { en } from '../i18n/en';
 import { Banner, PlayingIcon, Timer, useElapsed, VuMeters, type BannerAction } from './components';
+import { interruptedText } from './displayRules';
+import { stopError, stopErrorText } from './endOfRecording';
 import { fileName, hms, megabytes } from './format';
 import { call } from './ipc';
 import { isActive, useModel, type Model } from './model';
@@ -302,7 +304,8 @@ function persistentBanner(m: Model): Warning | null {
 
 export async function retryQueued(m: Model) {
   const list = m.recordings ?? [];
-  const pending = list.filter((r) => r.state === 'queued' || r.state === 'failed');
+  // A recording without audio has nothing to upload (D103).
+  const pending = list.filter((r) => (r.state === 'queued' || r.state === 'failed') && r.durationMs > 0);
   m.notify(m.t.history.retrying);
   for (const r of pending) {
     try {
@@ -664,7 +667,7 @@ export function statusPill(t: Dict, r: RecordingInfo, percent: number | null): {
     case 'failed':
       return { cls: 'err', text: t.status.failed };
     case 'interrupted':
-      return { cls: 'warn', text: t.status.interrupted };
+      return { cls: 'warn', text: interruptedText(t, r) };
     case 'recording':
       return { cls: 'blue', text: t.status.recording };
     case 'paused':
@@ -704,6 +707,10 @@ function Saved({ info }: { info: RecordingInfo }) {
   const [title, setTitle] = useState(info.title);
   const [confirmLowSpeech, setConfirmLowSpeech] = useState(false);
   const pill = statusPill(t, info, uploadPercent(m, info.id));
+  // Stopped by an engine error: the cause in a banner; a recording without audio has nothing to upload or export (D103).
+  const error = stopError(info);
+  const errorText = error && stopErrorText(t, error);
+  const uploadable = info.durationMs > 0;
   const canUpload = info.state === 'savedLocal' || info.state === 'failed' || info.state === 'interrupted';
 
   const rename = async () => {
@@ -734,12 +741,19 @@ function Saved({ info }: { info: RecordingInfo }) {
     <>
       <div className="card" data-testid="saved-card">
         <div className="top">
-          <b>{t.saved.title}</b>
-          {info.state !== 'savedLocal' && <span className={`pill ${pill.cls}`}>{pill.text}</span>}
+          <b>{error ? t.saved.titleStopped : t.saved.title}</b>
+          {info.state !== 'savedLocal' && !error && <span className={`pill ${pill.cls}`}>{pill.text}</span>}
         </div>
         <span className="muted">
           {hms(info.durationMs)} · {t.saved.bookmarks(info.bookmarks.length)} · {megabytes(info.bytes, m.lang)} · {info.sourceLabel}
         </span>
+        {error && (
+          <Banner kind="err">
+            <span data-testid="stop-error" title={errorText !== error ? error : undefined}>
+              {errorText}
+            </span>
+          </Banner>
+        )}
         <label className="field">
           <span className="muted">{t.saved.titleLabel}</span>
           <input
@@ -766,7 +780,7 @@ function Saved({ info }: { info: RecordingInfo }) {
             {t.saved.lowSpeech}
           </Banner>
         )}
-        {!m.account?.signedIn ? (
+        {!uploadable ? null : !m.account?.signedIn ? (
           <>
             <span className="muted">{t.saved.signInToUpload}</span>
             {m.account?.loginAvailable && (
@@ -789,12 +803,16 @@ function Saved({ info }: { info: RecordingInfo }) {
           </button>
         ) : null}
         <div className="grid">
-          <button type="button" className="btn" id="expOpus" onClick={() => void exportRecording(m, info.id, 'opus')}>
-            {t.saved.exportOpus}
-          </button>
-          <button type="button" className="btn" id="expWav" onClick={() => void exportRecording(m, info.id, 'wav')}>
-            {t.saved.exportWav}
-          </button>
+          {uploadable && (
+            <>
+              <button type="button" className="btn" id="expOpus" onClick={() => void exportRecording(m, info.id, 'opus')}>
+                {t.saved.exportOpus}
+              </button>
+              <button type="button" className="btn" id="expWav" onClick={() => void exportRecording(m, info.id, 'wav')}>
+                {t.saved.exportWav}
+              </button>
+            </>
+          )}
           <button type="button" className="btn" id="openDir" onClick={() => void call('open_recordings_folder', { id: info.id }).catch(m.fail)}>
             {t.saved.openFolder}
           </button>

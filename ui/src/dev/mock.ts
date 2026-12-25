@@ -42,6 +42,8 @@ interface MockControls {
   calls: string[];
   raise(code: WarningCode): void;
   clear(code: WarningCode): void;
+  /** The engine stops the running recording after an error (D103): kept as `interrupted` with `keptMs` of audio. */
+  failRecording(message: string, keptMs: number): void;
 }
 
 declare global {
@@ -341,6 +343,28 @@ class MockBackend {
     return info;
   }
 
+  /** Like the engine on a write error: the recording stays `interrupted` with the cause, whatever its length. */
+  failRecording(message: string, keptMs: number) {
+    const base = this.current;
+    if (this.phase === 'idle' || !base) return;
+    clearInterval(this.levelTimer);
+    clearInterval(this.statusTimer);
+    this.recordings.unshift(
+      rec(base.id, base.title, base.createdAtMs, keptMs, this.source?.label ?? base.sourceLabel, 'interrupted', {
+        sourceKind: this.source?.kind ?? base.sourceKind,
+        bookmarks: [...this.bookmarks],
+        speechMs: null,
+        lastError: message,
+      }),
+    );
+    this.phase = 'idle';
+    this.current = null;
+    this.elapsedBase = 0;
+    this.warnings.clear();
+    this.pushStatus();
+    this.send({ type: 'recordingsChanged' });
+  }
+
   find(id: string): RecordingInfo {
     const r = this.recordings.find((x) => x.id === id);
     return r ?? fail({ code: 'notFound', message: 'recording not found' });
@@ -580,5 +604,6 @@ export function install(label: 'main' | 'indicator') {
       backend.raise(code, false);
       backend.pushStatus();
     },
+    failRecording: (message, keptMs) => backend.failRecording(message, keptMs),
   };
 }

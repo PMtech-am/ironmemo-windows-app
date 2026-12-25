@@ -2,7 +2,9 @@
 //! (workspace → create recording → upload session → presigned PUT → finalize with `file_size_bytes`) and the account
 //! queries, matched to the backend's own code (iron-recordings, iron-workspaces and iron-auth on the stapel framework).
 //!
-//! * HTTPS only; plain HTTP is accepted for loopback hosts (local test servers).
+//! * HTTPS only; plain HTTP is accepted for loopback hosts (local test servers). The audio follows the same rule, and
+//!   goes over plain HTTP only to a loopback host while the API itself is plain HTTP on loopback (D92). Redirects are
+//!   never followed: a 3xx answer is refused with a clear message, never counted as stored (D93).
 //! * The access token goes only into the `Authorization` header of API requests: never to the storage host,
 //!   never into logs, errors or events. Presigned URLs are logged as scheme + host + path only. API requests carry
 //!   `X-IronMemo-Client: desktop-windows/<version>` (the web app sends `web/…`, the browser extension `ext/…`).
@@ -21,9 +23,11 @@
 //!   refused with `409 error.409.recording_upload_duplicate {recording_id}`: that counts as uploaded and the receipt
 //!   names the existing server recording, so the same file is never processed (or paid for) twice.
 //! * Error bodies: stapel `{localizable_error, error, params}` (code, message), also `{code, message}`,
-//!   `{error: {code, message}}` and `{detail}`.
-//! * Status mapping: 401 → [`PipelineError::AuthRequired`] (after one retry when the provider hands out a
-//!   refreshed credential); 402/413/415/422 and the other 4xx → [`UploadOutcome::Rejected`] with the server's
+//!   `{error: {code, message}}` and `{detail}`. The message loses control characters and the bidirectional controls
+//!   before it reaches a log line, `last_error` or the window (D95).
+//! * Status mapping: 401 → one more try when the provider hands out a refreshed credential, then
+//!   [`PipelineError::AuthRequired`]; when it hands out the same credential again, a retry later, after it renews
+//!   (D88); 402/413/415/422 and the other 4xx → [`UploadOutcome::Rejected`] with the server's
 //!   error code; 408/429/5xx and transport errors → [`UploadOutcome::RetryLater`] (honouring `Retry-After`).
 //!   `error.409.recording_needs_reupload` (today sent only by the transcribe-retry and unlock endpoints, which the
 //!   uploader does not call) → retry with a fresh session.
@@ -48,6 +52,9 @@
 //!   and after the credential is read for a request, and while the file goes to storage, the backend asks
 //!   [`account_changed`]; once it changed nothing more is sent for this upload and a retry is reported, which the
 //!   uploader parks with its resume state. A request already on the network ends under the sign-in it started with.
+//! * Shutdown and a cancel of the recording stop an attempt the same way ([`attempt_aborted`], D90): nothing more is
+//!   sent, finalize is never called, and a retry with the resume state is reported. A transport failure (no answer
+//!   at all) is noted for the uploader's `offline` warning ([`note_transport_failure`], D91).
 
 use std::fs::File;
 use std::io::Read;
@@ -57,10 +64,11 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use ureq::config::RedirectAuthHeaders;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 
-use crate::impls::uploader::account_changed;
+use crate::impls::uploader::{account_changed, attempt_aborted, note_transport_failure};
 use crate::{
     AccountApi, AccountProfile, CompletedPart, Entitlement, PipelineError, Result, TokenProvider, UploadBackend, UploadOutcome,
     UploadReceipt, UploadRequest, UploadResume,
@@ -82,6 +90,10 @@ const SESSION_EXPIRED: &str = "error.400.upload_session_expired";
 const FORBIDDEN_WORKSPACE: &str = "error.403.forbidden_workspace";
 /// Reason of the retry an upload reports when the sign-in changed during it (the uploader parks the job).
 const ACCOUNT_CHANGED: &str = "The sign-in changed during the upload.";
+/// Reason of the retry an attempt reports when the uploader stopped it (shutdown or cancel, D90).
+const UPLOAD_INTERRUPTED: &str = "The upload was interrupted.";
+/// Reason of the retry when the server refused the credential and the provider handed out the same one again (D88).
+const TOKEN_REJECTED: &str = "The server rejected the access token; the upload is retried after it renews.";
 /// Part size of fingerprint v1: stapel-recordings `MULTIPART_PART_SIZE` (10 MiB; IronMemo does not override it).
 pub const FINGERPRINT_PART_SIZE: u64 = 10 * 1024 * 1024;
 /// Length the entitlement quote is asked for; the server's price is linear (`max(1, ceil(minutes × rate))`).
@@ -114,11 +126,16 @@ const OTHER_FILE_MESSAGE: &str =
 
 /// The only place an HTTP agent is built (docs/04 §10.3): our ureq has `native-tls` without the default
 /// rustls provider, so the TLS provider and the root store must be chosen explicitly (Windows schannel and
-/// the OS trust store); the defaults would fail every HTTPS request.
+/// the OS trust store); the defaults would fail every HTTPS request. Redirects are never followed (D93): with
+/// `max_redirects(0)` ureq 3.6 hands the 3xx answer back as it is, and the adapter refuses it; a followed redirect
+/// could carry the file, or a request, to an address nobody checked, and storage's 2xx from there would count as
+/// stored. `Authorization` is never carried over a redirect either, set explicitly.
 fn build_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .http_status_as_error(false)
+        .max_redirects(0)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .user_agent(concat!("IronMemoRecorder/", env!("CARGO_PKG_VERSION")))
@@ -135,15 +152,30 @@ pub fn redact_url(url: &Url) -> String {
     }
 }
 
-/// HTTPS, or HTTP to a loopback host.
-fn transport_allowed(url: &Url) -> bool {
-    let loopback = match url.host() {
+/// The host of `url` is a loopback address or `localhost`.
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        None => return false,
-    };
-    url.scheme() == "https" || (url.scheme() == "http" && loopback)
+        None => false,
+    }
+}
+
+/// HTTPS, or HTTP to a loopback host.
+fn transport_allowed(url: &Url) -> bool {
+    url.host().is_some() && (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)))
+}
+
+/// Where the audio may go (D92): HTTPS; plain HTTP only to a loopback host and only while the API itself is plain
+/// HTTP on loopback (the local test servers). Against an HTTPS API the file never travels unencrypted, not even to
+/// 127.0.0.1, where any local program could be listening.
+fn storage_allowed(base: &Url, url: &Url) -> bool {
+    match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => is_loopback(url) && base.scheme() == "http" && is_loopback(base),
+        _ => false,
+    }
 }
 
 /// Fingerprint v1 of the first `size` bytes of `path` (stapel_recordings.chunked, "identical on client and
@@ -306,7 +338,9 @@ impl IronMemoBackend {
 
     /// The credential for the next request. Checked before and after the read: the token store moves the account
     /// generation before it writes a new sign-in, so a credential of another sign-in is never sent for this upload.
+    /// Every API request starts here, so a stopped attempt (D90) asks for no session and never finalizes.
     fn token(&self) -> std::result::Result<String, Stop> {
+        not_aborted()?;
         same_account()?;
         let token = self.tokens.access_token()?;
         same_account()?;
@@ -325,7 +359,10 @@ impl IronMemoBackend {
         }
         let second = self.token()?;
         if second == first {
-            return Err(Stop::Fail(PipelineError::AuthRequired));
+            // D88: the provider keeps a credential until it expires, so one the server revoked or expired early comes
+            // back unchanged. That is no reason to ask for a new sign-in (the queue would park); a retry asks the
+            // provider again later, after it renews, and a refused new credential still ends in `AuthRequired`.
+            return Err(Stop::Retry { after_ms: 0, reason: TOKEN_REJECTED.into(), forget: Forget::Nothing });
         }
         let reply = self.send_api(method, url, &second, body, key)?;
         if reply.status == 401 {
@@ -593,7 +630,7 @@ impl IronMemoBackend {
     /// PUT the file to storage (no API credential, exact `Content-Length`); returns the storage ETag.
     fn put_file(&self, storage_url: &str, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> std::result::Result<String, Stop> {
         let url = Url::parse(storage_url).map_err(|_| unexpected("the upload address is not a URL"))?;
-        if !transport_allowed(&url) {
+        if !storage_allowed(&self.base, &url) {
             return Err(Stop::Reject {
                 code: "client.insecure_upload_url".into(),
                 message: "The server asked for an unencrypted upload; the recording was not sent.".into(),
@@ -602,6 +639,7 @@ impl IronMemoBackend {
         // The session was asked for under this sign-in; once it changed nothing goes out (D72). Bytes the transport
         // has already taken still reach the presigned address of that session, never with another credential.
         same_account()?;
+        not_aborted()?;
         tracing::info!(storage = %redact_url(&url), bytes = request.file_size, "sending the recording to storage");
         let file = File::open(&request.file)?;
         let mut reader = ProgressReader { inner: file.take(request.file_size), sent: 0, total: request.file_size, progress };
@@ -620,8 +658,10 @@ impl IronMemoBackend {
         let reply = match result {
             Ok(response) => read_reply(response)?,
             Err(e) => {
-                // The reader stops the body once the sign-in changed: report that, not a network error.
+                // The reader stops the body once the sign-in changed or the attempt was stopped (D90): report that,
+                // not a network error.
                 same_account()?;
+                not_aborted()?;
                 return Err(transport_stop(&e));
             }
         };
@@ -631,6 +671,13 @@ impl IronMemoBackend {
         }
         let busy = matches!(reply.status, 408 | 429 | 500..=599);
         Err(match reply.status {
+            // D93: storage named another address; the file was not stored here and is not sent there.
+            s @ 300..=399 => Stop::Reject {
+                code: "client.storage_redirect_refused".into(),
+                message: format!(
+                    "Storage answered with a redirect (HTTP {s}), which the app does not follow; the recording was not stored."
+                ),
+            },
             s if busy || matches!(s, 400 | 401 | 403 | 404) => Stop::Retry {
                 after_ms: if busy { reply.retry_after_ms.unwrap_or(0) } else { 0 },
                 reason: format!("Storage did not accept the upload (HTTP {s}); a new upload address will be requested."),
@@ -694,6 +741,9 @@ impl IronMemoBackend {
             Err(Stop::Reject { code, message }) => return Err(PipelineError::Network(format!("{message} ({code})"))),
             Err(Stop::AlreadyStored { .. }) => return Err(PipelineError::Network("unexpected server answer".into())),
         };
+        if (300..400).contains(&reply.status) {
+            return Err(PipelineError::Network(redirect_message(reply.status)));
+        }
         if !is_success(reply.status) {
             let (code, message) = api_error(&reply.body, reply.status);
             return Err(PipelineError::Network(format!("{message} ({code})")));
@@ -735,6 +785,7 @@ impl UploadBackend for IronMemoBackend {
             }
             // A transport failure inside the credential provider is transient too; keep the progress made.
             Err(Stop::Fail(PipelineError::Network(reason))) => {
+                note_transport_failure();
                 Ok(UploadOutcome::RetryLater { after_ms: 0, reason: format!("Network error: {reason}"), resume })
             }
             Err(Stop::Fail(e)) => Err(e),
@@ -857,6 +908,10 @@ impl<R: Read> Read for ProgressReader<'_, R> {
         if account_changed() {
             return Err(std::io::Error::other(ACCOUNT_CHANGED));
         }
+        // D90: shutdown or a cancel of this recording; nothing more of the file goes out.
+        if attempt_aborted() {
+            return Err(std::io::Error::other(UPLOAD_INTERRUPTED));
+        }
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.sent = self.sent.saturating_add(n as u64);
@@ -879,9 +934,13 @@ fn read_reply(mut response: ureq::http::Response<ureq::Body>) -> std::result::Re
     Ok(Reply { status, body, retry_after_ms, etag })
 }
 
-/// Transport failures, described without URLs or headers.
+/// Transport failures, described without URLs or headers. The ones where no answer came back (no connection, a
+/// timeout, a failed TLS handshake) are noted for the uploader's `offline` warning (D91).
 fn transport_stop(e: &ureq::Error) -> Stop {
     use ureq::Error as E;
+    if matches!(e, E::Timeout(_) | E::HostNotFound | E::ConnectionFailed | E::Io(_) | E::Tls(_) | E::NativeTls(_)) {
+        note_transport_failure();
+    }
     let what = match e {
         E::Timeout(phase) => format!("timed out ({phase})"),
         E::HostNotFound => "host not found".to_string(),
@@ -909,8 +968,30 @@ fn same_account() -> std::result::Result<(), Stop> {
     Ok(())
 }
 
+/// `Err` (a retry with the resume state kept) once the uploader stopped this attempt: shutdown, or a cancel of its
+/// recording (D90). The uploader then puts the job back to `queued`, or drops it for the cancel.
+fn not_aborted() -> std::result::Result<(), Stop> {
+    if attempt_aborted() {
+        tracing::info!("the upload was stopped; nothing more is sent for it");
+        return Err(Stop::Retry { after_ms: 0, reason: UPLOAD_INTERRUPTED.into(), forget: Forget::Nothing });
+    }
+    Ok(())
+}
+
+/// Text of a refused redirect (D93).
+fn redirect_message(status: u16) -> String {
+    format!("The server answered with a redirect (HTTP {status}), which the app does not follow.")
+}
+
 /// Generic mapping of a non-2xx API reply (401 never gets here).
 fn classify(reply: &Reply) -> Stop {
+    if (300..400).contains(&reply.status) {
+        // D93: never "done", never followed; the server or something in between points elsewhere.
+        return Stop::Reject {
+            code: "client.redirect_refused".into(),
+            message: format!("{} The upload did not finish.", redirect_message(reply.status)),
+        };
+    }
     let (code, message) = api_error(&reply.body, reply.status);
     match reply.status {
         408 | 429 | 500..=599 => {
@@ -986,10 +1067,44 @@ fn api_error(body: &str, status: u16) -> (String, String) {
                 .or_else(|| v.get("detail").and_then(Value::as_str).map(str::to_string))
                 .or_else(|| v.get("detail").and_then(|d| find_text(d, &["message"])))
         })
-        .map(|m| m.trim().chars().take(MAX_MESSAGE_CHARS).collect::<String>())
+        .map(|m| clean_server_text(&m))
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| default_message(status));
     (code, message)
+}
+
+/// Server text as it may reach a log line, `last_error` or the window (D95): every run of control characters (CR, LF,
+/// tab, NUL ...) and line or paragraph separators, with the spaces around it, becomes one space; the bidirectional
+/// controls that reorder what follows on screen (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) are dropped;
+/// the ends are trimmed and the result is cut to [`MAX_MESSAGE_CHARS`].
+fn clean_server_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_MESSAGE_CHARS * 4));
+    let mut gap = false;
+    for c in text.chars() {
+        if is_bidi_control(c) {
+            continue;
+        }
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            gap = true;
+            continue;
+        }
+        if gap {
+            if c == ' ' {
+                continue;
+            }
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            gap = false;
+        }
+        out.push(c);
+    }
+    out.trim().chars().take(MAX_MESSAGE_CHARS).collect::<String>().trim_end().to_string()
+}
+
+/// Unicode bidirectional formatting characters (marks, embeddings, overrides, isolates).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 fn default_message(status: u16) -> String {
@@ -1066,6 +1181,133 @@ mod tests {
         assert!(!config.http_status_as_error(), "statuses are mapped by the adapter, not raised as errors");
         assert_eq!(config.timeouts().global, Some(Duration::from_secs(60)));
         assert_eq!(config.timeouts().connect, Some(CONNECT_TIMEOUT));
+        // D93: no redirect is followed, and none would carry the credential.
+        assert_eq!(config.max_redirects(), 0);
+        assert_eq!(config.redirect_auth_headers(), RedirectAuthHeaders::Never);
+    }
+
+    struct OneCredential;
+
+    impl TokenProvider for OneCredential {
+        fn access_token(&self) -> Result<Option<String>> {
+            Ok(Some("test-access".into()))
+        }
+    }
+
+    fn dummy_request(file: &Path) -> UploadRequest {
+        UploadRequest {
+            recording_id: "local-1".into(),
+            file: file.to_path_buf(),
+            file_size: 64,
+            sha256_hex: "00".repeat(32),
+            content_type: "audio/ogg".into(),
+            filename: "Call.opus".into(),
+            duration_ms: 1_000,
+            resume: UploadResume::default(),
+        }
+    }
+
+    #[test]
+    fn storage_urls_need_https_unless_the_api_itself_is_local_http() {
+        // D92, both directions.
+        let url = |s: &str| Url::parse(s).expect("url");
+        let production = url("https://app.ironmemo.com/");
+        let local = url("http://127.0.0.1:8080/");
+        assert!(storage_allowed(&production, &url("https://bucket.storage.example.test/o?X-Amz-Signature=1")));
+        assert!(!storage_allowed(&production, &url("http://127.0.0.1:9/o")), "an HTTPS API never sends audio over plain HTTP");
+        assert!(!storage_allowed(&production, &url("http://localhost:9/o")));
+        assert!(!storage_allowed(&production, &url("http://[::1]:9/o")));
+        assert!(!storage_allowed(&production, &url("http://bucket.storage.example.test/o")));
+        assert!(!storage_allowed(&url("https://localhost:8443/"), &url("http://localhost:9/o")), "a TLS API on loopback keeps TLS");
+        assert!(storage_allowed(&local, &url("http://127.0.0.1:9/o")), "the local test servers");
+        assert!(storage_allowed(&local, &url("http://localhost:9/o")));
+        assert!(storage_allowed(&local, &url("http://[::1]:9/o")));
+        assert!(storage_allowed(&local, &url("https://bucket.storage.example.test/o")));
+        assert!(!storage_allowed(&local, &url("http://bucket.storage.example.test/o")), "plain HTTP only to loopback");
+        assert!(!storage_allowed(&local, &url("ftp://127.0.0.1/o")));
+        assert!(!storage_allowed(&local, &url("file:///C:/x.opus")));
+        // End to end: refused before the file is opened or anything is sent (the file does not even exist).
+        let backend = IronMemoBackend::new("https://app.ironmemo.com", Arc::new(OneCredential)).expect("backend");
+        let request = dummy_request(Path::new("missing-upload-copy.opus"));
+        match backend.put_file("http://127.0.0.1:9/storage/obj", &request, &|_, _| {}) {
+            Err(Stop::Reject { code, .. }) => assert_eq!(code, "client.insecure_upload_url"),
+            _ => panic!("plain HTTP to loopback is refused for an HTTPS API"),
+        }
+    }
+
+    #[test]
+    fn a_stopped_attempt_sends_nothing_more() {
+        // D90: every API request asks first, the PUT asks before it starts and for every block of the file.
+        use crate::impls::uploader::AttemptAccount;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        assert!(!attempt_aborted(), "no attempt on this thread");
+        let abort = Arc::new(AtomicBool::new(false));
+        let _attempt = AttemptAccount::enter_abortable(None, Some(Arc::clone(&abort)));
+        let progress = |_: u64, _: u64| {};
+        let mut reader = ProgressReader { inner: std::io::Cursor::new(vec![7u8; 64]), sent: 0, total: 64, progress: &progress };
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).expect("first block"), 16);
+        let backend = IronMemoBackend::new("http://127.0.0.1:9", Arc::new(OneCredential)).expect("backend");
+        assert!(backend.token().is_ok(), "not stopped yet");
+        abort.store(true, Ordering::SeqCst);
+        assert_eq!(reader.read(&mut buf).expect_err("stopped").to_string(), UPLOAD_INTERRUPTED);
+        match backend.token() {
+            Err(Stop::Retry { reason, forget, .. }) => assert_eq!((reason.as_str(), forget), (UPLOAD_INTERRUPTED, Forget::Nothing)),
+            _ => panic!("no credential is handed out for a stopped attempt"),
+        }
+        // Port 9 on loopback is never contacted, and the PUT stops before it opens the (missing) file.
+        match backend.entitlement() {
+            Err(PipelineError::Network(reason)) => assert_eq!(reason, UPLOAD_INTERRUPTED),
+            other => panic!("expected the stop, got {other:?}"),
+        }
+        match backend.put_file("http://127.0.0.1:9/storage/obj", &dummy_request(Path::new("missing.opus")), &|_, _| {}) {
+            Err(Stop::Retry { reason, .. }) => assert_eq!(reason, UPLOAD_INTERRUPTED),
+            _ => panic!("the PUT does not start for a stopped attempt"),
+        }
+    }
+
+    #[test]
+    fn transport_failures_are_noted_only_inside_an_attempt() {
+        // D91: no answer at all is what the `offline` warning means; an answer that came back is not.
+        use crate::impls::uploader::AttemptAccount;
+        let _ = transport_stop(&ureq::Error::ConnectionFailed);
+        {
+            let attempt = AttemptAccount::enter(None);
+            assert!(!attempt.transport_failed(), "the note outside an attempt does not leak in");
+            let _ = transport_stop(&ureq::Error::TooManyRedirects);
+            assert!(!attempt.transport_failed(), "a redirect came from a server");
+            let _ = transport_stop(&ureq::Error::HostNotFound);
+            assert!(attempt.transport_failed());
+        }
+        let attempt = AttemptAccount::enter(None);
+        assert!(!attempt.transport_failed(), "every attempt starts clean");
+        let _ = transport_stop(&ureq::Error::ConnectionFailed);
+        assert!(attempt.transport_failed());
+    }
+
+    #[test]
+    fn server_messages_lose_line_breaks_and_direction_controls() {
+        // D95: CRLF would forge a second log line, U+202E would reverse what follows on screen.
+        let body = r#"{"code":"error.400.bad","message":"Bad request\r\nINFO upload finished \u202Edaolpu\u2066x\u2069"}"#;
+        let (code, message) = api_error(body, 400);
+        assert_eq!(code, "error.400.bad");
+        assert_eq!(message, "Bad request INFO upload finished daolpux");
+        assert!(!message.contains(['\r', '\n', '\u{202E}', '\u{2066}', '\u{2069}']), "{message:?}");
+        assert_eq!(message.lines().count(), 1);
+        match classify(&Reply { status: 422, body: body.into(), retry_after_ms: None, etag: None }) {
+            Stop::Reject { message, .. } => assert_eq!(message, "Bad request INFO upload finished daolpux"),
+            _ => panic!("422 is a rejection"),
+        }
+        let busy = r#"{"code":"error.503.busy","message":"down\u2028for\tmaintenance\u0000\u200f"}"#;
+        match classify(&Reply { status: 503, body: busy.into(), retry_after_ms: None, etag: None }) {
+            Stop::Retry { reason, .. } => assert_eq!(reason, "down for maintenance (error.503.busy)"),
+            _ => panic!("503 is retried"),
+        }
+        assert_eq!(clean_server_text("\u{061C}\u{200E}a\u{202A}\u{202B}\u{202C}\u{202D}b\u{2067}\u{2068}c \r\n d\u{85}e"), "abc d e");
+        // Nothing left: the status text stands in. The cut applies after cleaning.
+        assert_eq!(api_error(r#"{"message":"\r\n\u200f"}"#, 409).1, "The server reported a conflict.");
+        let long = format!(r#"{{"message":"{}{}"}}"#, "\\u202e\\r\\n".repeat(400), "x".repeat(400));
+        assert_eq!(api_error(&long, 400).1, "x".repeat(MAX_MESSAGE_CHARS));
     }
 
     #[test]
@@ -1183,6 +1425,16 @@ mod tests {
             _ => panic!("needs-reupload in the stapel shape asks for a fresh session"),
         }
         assert!(matches!(classify(&reply(409, r#"{"code":"error.409.other"}"#)), Stop::Reject { .. }));
+        // D93: a redirect is refused with its own code, whatever the body says.
+        for status in [301u16, 302, 303, 307, 308] {
+            match classify(&reply(status, r#"{"code":"error.302.moved","message":"go there"}"#)) {
+                Stop::Reject { code, message } => {
+                    assert_eq!(code, "client.redirect_refused");
+                    assert!(message.contains(&format!("redirect (HTTP {status})")), "{message}");
+                }
+                _ => panic!("HTTP {status} is refused"),
+            }
+        }
         let duplicate =
             format!(r#"{{"localizable_error":"{UPLOAD_DUPLICATE}","error":"Already uploaded","params":{{"recording_id":"rec-1"}}}}"#);
         assert_eq!(duplicate_of(&reply(409, &duplicate)).as_deref(), Some("rec-1"));

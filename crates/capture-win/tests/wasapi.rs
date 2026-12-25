@@ -34,6 +34,8 @@ use windows::Win32::System::JobObjects::{
 
 const TONE_HZ: f64 = 1_000.0;
 const TONE_AMPLITUDE: &str = "0.1";
+/// RMS of that tone as the player renders it (amplitude 0.1).
+const TONE_RMS: f64 = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
 const HELPER_EXE: &str = "tone-player.exe";
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -330,12 +332,17 @@ fn save_evidence(name: &str, captured: &Captured) {
 
 /// Assert that the capture carries the 1 kHz tone.
 fn assert_tone(what: &str, captured: &Captured) -> (f64, f64, f64) {
+    assert_tone_above(what, captured, 0.01)
+}
+
+/// Assert that the capture carries the 1 kHz tone with an RMS above `floor`.
+fn assert_tone_above(what: &str, captured: &Captured, floor: f64) -> (f64, f64, f64) {
     let mono = captured.mono();
     let level = rms(&mono);
     let (peak_hz, purity) = spectral_peak(&mono, captured.sample_rate);
     println!("{what}: {}; rms={level:.5} peak={peak_hz:.2} Hz purity={purity:.4}", captured.summary());
     assert!(captured.seconds() > 2.5, "{what}: only {:.2} s of audio in 3 s", captured.seconds());
-    assert!(level > 0.01, "{what}: rms {level} is not above 0.01");
+    assert!(level > floor, "{what}: rms {level} is not above {floor}");
     assert!((peak_hz - TONE_HZ).abs() <= 2.0, "{what}: spectral peak at {peak_hz:.2} Hz, not 1000 +- 2 Hz");
     (level, peak_hz, purity)
 }
@@ -490,7 +497,42 @@ fn device_loopback_captures_tone() {
         );
         return;
     }
-    assert_tone("device loopback", &captured);
+    // The Windows volume can sit before the tap too (A09, D125): on this PC's Realtek speakers the tone came in
+    // 28.8 dB below the process loopback at 14 % volume (-29.7 dB). So the floor follows the volume read here.
+    let volume_db = default_output_volume_db();
+    let Some(floor) = device_loopback_floor(volume_db) else {
+        println!("device loopback at output volume {volume_db:?} dB: {}", captured.summary());
+        report_not_verifiable(
+            "device_loopback_captures_tone",
+            "the default output volume is too low to tell the tone from silence; raise it and run again",
+        );
+        return;
+    };
+    let (level, _, purity) = assert_tone_above("device loopback", &captured, floor);
+    assert!(purity >= 0.9, "device loopback: only {purity:.4} of the energy is near 1 kHz");
+    println!("{}", volume_note(volume_db, level));
+}
+
+/// The RMS a working device loopback must exceed at the given output volume (dB, 0 = full): half the tone's level
+/// after that volume, as the tap may sit after it, and never above the 0.01 of the other loopback tests. `None`
+/// below 2.5e-4 (-72 dBFS, volume under about -43 dB): too faint for a verdict. No volume reading: 0.01.
+fn device_loopback_floor(volume_db: Option<f32>) -> Option<f64> {
+    let gain = volume_db.map_or(1.0, |db| 10f64.powf(f64::from(db.min(0.0)) / 20.0));
+    let floor = (TONE_RMS * gain / 2.0).min(0.01);
+    (floor >= 2.5e-4).then_some(floor)
+}
+
+/// Where the Windows volume sits for this output's loopback tap, judged from the measured tone level.
+fn volume_note(volume_db: Option<f32>, level: f64) -> String {
+    let Some(db) = volume_db else { return "device loopback: the output volume could not be read".to_owned() };
+    let tone_db = 20.0 * (level / TONE_RMS).log10();
+    let place = match ((tone_db - f64::from(db)).abs() <= 6.0, tone_db.abs() <= 6.0) {
+        (true, false) => "the tap is after the Windows volume",
+        (false, true) => "the tap is before the Windows volume",
+        (true, true) => "the volume is too close to full to tell where the tap is",
+        (false, false) => "the level matches neither side of the Windows volume",
+    };
+    format!("device loopback: output volume {db:.2} dB, tone {tone_db:.2} dB against the player: {place}")
 }
 
 #[test]
@@ -513,25 +555,36 @@ fn system_output_loopback_keeps_time_without_sound() {
 
 /// Mute state of the default output endpoint (read only), `None` if it cannot be read.
 fn default_output_muted() -> Option<bool> {
-    std::thread::spawn(|| {
+    // SAFETY: a property read on an endpoint interface owned by the reading thread's apartment.
+    read_default_output(|volume| unsafe { volume.GetMute() }.ok().map(|muted| muted.as_bool()))
+}
+
+/// Master volume of the default output endpoint in dB (0 = full; read only), `None` if it cannot be read.
+fn default_output_volume_db() -> Option<f32> {
+    // SAFETY: a property read on an endpoint interface owned by the reading thread's apartment.
+    read_default_output(|volume| unsafe { volume.GetMasterVolumeLevel() }.ok())
+}
+
+/// Runs one read on the default output endpoint's volume interface on a short-lived MTA thread. Only `Get*`
+/// calls are made: these tests never change an audio setting (D18).
+fn read_default_output<T: Send + 'static>(read: fn(&IAudioEndpointVolume) -> Option<T>) -> Option<T> {
+    std::thread::spawn(move || {
         // SAFETY: COM is initialised on this short-lived thread and balanced below; every COM object is
         // dropped inside the inner closure, before `CoUninitialize`.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_err() {
             return None;
         }
-        let muted = (|| {
+        let value = (|| {
             let enumerator = wasapi::DeviceEnumerator::new().ok()?;
             let device = enumerator.get_default_device(wasapi::Direction::Render).ok()?;
-            // SAFETY: activation and a property read on an endpoint owned by this thread's apartment.
-            unsafe {
-                let volume: IAudioEndpointVolume = device.as_immdevice().Activate(CLSCTX_ALL, None).ok()?;
-                volume.GetMute().ok().map(|muted| muted.as_bool())
-            }
+            // SAFETY: activation on an endpoint owned by this thread's apartment.
+            let volume: IAudioEndpointVolume = unsafe { device.as_immdevice().Activate(CLSCTX_ALL, None) }.ok()?;
+            read(&volume)
         })();
         // SAFETY: balances the successful CoInitializeEx above on the same thread.
         unsafe { CoUninitialize() };
-        muted
+        value
     })
     .join()
     .ok()

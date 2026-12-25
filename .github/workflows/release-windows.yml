@@ -8,7 +8,21 @@
 # (packaging/nsis/ci-signing.ps1 picks Azure Artifact Signing or a PFX certificate). Secrets reach only the steps
 # that need them, through env, and are never printed. On GitHub Free, environment secrets and required reviewers
 # exist only in public repositories, so a private Free repository builds unsigned (packaging/README.md).
-# Third-party code (npm install scripts, Cargo build scripts, the Vite build) runs in steps without secrets.
+# Secret layout (D110, security review S3):
+# - third-party code (Cargo build scripts and proc macros, the Vite build, the artifact-signing-cli crate tree) runs
+#   only in steps without secrets; npm ci runs with --ignore-scripts (no locked package needs an install script on
+#   Windows; the only one, fsevents, is optional and macOS-only);
+# - the signing plan gets only whether secrets exist (true/false), never their values;
+# - Azure and PFX preparation are separate steps, so no step holds both methods' secrets; the Azure preparation and
+#   the plan need no secret value at all;
+# - only the bundle steps hold the updater key (TAURI_SIGNING_PRIVATE_KEY); the Azure credentials only when
+#   artifact-signing-cli signs;
+# - before the first secret step, the job fails if tracked files changed after checkout.
+# scripts/gates/check-workflow.py fails when a step with third-party build code sees a secret, when the signing
+# preparation gets the updater key, when one step maps both methods' secrets, when npm ci runs install scripts, or
+# when a secret step has no tracked-files check after the last build step before it.
+# This is ordering, not isolation: secret steps still share the job and runner with the build steps. A fresh signing
+# job, required reviewers and tag protection need GitHub settings or a larger restructure and are not done yet.
 name: release-windows
 
 on:
@@ -73,7 +87,7 @@ jobs:
       - name: UI typecheck and build
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          npm ci --prefix ui
+          npm ci --ignore-scripts --prefix ui
           npm run build --prefix ui
 
       - name: Contract, privacy and packaging gates
@@ -134,33 +148,106 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "IronMemo Recorder $version"
 
-      - name: npm ci (no secrets in this step)
+      # D110: install scripts off; neither lockfile has a package that needs one on Windows.
+      - name: npm ci with install scripts off (no secrets in this step)
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          npm ci
-          npm ci --prefix ui
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix ui
 
       - name: tauri build, compile only (no secrets in this step)
         run: npm run tauri build -- --no-bundle --ci
 
-      - name: Prepare signing from release-windows (values are never printed)
+      # D110: this step sees no secret value, only whether each secret exists (true/false).
+      - name: Signing plan (whether secrets exist, never their values)
         id: signing
         env:
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          HAS_AZURE_CREDENTIALS: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' }}
+          HAS_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 != '' }}
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
           ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
           ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -Plan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # D110: the artifact-signing-cli crate tree compiles in a step whose environment holds no secret at all, before
+      # any secret step; the preparation step finds the binary through ARTIFACT_SIGNING_CLI ($GITHUB_ENV).
+      - name: Install artifact-signing-cli (Azure Artifact Signing only; no secrets in this step)
+        if: ${{ steps.signing.outputs.method == 'artifact-signing' }}
+        env:
+          ARTIFACT_SIGNING_CLI_VERSION: '0.12.0'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'signing-tools'
+          cargo install artifact-signing-cli --version $env:ARTIFACT_SIGNING_CLI_VERSION --locked --root $root
+          $cli = Join-Path $root 'bin\artifact-signing-cli.exe'
+          if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw "artifact-signing-cli.exe not found under $root" }
+          "ARTIFACT_SIGNING_CLI=$cli" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "artifact-signing-cli $env:ARTIFACT_SIGNING_CLI_VERSION installed at $cli"
+
+      # D110: the build steps above ran Cargo build scripts and npm packages. The bundle step runs the Tauri CLI with
+      # secrets, so reinstall it from the lockfile (integrity-checked) instead of trusting node_modules as they left it.
+      - name: Reinstall the Tauri CLI from the lockfile (no secrets in this step)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --ignore-scripts
+
+      # D110: earlier steps must not have rewritten tracked files (such as ci-signing.ps1) that the secret steps run.
+      # A tripwire, not isolation: a process left behind by a build step could still act later.
+      - name: Tracked files unchanged since checkout (before any secret is mapped)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $head = git rev-parse HEAD
+          $checkedOut = git rev-parse "$env:GITHUB_SHA^{commit}"
+          if ($head -ne $checkedOut) { throw "HEAD is $head, but the job checked out $checkedOut" }
+          $hidden = @(git ls-files -v | Where-Object { $_ -cmatch '^[a-zS] ' })
+          if ($hidden.Count -gt 0) { throw "tracked files are marked assume-unchanged or skip-worktree: $($hidden -join '; ')" }
+          $changed = @(git -c core.fsmonitor=false status --porcelain --untracked-files=no)
+          if ($changed.Count -gt 0) {
+            $changed | ForEach-Object { Write-Host $_ }
+            throw "$($changed.Count) tracked file(s) changed after checkout; no secret is mapped onto a modified tree"
+          }
+          Write-Host "tracked files unchanged at $head"
+
+      # D110: Azure Artifact Signing needs no secret value here: artifact-signing-cli reads the Azure credentials in the
+      # bundle step. This step only writes bundle.windows.signCommand.
+      - name: Prepare signing, Azure Artifact Signing (no secret values in this step)
+        if: ${{ steps.signing.outputs.method == 'artifact-signing' }}
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -Method artifact-signing -ConfigOut "$env:RUNNER_TEMP\tauri-signing.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # D110: only the PFX secrets; the updater key only as a true/false flag.
+      - name: Prepare signing, PFX certificate (values are never printed)
+        if: ${{ steps.signing.outputs.method == 'pfx' }}
+        env:
           WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -ConfigOut "$env:RUNNER_TEMP\tauri-signing.json"
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -Method pfx -ConfigOut "$env:RUNNER_TEMP\tauri-signing.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: tauri bundle, NSIS + MSI (signed when configured)
+      - name: Prepare signing, none (unsigned installers)
+        if: ${{ steps.signing.outputs.method == 'none' }}
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -Method none -ConfigOut "$env:RUNNER_TEMP\tauri-signing.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # D110: the bundle steps are the only ones that hold the updater key (the Tauri bundler writes the .sig files);
+      # the Azure credentials reach only the Azure variant, where artifact-signing-cli signs through signCommand.
+      - name: tauri bundle, NSIS + MSI (signed with Azure Artifact Signing)
+        if: ${{ steps.signing.outputs.method == 'artifact-signing' }}
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -168,6 +255,20 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri bundle -- --bundles nsis,msi --ci --config "$env:RUNNER_TEMP\tauri-signing.json"
+
+      - name: tauri bundle, NSIS + MSI (PFX certificate from the store, or unsigned)
+        if: ${{ steps.signing.outputs.method == 'pfx' || steps.signing.outputs.method == 'none' }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri bundle -- --bundles nsis,msi --ci --config "$env:RUNNER_TEMP\tauri-signing.json"
+
+      # D110: the imported PFX key leaves the store as soon as bundling is done, before the smoke test runs the freshly
+      # built app (third-party crates) as the same user. The always() cleanup at the end stays as a safety net.
+      - name: Remove the imported signing certificate (right after bundling)
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/nsis/ci-signing.ps1 -Cleanup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test MSIX, channel C (makeappx + throwaway self-signed certificate)
         run: |

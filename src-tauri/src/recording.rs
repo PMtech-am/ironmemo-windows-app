@@ -5,6 +5,8 @@
 //! engine. Changed engine settings (folder, segment length, duration cap) apply at the next start by
 //! rebuilding the idle recorder.
 
+use std::sync::TryLockError;
+
 use audio_pipeline::ipc::{
     AppEvent, Bookmark, IpcError, IpcErrorCode, Phase, RecorderStatus, RecordingInfo, RecordingState, SourceKind, SourceSpec, StartRequest,
 };
@@ -84,19 +86,58 @@ pub fn clean_label(label: Option<String>) -> Result<Option<String>, IpcError> {
     Ok(Some(label.to_string()))
 }
 
+/// The bidirectional formatting characters (Unicode `Bidi_Control`): ALM, LRM, RLM, the embeddings and overrides
+/// U+202A-U+202E and the isolates U+2066-U+2069. They reorder the text around them, so a label carrying them could
+/// disguise itself in the default title, the history and the logs.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A character no source label may carry (S10 / D95): control characters (CR, LF, tab, ...), the Unicode line and
+/// paragraph separators, and the bidi controls. The label of an application comes from its executable's version
+/// resource, which any installed program chooses itself.
+fn breaks_a_label(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_bidi_control(c)
+}
+
 fn validate_remote_source(source: &SourceSpec) -> Result<(), IpcError> {
     if source.kind() == SourceKind::Microphone {
         return Err(invalid_argument("the remote side must be an application or the system output"));
     }
-    let label = source.label().trim();
-    if label.is_empty() || label.chars().count() > MAX_TITLE_CHARS {
+    // The engine keeps the label as sent, so the characters are checked before trimming: `trim` would hide a
+    // trailing CR, LF, NEL or line separator.
+    let label = source.label();
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_TITLE_CHARS || label.chars().any(breaks_a_label) {
         return Err(invalid_argument("source label is not valid"));
     }
     Ok(())
 }
 
-/// Current status (idle when the engine is not linked).
+/// Why a start is refused once quit has begun (D90).
+pub const QUITTING: &str = "IronMemo Recorder is quitting; a new recording cannot start";
+
+/// Current status, without waiting (D118). The window polls it, and the tray, the hotkeys and the credits check read
+/// it, while a stop may hold the recorder for up to 20 s when the disk does not answer: a busy recorder is answered
+/// with the status pushed last (the engine emits every change). The upload warnings the shell keeps are added, so a
+/// window that opens after the uploader raised them still shows them (D91). Idle when the engine is not linked.
 pub fn status(state: &AppState) -> RecorderStatus {
+    let idle = || idle_status(state.settings.get().max_duration_minutes);
+    let status = match state.services() {
+        Ok(services) => match services.recorder.try_lock() {
+            Ok(recorder) => recorder.status(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().status(),
+            Err(TryLockError::WouldBlock) => state.memory.last_status().unwrap_or_else(idle),
+        },
+        Err(_) => idle(),
+    };
+    state.memory.with_upload_warnings(status)
+}
+
+/// The status once the recorder is free: waits for the engine call in progress (a start, a stop waiting for the disk).
+/// For decisions that must not act on a status from before that call: quit and the end of the Windows session seal a
+/// running recording, a self-test needs the devices to itself, the recording being written is not deleted.
+pub fn settled_status(state: &AppState) -> RecorderStatus {
     match state.services() {
         Ok(services) => lock(&services.recorder).status(),
         Err(_) => idle_status(state.settings.get().max_duration_minutes),
@@ -115,6 +156,11 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
     };
     let settings = state.settings.get();
     let mut recorder = lock(&services.recorder);
+    // D90: quit sets the flag before it reads the phase under this lock, so a start either sees the flag here or has
+    // started before quit looks, and quit seals it.
+    if state.is_quitting() {
+        return Err(invalid_state(QUITTING));
+    }
     if recorder.status().phase != Phase::Idle {
         return Err(invalid_state("a recording is already in progress"));
     }
@@ -160,13 +206,20 @@ pub fn resume(state: &AppState) -> Result<RecorderStatus, IpcError> {
     with_recorder(state, |r| r.resume()).map(|(_, s)| s)
 }
 
-/// Pause or resume, whichever applies (tray and hotkey).
+/// Pause or resume, whichever applies (tray and hotkey). Decided under the recorder lock from the recorder's own phase:
+/// [`status`] may answer with the status pushed last (D118).
 pub fn toggle_pause(state: &AppState) -> Result<RecorderStatus, IpcError> {
-    match status(state).phase {
-        Phase::Recording => pause(state),
-        Phase::Paused => resume(state),
-        _ => Err(invalid_state("nothing is being recorded")),
+    let services = state.services()?;
+    let mut recorder = lock(&services.recorder);
+    match recorder.status().phase {
+        Phase::Recording => recorder.pause()?,
+        Phase::Paused => recorder.resume()?,
+        _ => return Err(invalid_state("nothing is being recorded")),
     }
+    let status = recorder.status();
+    drop(recorder);
+    state.events.emit(AppEvent::Status(status.clone()));
+    Ok(status)
 }
 
 /// Mute or unmute the microphone channel.
@@ -232,7 +285,76 @@ mod tests {
     use super::*;
     use crate::auth::http::TokenGrant;
     use crate::test_support::{start_request, Harness};
-    use std::time::Duration;
+    use audio_pipeline::ipc::{Warning, WarningCode};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_start_after_quit_began_is_refused() {
+        let harness = Harness::with_engine();
+        harness.state.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = start(&harness.state, &start_request()).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::InvalidState);
+        assert_eq!(err.message, QUITTING);
+        assert!(harness.calls().iter().all(|c| !c.starts_with("start")), "the engine was not asked to start");
+        assert_eq!(status(&harness.state).phase, Phase::Idle);
+    }
+
+    #[test]
+    fn the_status_answers_while_a_stop_waits_for_the_engine() {
+        let harness = Harness::with_engine();
+        let info = start(&harness.state, &start_request()).unwrap();
+        let gate = harness.hold_stop();
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| stop(&harness.state));
+            assert!(gate.wait_entered(Duration::from_secs(5)), "the stop reached the engine");
+            let asked = Instant::now();
+            let seen = status(&harness.state);
+            let waited = asked.elapsed();
+            gate.open();
+            let stopped = stopping.join().expect("stop thread").expect("stopped");
+            assert!(waited < Duration::from_secs(1), "the status waited {waited:?} for the stop");
+            assert_eq!(seen.phase, Phase::Recording, "the status pushed last answers");
+            assert_eq!(seen.recording_id.as_deref(), Some(info.id.as_str()));
+            assert_eq!(stopped.id, info.id);
+        });
+        assert_eq!(status(&harness.state).phase, Phase::Idle, "the recorder answers itself once the stop is done");
+        assert_eq!(settled_status(&harness.state).phase, Phase::Idle);
+    }
+
+    #[test]
+    fn pause_toggles_by_the_recorders_own_phase_not_a_status_pushed_earlier() {
+        // D118: the tray's and the hotkey's Pause decide under the recorder lock. While an engine call holds the
+        // recorder, the status pushed last can be out of date (here the recording was paused without a status event).
+        let harness = Harness::with_engine();
+        start(&harness.state, &start_request()).unwrap();
+        let services = harness.state.services().unwrap();
+        std::thread::scope(|scope| {
+            let mut recorder = lock(&services.recorder);
+            recorder.pause().expect("paused by another caller");
+            let toggled = scope.spawn(|| toggle_pause(&harness.state));
+            // Long enough for the toggle to reach the recorder (a status read before the lock would see "recording").
+            std::thread::sleep(Duration::from_millis(200));
+            drop(recorder);
+            let phase = toggled.join().expect("toggle thread").expect("toggled").phase;
+            assert_eq!(phase, Phase::Recording, "a paused recorder resumes");
+        });
+    }
+
+    #[test]
+    fn upload_warnings_raised_earlier_reach_a_window_that_reads_the_status_later() {
+        let harness = Harness::with_engine();
+        let warning = |code: WarningCode, active: bool| AppEvent::Warning(Warning { code, message: format!("{code:?}"), at_ms: 0, active });
+        let active = |s: &RecorderStatus| s.warnings.iter().filter(|w| w.active).map(|w| w.code).collect::<Vec<_>>();
+        // The uploader raises its warnings once, here before any window listens (a parked upload found at start-up).
+        harness.state.events.emit(warning(WarningCode::UploadFailed, true));
+        harness.state.events.emit(warning(WarningCode::Offline, true));
+        assert_eq!(active(&status(&harness.state)), vec![WarningCode::UploadFailed, WarningCode::Offline]);
+
+        start(&harness.state, &start_request()).unwrap();
+        assert!(active(&status(&harness.state)).contains(&WarningCode::UploadFailed), "also next to a recording");
+        harness.state.events.emit(warning(WarningCode::Offline, false));
+        assert_eq!(active(&status(&harness.state)), vec![WarningCode::UploadFailed], "a cleared warning is gone");
+    }
 
     #[test]
     fn start_requires_consent() {
@@ -367,5 +489,44 @@ mod tests {
         assert!(clean_title("line\nbreak").is_err());
         assert_eq!(clean_label(Some("   ".into())).unwrap(), None);
         assert_eq!(clean_label(None).unwrap(), None);
+    }
+
+    #[test]
+    fn source_labels_carry_no_control_or_bidi_characters() {
+        let output = |label: &str| SourceSpec::SystemOutput { device_id: None, label: label.into() };
+        for good in ["Zoom", "Speakers (Realtek(R) Audio)", "  Microsoft Teams  ", "تطبيق الاجتماعات", "Встреча"] {
+            assert!(validate_remote_source(&output(good)).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "Zoom\nInjected log line",
+            "Zoom\r",
+            "Zoom\tTab",
+            "Zoom\u{7F}",
+            "Zoom\u{85}",
+            "Zoom\u{2028}",
+            "Zoom\u{2029}",
+            "Invoice\u{202E}exe.pdf",
+            "\u{202A}Zoom",
+            "\u{202D}Zoom",
+            "Zoom\u{200E}",
+            "Zoom\u{200F}",
+            "Zoom\u{061C}",
+            "\u{2066}Zoom\u{2069}",
+            "\u{2068}Zoom",
+        ] {
+            assert_eq!(validate_remote_source(&output(bad)).unwrap_err().code, IpcErrorCode::InvalidArgument, "{bad:?}");
+        }
+
+        // The start command applies it before the engine is asked anything.
+        let harness = Harness::with_engine();
+        let mut spoofed = start_request();
+        spoofed.source = SourceSpec::ProcessTree {
+            root_pid: 1234,
+            root_started_at_ms: None,
+            exe_name: "Zoom.exe".into(),
+            label: "Zoom\u{202E}gpj.exe".into(),
+        };
+        assert_eq!(start(&harness.state, &spoofed).unwrap_err().code, IpcErrorCode::InvalidArgument);
+        assert!(harness.calls().iter().all(|c| !c.starts_with("start")), "the engine was not asked to start");
     }
 }

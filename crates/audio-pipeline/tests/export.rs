@@ -282,3 +282,156 @@ fn compaction_keeps_the_quiet_other_side_and_cuts_only_the_pause() {
         assert!(a >= 3_000 && b <= 9_000, "cut {a}..{b} ms lies inside the pause (3-9 s), not in the quiet speech");
     }
 }
+
+#[test]
+fn compaction_keeps_a_short_sound_the_speech_detector_misses() {
+    // D83: speech, a 3.85 s pause with a 0.3 s burst of noise at about -45 dBFS in the middle, another 3.85 s pause,
+    // speech. The speech detector does not call noise speech (a whisper or a short word it scores low is the same
+    // case, docs/11 section 6), so the old map saw one 7.7 s pause and cut the burst with it. The sound gate keeps
+    // the burst and both pauses are still cut; again over a steady -65 dBFS noise floor, itself no sound to keep.
+    let clip = speech_clip();
+    for (name, floor) in [("silence", 0.0f32), ("noise", 9.74e-4)] {
+        let remote = Signal::Mix(vec![
+            Signal::Noise { amplitude: floor, seed: 12 },
+            Signal::Sequence(vec![
+                (secs(3.0), Signal::Speech { clip: clip.clone(), gain: 1.0 }),
+                (secs(3.85), Signal::Silence),
+                (secs(0.3), Signal::Noise { amplitude: 0.0097, seed: 11 }),
+                (secs(3.85), Signal::Silence),
+                (secs(3.0), Signal::Speech { clip: clip.clone(), gain: 1.0 }),
+            ]),
+        ]);
+        let builder = SyntheticPlatform::builder()
+            .unpaced()
+            .gated()
+            .microphone(SourceScript::new(Signal::Silence, 16_000, 1))
+            .app(SourceScript::new(remote, 48_000, 2));
+        let mut rig = Rig::new(builder, &format!("compaction-burst-{name}"));
+        let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+        rig.run_to(secs(14.0));
+        let done = rig.engine.stop().expect("stop");
+        assert_eq!(done.duration_ms, 14_000);
+        let outbox = rig.outbox();
+        let spans = outbox.speech_spans(&info.id).expect("spans");
+        assert!(spans.iter().any(|s| s.start_ms <= 6_850 && s.end_ms >= 7_150), "{name}: the burst is sound to keep: {spans:?}");
+        let map = compaction_map(&outbox, &info.id).expect("map");
+        for &(start, len) in map.cuts() {
+            let (a, b) = (samples_to_ms(start), samples_to_ms(start + len));
+            assert!(b <= 6_850 || a >= 7_150, "{name}: cut {a}..{b} ms takes the burst");
+        }
+        let removed_ms = samples_to_ms(map.removed_samples());
+        assert!(removed_ms >= 4_000, "{name}: both pauses are still cut, removed {removed_ms} ms ({:?})", map.cuts());
+    }
+}
+
+#[test]
+fn a_wav_past_the_riff_size_limit_is_refused_before_anything_is_written() {
+    // D85: hound 3.5.1 keeps the RIFF and `data` sizes in u32 without a check. 48 kHz 16-bit stereo is 4 bytes per
+    // frame plus a 44-byte header, so (4_294_967_295 - 44) / 4 = 1_073_741_812 frames (6 h 12 min 49 s) is the longest
+    // WAV. The segment rows alone decide: no segment file exists, so nothing is read, decoded or written.
+    use audio_pipeline::impls::outbox::SqliteOutbox;
+    use audio_pipeline::{NewRecording, PipelineError, SegmentMeta, SourceKind};
+    let dir = temp_dir("export-wav-limit");
+    let mut outbox = SqliteOutbox::open(&dir.path().join("outbox.sqlite3")).expect("outbox");
+    let limit = 1_073_741_812u64;
+    for (id, frames) in [("too-long", limit + 1), ("just-fits", limit)] {
+        let rec_dir = dir.path().join("recordings").join(id);
+        outbox
+            .create_recording(&NewRecording {
+                id: id.into(),
+                created_at_ms: 1_798_000_000_000,
+                title: format!("Long {id}"),
+                source_label: "Synthetic App".into(),
+                source_kind: SourceKind::ProcessTree,
+                dir: rec_dir.clone(),
+                consent_confirmed: true,
+                notice_copied: false,
+            })
+            .expect("create");
+        // Two sealed rows whose durations add up to `frames`.
+        let first = frames / 2;
+        for (index, start, duration) in [(0u32, 0, first), (1, first, frames - first)] {
+            let meta = SegmentMeta {
+                recording_id: id.into(),
+                index,
+                path: rec_dir.join(format!("seg-{index:05}.opus")),
+                start_sample: start,
+                duration_samples: 0,
+                mic_sample_rate: 48_000,
+                remote_sample_rate: 48_000,
+                output_sample_rate: 48_000,
+                channels: 2,
+                bytes: 0,
+                sha256_hex: None,
+                sealed: false,
+            };
+            outbox.add_segment(&meta).expect("segment row");
+            outbox.seal_segment(id, index, duration, 1_000, &"00".repeat(32)).expect("seal row");
+        }
+    }
+    let out_dir = dir.path().join("exports");
+    match export_recording(&outbox, "too-long", ExportFormat::Wav, &out_dir) {
+        Err(PipelineError::InvalidArgument(message)) => {
+            assert!(message.contains(".opus") && message.contains("6 h 12 min"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!out_dir.exists(), "nothing was created, not even the folder");
+    // One frame less fits: the export goes on and stops only at the missing segment file.
+    match export_recording(&outbox, "just-fits", ExportFormat::Wav, &out_dir) {
+        Err(PipelineError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("expected the missing file, got {other:?}"),
+    }
+    // `.opus` has no such limit.
+    assert!(matches!(export_recording(&outbox, "too-long", ExportFormat::Opus, &out_dir), Err(PipelineError::Io(_))));
+}
+
+#[test]
+fn a_segment_changed_on_disk_fails_export_and_upload_copy_with_an_integrity_error() {
+    // D94: one byte of audio flipped in the first segment and the page CRC fixed up, so every Ogg check still passes;
+    // only the SHA-256 stored when the segment was sealed can tell.
+    use audio_pipeline::impls::oggopus;
+    use audio_pipeline::PipelineError;
+    let mut rig = Rig::new(default_platform(), "export-integrity");
+    let id = record_for(&mut rig, secs(12.0));
+    let outbox = rig.outbox();
+    let segments = outbox.segments(&id).expect("segments");
+    assert!(segments.len() >= 2, "{} segments", segments.len());
+    let first = &segments[0];
+    let original = fs::read(&first.path).expect("segment");
+    let scan = oggopus::scan(&original);
+    let (offset, len, flags, granule) = {
+        let page = scan.pages.get(2).expect("an audio page");
+        (page.offset, page.len, page.flags, page.granule)
+    };
+    let mut changed = original.clone();
+    changed[offset + len - 1] ^= 0x40;
+    let mut page = changed[offset..offset + len].to_vec();
+    oggopus::patch_page(&mut page, flags, granule).expect("fix the CRC");
+    changed[offset..offset + len].copy_from_slice(&page);
+    assert_ne!(changed, original);
+    assert_eq!(oggopus::scan(&changed).clean_pages, scan.clean_pages, "still a valid Ogg stream, page by page");
+    fs::write(&first.path, &changed).expect("write");
+
+    let name = first.path.file_name().expect("file name").to_string_lossy().into_owned();
+    let out_dir = rig.dir.path().join("exports");
+    let integrity = |result: Result<String, PipelineError>, what: &str| match result {
+        Err(PipelineError::Storage(message)) => {
+            assert!(message.starts_with("integrity check failed"), "{what}: {message}");
+            assert!(message.contains("segment 0") && message.contains(&name), "{what} names the segment: {message}");
+        }
+        other => panic!("{what}: expected the integrity error, got {other:?}"),
+    };
+    for format in [ExportFormat::Opus, ExportFormat::Wav] {
+        integrity(export_recording(&outbox, &id, format, &out_dir).map(|r| r.path), &format!("{format:?} export"));
+    }
+    integrity(assemble_upload_copy(&outbox, &id, false).map(|c| c.file.to_string_lossy().into_owned()), "upload copy");
+    let left: Vec<String> = fs::read_dir(&out_dir)
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "no export is left behind: {left:?}");
+
+    // With the byte back, the same recording exports again.
+    fs::write(&first.path, &original).expect("restore");
+    export_recording(&outbox, &id, ExportFormat::Opus, &out_dir).expect("export after the restore");
+}

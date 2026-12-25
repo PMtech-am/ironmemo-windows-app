@@ -25,6 +25,9 @@
 //! first block, and a replacement that fails before delivering anything is not reopened in a tight loop
 //! but falls back to the slow retry. A microphone that could not be opened at the start begins in that
 //! retry state ([`spawn_waiting`]).
+//!
+//! When the health poll reports the loss, the blocks the device captured before it are still queued in front of
+//! the failure; they are read without waiting and forwarded before the reopen (D117).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -55,6 +58,9 @@ const REOPEN_BACKOFF_MS: [u64; 7] = [0, 50, 100, 200, 400, 800, 1_600];
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// Granularity of the waits between attempts (the stop flag is checked this often).
 const STOP_POLL: Duration = Duration::from_millis(20);
+/// After the health poll reported a loss, at most this many blocks still queued in front of the failure are forwarded
+/// (the Windows capture layer queues 256); the bound keeps a source that never reports the end from holding the thread.
+const DRAIN_MAX_BLOCKS: usize = 1_024;
 
 /// Handle of a running source thread.
 pub(crate) struct SourceHandle {
@@ -364,29 +370,12 @@ impl Worker {
                 None => source.read(READ_TIMEOUT),
             };
             match read {
-                Ok(Some(mut block)) => {
+                Ok(Some(block)) => {
                     audio_since_try += block.duration();
-                    if std::mem::take(discontinuity) {
-                        block.flags.discontinuity = true;
-                    }
-                    if self.recovering {
-                        self.recovering = false;
-                        self.retrying = false;
-                        self.exclusive_reported = false;
-                        tracing::info!(role = ?self.role, "capture source delivers again");
-                        let at_ns = block.timestamp_ns;
-                        if !self.send(MixerMsg::Reopened { role: self.role, gen: self.gen, at_ns }) {
-                            return Exit::Stop;
-                        }
-                        if !self.note_bluetooth(source.spec(), at_ns) {
-                            return Exit::Stop;
-                        }
-                    }
                     audio_since_poll += block.duration();
                     last_data = Instant::now();
                     idle_reported = false;
-                    self.last_end_ns = Some(block.timestamp_ns.saturating_add(u64::try_from(block.duration().as_nanos()).unwrap_or(0)));
-                    if !self.send(MixerMsg::Block { role: self.role, gen: self.gen, block }) {
+                    if !self.forward(source.spec(), block, discontinuity) {
                         return Exit::Stop;
                     }
                 }
@@ -419,6 +408,9 @@ impl Worker {
                     health @ (SourceHealth::DeviceLost | SourceHealth::Failed(_)) => {
                         tracing::warn!(role = ?self.role, health = ?health, "capture source lost; reopening");
                         self.audio_side = matches!(health, SourceHealth::DeviceLost);
+                        if !self.drain(source, discontinuity) {
+                            return Exit::Stop;
+                        }
                         return Exit::Lost;
                     }
                     other => {
@@ -430,6 +422,60 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Forward one captured block of the stream `spec`: the discontinuity mark of a new stream, `Reopened` (and the
+    /// Bluetooth check) with the first block of a replacement, the source position. `false` when the mixer is gone.
+    fn forward(&mut self, spec: &SourceSpec, mut block: AudioBlock, discontinuity: &mut bool) -> bool {
+        if std::mem::take(discontinuity) {
+            block.flags.discontinuity = true;
+        }
+        if self.recovering {
+            self.recovering = false;
+            self.retrying = false;
+            self.exclusive_reported = false;
+            tracing::info!(role = ?self.role, "capture source delivers again");
+            let at_ns = block.timestamp_ns;
+            if !self.send(MixerMsg::Reopened { role: self.role, gen: self.gen, at_ns }) {
+                return false;
+            }
+            if !self.note_bluetooth(spec, at_ns) {
+                return false;
+            }
+        }
+        self.last_end_ns = Some(block.timestamp_ns.saturating_add(u64::try_from(block.duration().as_nanos()).unwrap_or(0)));
+        self.send(MixerMsg::Block { role: self.role, gen: self.gen, block })
+    }
+
+    /// The health poll reported a loss (D117): the blocks captured before it are still queued in front of the failure
+    /// (the Windows capture layer marks the stream failed before it queues the failure). Read them without waiting and
+    /// forward them, until the source has nothing more or reports the failure itself, at most [`DRAIN_MAX_BLOCKS`].
+    /// Each step is a non-blocking read and one send, like a step of the capture loop, so the time bounds of the
+    /// capture threads (D30) hold. `false` when a stop was requested meanwhile or the mixer is gone.
+    fn drain(&mut self, source: &mut dyn CaptureSource, discontinuity: &mut bool) -> bool {
+        let mut forwarded = 0usize;
+        for _ in 0..DRAIN_MAX_BLOCKS {
+            if self.stopping() {
+                return false;
+            }
+            match source.read(Duration::ZERO) {
+                Ok(Some(block)) => {
+                    if !self.forward(source.spec(), block, discontinuity) {
+                        return false;
+                    }
+                    forwarded += 1;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::debug!(role = ?self.role, error = %e, "the lost source reports its failure after its queued audio");
+                    break;
+                }
+            }
+        }
+        if forwarded > 0 {
+            tracing::info!(role = ?self.role, blocks = forwarded, "forwarded the audio captured before the loss");
+        }
+        true
     }
 
     /// One step of trying the requested device while the default device stands in (D59): start a trial once
@@ -773,6 +819,85 @@ mod tests {
         assert!(rx.try_iter().all(|m| !matches!(m, MixerMsg::Health { health: SourceHealth::ExclusiveMode, .. })), "a hint was sent");
         assert!(!worker.exclusive_reported);
         assert!(worker.audio_side, "the kind of the stand-in's own loss is kept");
+    }
+
+    /// A device that is gone while blocks it captured before are still queued (D117): `health` reports the loss once
+    /// the first block was read, `read` hands out the queued blocks and then the failure.
+    struct LostWithQueuedBlocks {
+        spec: SourceSpec,
+        queue: std::collections::VecDeque<AudioBlock>,
+        delivered: usize,
+    }
+
+    impl CaptureSource for LostWithQueuedBlocks {
+        fn spec(&self) -> &SourceSpec {
+            &self.spec
+        }
+
+        fn format(&self) -> crate::StreamFormat {
+            crate::StreamFormat { sample_rate: 48_000, channels: 1 }
+        }
+
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn read(&mut self, _timeout: Duration) -> Result<Option<AudioBlock>> {
+            match self.queue.pop_front() {
+                Some(block) => {
+                    self.delivered += 1;
+                    Ok(Some(block))
+                }
+                None => Err(PipelineError::DeviceInvalidated),
+            }
+        }
+
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn health(&mut self) -> SourceHealth {
+            if self.delivered > 0 {
+                SourceHealth::DeviceLost
+            } else {
+                SourceHealth::Ok
+            }
+        }
+    }
+
+    #[test]
+    fn a_loss_seen_by_the_health_poll_still_forwards_the_blocks_queued_before_it() {
+        // D117: one block of 1 s (it triggers the health poll), then five blocks of 10 ms still queued in front of the
+        // failure. All six reach the mixer before the thread reopens the device.
+        const MS: u64 = 1_000_000;
+        let block = |at_ms: u64, frames: usize| AudioBlock {
+            samples: vec![0.25; frames],
+            channels: 1,
+            sample_rate: 48_000,
+            timestamp_ns: 1_000_000_000 + at_ms * MS,
+            flags: Default::default(),
+        };
+        let mut queue: std::collections::VecDeque<AudioBlock> = (0..5).map(|i| block(1_000 + i * 10, 480)).collect();
+        queue.push_front(block(0, 48_000));
+        let spec = SourceSpec::Microphone { device_id: None, label: "Microphone".into() };
+        let mut source = LostWithQueuedBlocks { spec, queue, delivered: 0 };
+        let platform = SyntheticPlatform::builder().unpaced().microphone(SourceScript::new(sine(), 48_000, 1)).build();
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut worker = standing_in(platform, tx);
+        worker.stand_in = false;
+        let mut discontinuity = false;
+        let exit = worker.capture(&mut source, &mut discontinuity);
+        assert!(matches!(exit, Exit::Lost), "the loss still ends the pass");
+        let blocks: Vec<u64> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                MixerMsg::Block { block, .. } => Some((block.timestamp_ns - 1_000_000_000) / MS),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks, vec![0, 1_000, 1_010, 1_020, 1_030, 1_040], "every block captured before the loss is forwarded");
+        let end = worker.last_end_ns.expect("source position");
+        assert!(end.abs_diff(1_000_000_000 + 1_050 * MS) < 1_000, "the source position is the end of the last block: {end}");
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! `IRONMEMO_CUT`).
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::impls::oggopus::{packet_samples, OggOpusWriter, OpusHead, OpusTags};
@@ -24,8 +24,8 @@ use crate::impls::util::{
 };
 use crate::ipc::{ExportFormat, ExportResult};
 use crate::{
-    Outbox, PipelineError, RecordingInfo, Result, SpeechSpan, UploadBackend, UploadOutcome, UploadReceipt, UploadRequest, UploadResume,
-    OUTPUT_CHANNELS, PIPELINE_SAMPLE_RATE, SILENCE_COMPACT_KEEP_MS, SILENCE_COMPACT_MIN_MS,
+    Outbox, PipelineError, RecordingInfo, Result, SegmentMeta, SpeechSpan, UploadBackend, UploadOutcome, UploadReceipt, UploadRequest,
+    UploadResume, OUTPUT_CHANNELS, PIPELINE_SAMPLE_RATE, SILENCE_COMPACT_KEEP_MS, SILENCE_COMPACT_MIN_MS,
 };
 
 /// MIME type of every upload copy and `.opus` export.
@@ -64,7 +64,33 @@ fn ogg_err(e: impl std::fmt::Display) -> PipelineError {
     PipelineError::Codec(format!("ogg: {e}"))
 }
 
-/// Read the audio packets of every sealed segment with an independent Ogg reader (CRC-checked).
+/// Start of the storage error a segment gives when it no longer matches its stored SHA-256 (D94).
+pub(crate) const INTEGRITY_ERROR_PREFIX: &str = "integrity check failed: ";
+
+/// True for the error [`read_recording`] returns when a segment fails its checksum (D94); retrying cannot help.
+pub(crate) fn is_integrity_error(e: &PipelineError) -> bool {
+    matches!(e, PipelineError::Storage(m) if m.starts_with(INTEGRITY_ERROR_PREFIX))
+}
+
+/// Compare a sealed segment's bytes with the SHA-256 stored when it was sealed or repaired (D94). Both store the hash
+/// of the final file (`SegmentWriter::seal` after `sync_all`, `repair_segment` after the repair), so any difference
+/// means the file changed on disk afterwards, even when every Ogg page still has a valid CRC.
+fn verify_segment(seg: &SegmentMeta, data: &[u8]) -> Result<()> {
+    let Some(stored) = seg.sha256_hex.as_deref() else {
+        return Ok(());
+    };
+    if sha256_hex(data).eq_ignore_ascii_case(stored) {
+        return Ok(());
+    }
+    let name = seg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Err(PipelineError::Storage(format!(
+        "{INTEGRITY_ERROR_PREFIX}segment {} ({name}) does not match the checksum stored when it was recorded; the file was changed or damaged on disk",
+        seg.index
+    )))
+}
+
+/// Read the audio packets of every sealed segment with an independent Ogg reader (CRC-checked) after checking each
+/// file against its stored SHA-256 (D94).
 pub fn read_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<RecordingPackets> {
     let info = outbox.get_recording(recording_id)?.ok_or_else(|| PipelineError::NotFound(format!("recording {recording_id}")))?;
     let segments = outbox.segments(recording_id)?;
@@ -84,8 +110,9 @@ pub fn read_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<Recordi
         remote_rate: segments[0].remote_sample_rate,
     };
     for (i, seg) in segments.iter().enumerate() {
-        let file = File::open(&seg.path)?;
-        let mut reader = ogg::reading::PacketReader::new(BufReader::new(file));
+        let data = fs::read(&seg.path)?;
+        verify_segment(seg, &data)?;
+        let mut reader = ogg::reading::PacketReader::new(Cursor::new(data));
         let mut n = 0usize;
         while let Some(packet) = reader.read_packet().map_err(ogg_err)? {
             match n {
@@ -372,8 +399,31 @@ pub fn decode_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<Vec<f
     Ok(all)
 }
 
+/// Bytes of the WAV header hound writes for 16-bit stereo (RIFF, `fmt ` with PCMWAVEFORMAT, `data` chunk header).
+const WAV_HEADER_BYTES: u64 = 44;
+/// Bytes of one 48 kHz frame in the WAV export (16-bit stereo).
+const WAV_BYTES_PER_FRAME: u64 = OUTPUT_CHANNELS as u64 * 2;
+/// Longest `.wav` export (D85): hound 3.5.1 keeps the RIFF and `data` sizes in u32 without a check, so header plus
+/// audio must stay within u32::MAX bytes: 1_073_741_812 frames, about 6 h 12 min 49 s.
+const WAV_MAX_FRAMES: u64 = (u32::MAX as u64 - WAV_HEADER_BYTES) / WAV_BYTES_PER_FRAME;
+
+/// Refuse a `.wav` export whose size fields would overflow (D85), from the segment rows alone.
+fn ensure_wav_fits(outbox: &dyn Outbox, recording_id: &str) -> Result<()> {
+    let frames: u64 = outbox.segments(recording_id)?.iter().map(|s| s.duration_samples).sum();
+    if frames <= WAV_MAX_FRAMES {
+        return Ok(());
+    }
+    Err(PipelineError::InvalidArgument(
+        "This recording is too long for a .wav file, which holds at most 6 h 12 min of audio. Export it as .opus instead.".into(),
+    ))
+}
+
 /// Export into `dir` as `.opus` (single stream, no re-encode) or `.wav` (48 kHz 16-bit stereo).
 pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportFormat, dir: &Path) -> Result<ExportResult> {
+    if format == ExportFormat::Wav {
+        // D85: before any folder or file exists and before any audio is read.
+        ensure_wav_fits(outbox, recording_id)?;
+    }
     fs::create_dir_all(dir)?;
     let info = outbox.get_recording(recording_id)?.ok_or_else(|| PipelineError::NotFound(format!("recording {recording_id}")))?;
     let stem = sanitize_file_stem(&info.title, "recording");

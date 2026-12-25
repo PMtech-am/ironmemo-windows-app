@@ -8,7 +8,7 @@
 //! blocking workers, tray and hotkey handlers dispatch to a worker first.
 
 use audio_pipeline::ipc::{AppEvent, IpcError, View, EVENT_APP};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Url, WebviewWindow, WebviewWindowBuilder};
 
 use crate::error::{internal, runtime};
 use crate::state::AppState;
@@ -26,6 +26,50 @@ const EDGE_MARGIN: i32 = 12;
 /// switches, so the indicator uses this constant too. Measured by `tests-e2e/measure-network.ps1` (docs/07).
 pub const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
      --disable-background-networking --disable-component-update --disable-domain-reliability --no-pings";
+
+/// Navigation guard of every window (S11 / D100): a window may show only the app's own pages, so a script can never
+/// turn the frameless, trusted window into a remote page without an address bar. Allowed: the app origin
+/// (`http://tauri.localhost` as Tauri serves it on Windows, `https://tauri.localhost` with the HTTPS scheme,
+/// `tauri://localhost` elsewhere) and, in development builds only, the dev server origin (`dev_url`).
+pub fn navigation_allowed(url: &Url, dev_url: Option<&Url>) -> bool {
+    let plain = url.username().is_empty() && url.password().is_none() && url.port().is_none();
+    let app_origin = match url.scheme() {
+        "http" | "https" => plain && url.host_str() == Some("tauri.localhost"),
+        "tauri" => plain && url.host_str() == Some("localhost"),
+        _ => false,
+    };
+    app_origin || dev_url.is_some_and(|dev| dev.origin() == url.origin() && url.username().is_empty() && url.password().is_none())
+}
+
+/// The dev server URL (`build.devUrl`), only in development builds (`cfg(dev)`: the `tauri` crate built without
+/// `custom-protocol`).
+pub fn dev_url(app: &AppHandle) -> Option<Url> {
+    #[cfg(dev)]
+    {
+        app.config().build.dev_url.clone()
+    }
+    #[cfg(not(dev))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// The [`navigation_allowed`] handler for a window builder; a refused navigation is logged without its path or query.
+pub fn navigation_guard(app: &AppHandle) -> impl Fn(&Url) -> bool + Send + 'static {
+    let dev = dev_url(app);
+    move |url: &Url| {
+        let allowed = navigation_allowed(url, dev.as_ref());
+        if !allowed {
+            tracing::warn!(
+                scheme = url.scheme(),
+                host = url.host_str().unwrap_or(""),
+                "a window tried to leave the app; navigation refused"
+            );
+        }
+        allowed
+    }
+}
 
 /// Show (or create) the main window, optionally on a given screen.
 pub fn show(app: &AppHandle, state: &AppState, view: Option<View>) -> Result<(), IpcError> {
@@ -57,6 +101,7 @@ pub fn show(app: &AppHandle, state: &AppState, view: Option<View>) -> Result<(),
         .map_err(|e| runtime("the main window could not be prepared", &e))?
         .additional_browser_args(WEBVIEW2_BROWSER_ARGS)
         .initialization_script(format!("window.__IRONMEMO_INITIAL_VIEW__ = {view_json};"))
+        .on_navigation(navigation_guard(app))
         .build()
         .map_err(|e| runtime("the main window could not be created", &e))?;
     fit_to_work_area(app, &window);
@@ -117,7 +162,39 @@ fn place_bottom_right(app: &AppHandle, window: &WebviewWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_inner_height, WEBVIEW2_BROWSER_ARGS};
+    use super::{fitted_inner_height, navigation_allowed, Url, WEBVIEW2_BROWSER_ARGS};
+
+    #[test]
+    fn windows_may_only_show_the_app_pages() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        for app in
+            ["http://tauri.localhost/", "http://tauri.localhost/index.html", "https://tauri.localhost/indicator.html", "tauri://localhost/"]
+        {
+            assert!(navigation_allowed(&url(app), None), "{app}");
+        }
+        for away in [
+            "https://phish.example/login",
+            "http://tauri.localhost.evil.example/",
+            "http://evil.tauri.localhost/",
+            "http://tauri.localhost:8080/",
+            "http://user@tauri.localhost/",
+            "http://localhost:5173/",
+            "http://127.0.0.1/",
+            "file:///C:/Users/Jane/x.html",
+            "data:text/html,hi",
+            "javascript:alert(1)",
+            "about:blank",
+            "tauri://evil/",
+        ] {
+            assert!(!navigation_allowed(&url(away), None), "{away}");
+        }
+        // The dev server only when a development build passes its URL.
+        let dev = url("http://localhost:5173");
+        assert!(navigation_allowed(&url("http://localhost:5173/index.html"), Some(&dev)));
+        assert!(!navigation_allowed(&url("http://localhost:5174/"), Some(&dev)));
+        assert!(!navigation_allowed(&url("https://localhost:5173/"), Some(&dev)));
+        assert!(!navigation_allowed(&url("https://phish.example/"), Some(&dev)));
+    }
 
     #[test]
     fn the_window_is_shortened_only_when_the_screen_is_too_small() {

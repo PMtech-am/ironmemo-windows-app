@@ -1,6 +1,7 @@
 //! Tray icons drawn in code: 32x32 RGBA, 4x4 supersampled, one design per tray state (docs/05 section 2):
-//! slate microphone (idle), red dot with a soft 1.2 s pulse (recording), amber pause bars, blue arrow with a
-//! progress ring (uploading), grey crossed-out cloud with the queue count (offline), red warning triangle.
+//! the app icon without its red recording dot (idle, D82), red dot with a soft 1.2 s pulse (recording), amber pause
+//! bars, blue arrow with a progress ring (uploading), grey crossed-out cloud with the queue count (offline), red
+//! warning triangle.
 
 use audio_pipeline::ipc::TrayState;
 
@@ -13,7 +14,6 @@ pub const PULSE_FRAMES: usize = 8;
 /// Frame interval: 8 frames per 1.2 s, below the 15 fps cap of docs/05 section 8.
 pub const PULSE_FRAME_MS: u64 = 150;
 
-const SLATE: [u8; 3] = [0x5b, 0x6b, 0x82];
 const REC: [u8; 3] = [0xdc, 0x26, 0x26];
 const REC_PULSE: [u8; 3] = [0xfb, 0x2c, 0x36];
 const AMBER: [u8; 3] = [0xf5, 0x9e, 0x0b];
@@ -174,11 +174,15 @@ fn glyph(index: usize, ox: f32, oy: f32, cell: f32) -> impl Fn(f32, f32) -> bool
     }
 }
 
-fn microphone(canvas: &mut Canvas) {
-    canvas.fill(SLATE, 1.0, rounded_rect(11.5, 3.5, 20.5, 19.0, 4.5));
-    canvas.fill(SLATE, 1.0, ring_arc(16.0, 13.5, 7.2, 9.4, 0.0, 180.0));
-    canvas.fill(SLATE, 1.0, rounded_rect(14.9, 22.0, 17.1, 26.5, 0.5));
-    canvas.fill(SLATE, 1.0, rounded_rect(10.0, 25.5, 22.0, 28.3, 1.3));
+/// Idle: the app icon (`icons/icon.png`: blue rounded square, white microphone) without its red recording dot, so
+/// the tray shows which app it is and a bare microphone glyph is not mistaken for the Windows "microphone in use"
+/// indicator (D82).
+fn app_icon(canvas: &mut Canvas) {
+    canvas.fill(BLUE, 1.0, rounded_rect(1.0, 1.0, 31.0, 31.0, 7.0));
+    canvas.fill(WHITE, 1.0, rounded_rect(12.6, 5.5, 19.4, 17.5, 3.4));
+    canvas.fill(WHITE, 1.0, ring_arc(16.0, 12.8, 6.0, 7.8, 0.0, 180.0));
+    canvas.fill(WHITE, 1.0, rounded_rect(15.1, 20.2, 16.9, 24.0, 0.4));
+    canvas.fill(WHITE, 1.0, rounded_rect(11.0, 23.6, 21.0, 25.8, 1.1));
 }
 
 fn recording_dot(canvas: &mut Canvas, frame: Option<usize>) {
@@ -236,7 +240,7 @@ fn warning_triangle(canvas: &mut Canvas) {
 pub fn render(view: &TrayView, pulse_frame: Option<usize>) -> Vec<u8> {
     let mut canvas = Canvas::new(ICON_SIZE as usize);
     match view.state {
-        TrayState::Idle => microphone(&mut canvas),
+        TrayState::Idle => app_icon(&mut canvas),
         TrayState::Recording => recording_dot(&mut canvas, pulse_frame),
         TrayState::Paused => pause_bars(&mut canvas),
         TrayState::Uploading => upload_arrow(&mut canvas, view.upload_percent.unwrap_or(0)),
@@ -286,6 +290,22 @@ mod tests {
         let center = render(&view(TrayState::Recording), None);
         let p = (16 * ICON_SIZE as usize + 16) * 4;
         assert_eq!(&center[p..p + 4], &[0xdc, 0x26, 0x26, 0xff], "the recording dot is --rec red");
+    }
+
+    #[test]
+    fn the_idle_icon_is_the_app_icon_without_the_recording_dot() {
+        let icon = render(&view(TrayState::Idle), None);
+        let px = |x: usize, y: usize| {
+            let p = (y * ICON_SIZE as usize + x) * 4;
+            [icon[p], icon[p + 1], icon[p + 2], icon[p + 3]]
+        };
+        assert_eq!(px(4, 28), [BLUE[0], BLUE[1], BLUE[2], 0xff], "blue square of the app icon");
+        assert_eq!(px(26, 6), [BLUE[0], BLUE[1], BLUE[2], 0xff], "no red dot in the top-right corner");
+        assert_eq!(px(16, 10), [0xff, 0xff, 0xff, 0xff], "white microphone capsule");
+        assert_eq!(px(16, 24), [0xff, 0xff, 0xff, 0xff], "white microphone base");
+        let reddish = icon.chunks(4).filter(|p| p[3] > 0 && p[0] > 0xa0 && p[1] < 0x60 && p[2] < 0x60).count();
+        assert_eq!(reddish, 0, "the idle icon must not look like a recording");
+        assert_eq!(alpha_at(&icon, 0, 0), 0, "rounded corner stays transparent");
     }
 
     #[test]

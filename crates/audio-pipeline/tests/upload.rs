@@ -15,12 +15,14 @@ use audio_pipeline::impls::ironmemo::{fingerprint_v1, IronMemoBackend, FINGERPRI
 use audio_pipeline::impls::opus::LibopusEncoder;
 use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::impls::segment::SegmentWriter;
-use audio_pipeline::impls::uploader::{AccountGeneration, Uploader, UploaderHandle, ACCOUNT_CHANGED_MESSAGE};
+use audio_pipeline::impls::uploader::{
+    attempt_aborted, AccountGeneration, UploadJournal, Uploader, UploaderHandle, ACCOUNT_CHANGED_MESSAGE, NO_COMPLETE_AUDIO_MESSAGE,
+};
 use audio_pipeline::impls::util::{sha256_file, sha256_hex, unix_ms};
 use audio_pipeline::ipc::UploadProgress;
 use audio_pipeline::{
     AccountApi, AppEvent, CompletedPart, NewRecording, OpusEncoder, Outbox, PipelineError, RecordingPatch, RecordingState, Result,
-    SegmentMeta, SourceKind, TokenProvider, UploadBackend, UploadOutcome, UploadRequest, UploadResume,
+    SegmentMeta, SourceKind, TokenProvider, UploadBackend, UploadOutcome, UploadRequest, UploadResume, WarningCode,
 };
 use common::*;
 use serde_json::{json, Value};
@@ -606,10 +608,14 @@ fn ironmemo_backend_resumes_and_maps_transient_failures() {
     let auth: Vec<Option<String>> = server.requests().iter().map(|r| r.header("authorization").map(str::to_string)).collect();
     assert_eq!(auth[0].as_deref(), Some("Bearer stale"));
     assert_eq!(auth[1].as_deref(), Some("Bearer fresh"));
-    // A 401 that a refresh cannot fix, and a signed-out user, need sign-in (no request at all when signed out).
+    // A 401 that a refreshed credential cannot fix either, and a signed-out user, need sign-in (no request at all when
+    // signed out). The same credential handed out again is a retry instead (D88, its own test below).
     let server = MockServer::start(|_req, _base| json_answer(401, json!({})));
-    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("same")])).expect("backend");
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("old"), Some("new")])).expect("backend");
     assert!(matches!(backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}), Err(PipelineError::AuthRequired)));
+    let auth: Vec<Option<String>> = server.requests().iter().map(|r| r.header("authorization").map(str::to_string)).collect();
+    assert_eq!(auth, vec![Some("Bearer old".to_string()), Some("Bearer new".to_string())]);
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("first"), Some("second")])).expect("backend");
     assert!(matches!(backend.entitlement(), Err(PipelineError::AuthRequired)));
     let signed_out = IronMemoBackend::new(&server.base, Credentials::new(&[None])).expect("backend");
     let before = server.requests().len();
@@ -1673,4 +1679,431 @@ fn a_retry_under_another_sign_in_forgets_the_earlier_server_recording() {
     let job = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
     assert_eq!(job.resume, UploadResume::default(), "the recording of the earlier sign-in is forgotten (D70)");
     handle.shutdown();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Review round WP1a (D87-D95)
+// ------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_refused_credential_handed_out_again_is_retried_not_signed_out() {
+    // D88: the provider keeps a credential until it expires, so one the server revoked early comes back unchanged.
+    // That is a retry after it renews, not a sign-in request (the queue would park); it is not sent twice either.
+    let dir = temp_dir("ironmemo-same-token");
+    let (file, data) = copy_file(dir.path(), 4_096);
+    let server = MockServer::start(|_req, _base| json_answer(401, json!({ "code": "error.401.unauthorized" })));
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("same")])).expect("backend");
+    match backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}).expect("an outcome, not a sign-out") {
+        UploadOutcome::RetryLater { reason, resume, .. } => {
+            assert!(reason.contains("rejected the access token"), "reason: {reason}");
+            assert_eq!(resume, UploadResume::default());
+        }
+        other => panic!("expected a retry, got {other:?}"),
+    }
+    assert_eq!(server.routes(), vec![route("GET", WORKSPACES)], "the refused credential is not sent a second time");
+    match backend.entitlement() {
+        Err(PipelineError::Network(reason)) => assert!(reason.contains("rejected the access token"), "{reason}"),
+        other => panic!("expected a transient error, got {other:?}"),
+    }
+}
+
+#[test]
+fn redirects_are_refused_never_followed() {
+    // D93: a redirect could take the file, or a request, to an address nobody checked. The catch-all answers 200, so a
+    // followed redirect would look like a stored file and a finished upload.
+    let dir = temp_dir("ironmemo-redirect");
+    let (file, data) = copy_file(dir.path(), 4_096);
+    let server = MockServer::start(|req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(base),
+        ("PUT", STORAGE) => empty_answer(302, &[("Location", format!("{base}/elsewhere").as_str())]),
+        _ => json_answer(200, json!({ "status": "uploaded" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}).expect("outcome") {
+        UploadOutcome::Rejected { code, message } => {
+            assert_eq!(code, "client.storage_redirect_refused");
+            assert!(message.contains("redirect (HTTP 302)"), "{message}");
+        }
+        other => panic!("a redirected PUT is never a stored file: {other:?}"),
+    }
+    assert_eq!(
+        server.routes(),
+        vec![route("GET", WORKSPACES), route("POST", CREATE), route("POST", SESSION), route("PUT", STORAGE)],
+        "the redirect target is never asked and finalize never sent"
+    );
+
+    // An API request answered with a redirect: refused, the target never asked, no credential sent anywhere else.
+    let server = MockServer::start(|req, base| match req.path() {
+        WORKSPACES => empty_answer(302, &[("Location", format!("{base}/elsewhere").as_str())]),
+        "/elsewhere" => workspaces_answer(),
+        CREATE => json_answer(201, json!({ "id": "rec-42" })),
+        SESSION => session_answer(base),
+        _ => json_answer(200, json!({ "status": "uploaded" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.upload(&request_for(&file, &data, UploadResume::default()), &|_, _| {}).expect("outcome") {
+        UploadOutcome::Rejected { code, message } => {
+            assert_eq!(code, "client.redirect_refused");
+            assert!(message.contains("redirect (HTTP 302)"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(server.routes(), vec![route("GET", WORKSPACES)]);
+
+    // The account queries: an error, never the redirect target's answer.
+    let server = MockServer::start(|req, base| match req.path() {
+        "/elsewhere" => json_answer(200, json!({ "full_length_allowed": true, "can_record": true, "email": "x@example.test" })),
+        _ => empty_answer(307, &[("Location", format!("{base}/elsewhere").as_str())]),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    match backend.entitlement() {
+        Err(PipelineError::Network(reason)) => assert!(reason.contains("redirect (HTTP 307)"), "{reason}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    match backend.profile() {
+        Err(PipelineError::Network(reason)) => assert!(reason.contains("redirect (HTTP 307)"), "{reason}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert_eq!(server.routes().len(), 2, "only the two queries themselves: {:?}", server.routes());
+}
+
+fn bare_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {
+    outbox
+        .create_recording(&NewRecording {
+            id: id.to_string(),
+            created_at_ms: unix_ms(),
+            title: format!("Call {id}"),
+            source_label: "Synthetic App".into(),
+            source_kind: SourceKind::ProcessTree,
+            dir: root.join(id),
+            consent_confirmed: true,
+            notice_copied: false,
+        })
+        .expect("create");
+}
+
+fn recording_state(outbox: &SqliteOutbox, id: &str) -> Option<(RecordingState, Option<String>)> {
+    outbox.get_recording(id).ok().flatten().map(|r| (r.state, r.last_error))
+}
+
+#[test]
+fn uploads_without_complete_audio_fail_at_once() {
+    // D87: a saved recording without any segment, and one whose only segment was never sealed. Retrying cannot change
+    // either (a crashed recording is repaired at the next start), so both wait for the user instead of being retried
+    // for ever.
+    let dir = temp_dir("uploader-no-audio");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    for id in ["empty", "open"] {
+        bare_recording(&mut outbox, &root, id);
+    }
+    outbox
+        .add_segment(&SegmentMeta {
+            recording_id: "open".into(),
+            index: 0,
+            path: root.join("open").join("seg-00000.opus"),
+            start_sample: 0,
+            duration_samples: 0,
+            mic_sample_rate: 48_000,
+            remote_sample_rate: 48_000,
+            output_sample_rate: 48_000,
+            channels: 2,
+            bytes: 0,
+            sha256_hex: None,
+            sealed: false,
+        })
+        .expect("segment");
+    for id in ["empty", "open"] {
+        outbox
+            .update_recording(id, &RecordingPatch { state: Some(RecordingState::SavedLocal), ..RecordingPatch::default() })
+            .expect("saved");
+        outbox.enqueue_upload(id, "ironmemo").expect("enqueue");
+    }
+    let picky = Arc::new(Picky {
+        inner: LocalExportBackend::new(dir.path().join("exported")),
+        allow: AtomicBool::new(true),
+        calls: Mutex::new(Vec::new()),
+    });
+    let handle = Uploader::spawn(
+        Box::new(SqliteOutbox::open(&db).expect("open")),
+        vec![picky.clone() as Arc<dyn UploadBackend>],
+        Arc::new(Collector::default()),
+    );
+    let failed = wait_until(Duration::from_secs(5), || {
+        ["empty", "open"].iter().all(|id| recording_state(&outbox, id).is_some_and(|s| s.0 == RecordingState::Failed))
+    });
+    assert!(failed, "states: {:?}", ["empty", "open"].map(|id| recording_state(&outbox, id)));
+    handle.shutdown();
+    for id in ["empty", "open"] {
+        assert_eq!(recording_state(&outbox, id).and_then(|s| s.1).as_deref(), Some(NO_COMPLETE_AUDIO_MESSAGE), "{id}");
+    }
+    assert!(picky.calls.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "nothing went to the backend");
+    assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked, not retried");
+}
+
+#[test]
+fn start_up_brings_recording_states_in_line_with_the_journal() {
+    // D89: what a crash between the journal write and the state write leaves behind.
+    let dir = temp_dir("uploader-reconcile");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    for id in ["lost-job", "sent-before", "parked", "running", "waiting"] {
+        make_recording(&mut outbox, &root, id);
+    }
+    let set = |o: &mut SqliteOutbox, id: &str, state: RecordingState, remote: Option<&str>| {
+        let patch = RecordingPatch { state: Some(state), remote_id: remote.map(str::to_string), ..RecordingPatch::default() };
+        o.update_recording(id, &patch).expect("state");
+    };
+    // `queued` and `uploading` without a job (one of them uploaded before: the server recording is known).
+    set(&mut outbox, "lost-job", RecordingState::Queued, None);
+    set(&mut outbox, "sent-before", RecordingState::Uploading, Some("srv-7"));
+    // `queued` with a parked job: it waits for the user.
+    outbox.enqueue_upload("parked", "ironmemo").expect("enqueue");
+    let mut job = outbox.next_upload(i64::MAX).expect("queue").expect("job");
+    job.not_before_ms = i64::MAX;
+    job.last_error = Some(SIGNED_OUT_TEXT.into());
+    outbox.update_upload(&job).expect("park");
+    // `uploading` and `queued` with a job that waits (due in an hour, so the worker leaves it alone here).
+    for (id, state) in [("running", RecordingState::Uploading), ("waiting", RecordingState::Queued)] {
+        outbox.enqueue_upload(id, "ironmemo").expect("enqueue");
+        let mut job = outbox.next_upload(0).expect("queue").expect("due job");
+        assert_eq!(job.recording_id, id);
+        job.not_before_ms = unix_ms() + 3_600_000;
+        outbox.update_upload(&job).expect("later");
+        set(&mut outbox, id, state, None);
+    }
+    let events = Arc::new(Collector::default());
+    let handle = Uploader::spawn(Box::new(SqliteOutbox::open(&db).expect("open")), Vec::new(), events.clone());
+    let expected = [
+        ("lost-job", RecordingState::SavedLocal),
+        ("sent-before", RecordingState::Uploaded),
+        ("parked", RecordingState::Failed),
+        ("running", RecordingState::Queued),
+        ("waiting", RecordingState::Queued),
+    ];
+    let settled = wait_until(Duration::from_secs(10), || {
+        expected.iter().all(|(id, state)| recording_state(&outbox, id).is_some_and(|s| s.0 == *state))
+    });
+    assert!(settled, "states: {:?}", expected.map(|(id, _)| (id, recording_state(&outbox, id))));
+    assert!(wait_until(Duration::from_secs(5), || events.count(|e| matches!(e, AppEvent::RecordingsChanged)) >= 1));
+    assert!(
+        wait_until(Duration::from_secs(5), || !events.raised(WarningCode::UploadFailed).is_empty()),
+        "the parked upload needs the user"
+    );
+    handle.shutdown();
+    assert_eq!(recording_state(&outbox, "lost-job").and_then(|s| s.1), None);
+    assert_eq!(outbox.get_recording("sent-before").expect("get").expect("rec").remote_id.as_deref(), Some("srv-7"));
+    assert_eq!(recording_state(&outbox, "parked").and_then(|s| s.1).as_deref(), Some(SIGNED_OUT_TEXT));
+    // The journal itself is not touched: the parked job stays parked, the waiting ones wait.
+    let parked = outbox.upload_job("parked").expect("journal").expect("the parked job is kept");
+    assert_eq!((parked.not_before_ms, parked.last_error.as_deref()), (i64::MAX, Some(SIGNED_OUT_TEXT)));
+    for id in ["running", "waiting"] {
+        assert!(outbox.upload_job(id).expect("journal").is_some_and(|j| j.not_before_ms < i64::MAX), "{id}");
+    }
+    assert!(outbox.upload_job("lost-job").expect("journal").is_none());
+}
+
+/// Stays inside `upload` like a PUT that is still sending, until the uploader stops the attempt (or 5 s pass), then
+/// reports the retry a stopped backend reports, with the server state it made.
+struct Stalled {
+    entered: AtomicBool,
+}
+
+impl UploadBackend for Stalled {
+    fn id(&self) -> &'static str {
+        "ironmemo"
+    }
+
+    fn upload(&self, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> Result<UploadOutcome> {
+        progress(request.file_size / 3, request.file_size);
+        self.entered.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !attempt_aborted() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(UploadOutcome::RetryLater {
+            after_ms: 0,
+            reason: "The upload was interrupted.".into(),
+            resume: UploadResume { remote_recording_id: Some("srv-77".into()), upload_id: Some("up-9".into()), completed_parts: vec![] },
+        })
+    }
+}
+
+#[test]
+fn shutdown_stops_the_upload_in_flight_and_keeps_its_resume_state() {
+    // D90: the app quits while a file is on its way; it does not wait for the upload to end.
+    let dir = temp_dir("uploader-shutdown");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    let stalled = Arc::new(Stalled { entered: AtomicBool::new(false) });
+    let events = Arc::new(Collector::default());
+    let handle =
+        Uploader::spawn(Box::new(SqliteOutbox::open(&db).expect("open")), vec![stalled.clone() as Arc<dyn UploadBackend>], events.clone());
+    assert!(wait_until(Duration::from_secs(30), || stalled.entered.load(Ordering::SeqCst)), "the upload started");
+    let started = Instant::now();
+    handle.shutdown();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "shutdown waited {took:?} for the upload in flight");
+    assert_eq!(recording_state(&outbox, "meeting").map(|s| s.0), Some(RecordingState::Queued));
+    let job = outbox.next_upload(i64::MAX - 1).expect("queue").expect("the job waits for the next start");
+    assert_eq!(job.attempts, 0, "a stopped attempt does not count");
+    assert_eq!(job.resume.remote_recording_id.as_deref(), Some("srv-77"), "the server recording is kept");
+    assert_eq!(job.resume.upload_id.as_deref(), Some("up-9"));
+    let last = progress_events(&events).into_iter().rfind(|p| p.recording_id == "meeting").expect("events");
+    assert_eq!(last.state, RecordingState::Queued, "the uploading progress is ended");
+}
+
+#[test]
+fn a_cancel_during_the_upload_never_finalizes_and_ends_the_progress() {
+    // D90: the shell cancels, then deletes the recording, while the file is at storage. Nothing more is sent (no
+    // finalize, so no server recording is processed for a deleted file), and the last progress event for the id is not
+    // `uploading` any more, although the recording row is already gone.
+    let dir = temp_dir("uploader-cancel-flight");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "doomed");
+    let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (entered_in, release_in) = (Arc::clone(&entered), Arc::clone(&release));
+    let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(base),
+        ("PUT", STORAGE) => {
+            entered_in.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !release_in.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            empty_answer(200, &[("ETag", "\"etag-1\"")])
+        }
+        _ => json_answer(200, json!({ "status": "uploaded" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let events = Arc::new(Collector::default());
+    let handle = Uploader::spawn(
+        Box::new(SqliteOutbox::open(&db).expect("open")),
+        vec![Arc::new(backend) as Arc<dyn UploadBackend>],
+        events.clone(),
+    );
+    outbox.enqueue_upload("doomed", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || entered.load(Ordering::SeqCst)), "the file reached storage");
+    handle.cancel("doomed");
+    outbox.delete_recording("doomed").expect("delete");
+    release.store(true, Ordering::SeqCst);
+    let cancelled =
+        || progress_events(&events).iter().any(|p| p.recording_id == "doomed" && p.message.as_deref() == Some("Upload cancelled."));
+    assert!(wait_until(Duration::from_secs(20), cancelled), "events: {:?}", progress_events(&events));
+    handle.shutdown();
+    let routes = server.routes();
+    assert!(routes.iter().any(|r| *r == route("PUT", STORAGE)), "{routes:?}");
+    assert!(!routes.iter().any(|(_, path)| path.ends_with("/finalize")), "finalize is never sent after the cancel: {routes:?}");
+    let last = progress_events(&events).into_iter().rfind(|p| p.recording_id == "doomed").expect("events");
+    assert_eq!((last.state, last.message.as_deref()), (RecordingState::SavedLocal, Some("Upload cancelled.")));
+    assert!(outbox.next_upload(i64::MAX).expect("queue").is_none(), "no job is left");
+}
+
+/// Fails with a network error while `failures` is above zero, then uploads through the local exporter.
+struct NoNetwork {
+    inner: LocalExportBackend,
+    failures: AtomicU64,
+}
+
+impl UploadBackend for NoNetwork {
+    fn id(&self) -> &'static str {
+        "ironmemo"
+    }
+
+    fn upload(&self, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> Result<UploadOutcome> {
+        if self.failures.load(Ordering::SeqCst) > 0 {
+            self.failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(PipelineError::Network("connection failed".into()));
+        }
+        self.inner.upload(request, progress)
+    }
+}
+
+fn warnings_of(events: &Collector, code: WarningCode) -> Vec<bool> {
+    events
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::Warning(w) if w.code == code => Some(w.active),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn offline_is_raised_while_the_server_cannot_be_reached_and_cleared_once_it_answers() {
+    // D91: two attempts without a network, then the upload goes through.
+    let dir = temp_dir("uploader-offline");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "call");
+    let backend = Arc::new(NoNetwork { inner: LocalExportBackend::new(dir.path().join("exported")), failures: AtomicU64::new(2) });
+    let events = Arc::new(Collector::default());
+    let handle = Uploader::spawn(Box::new(SqliteOutbox::open(&db).expect("open")), vec![backend as Arc<dyn UploadBackend>], events.clone());
+    outbox.enqueue_upload("call", "ironmemo").expect("enqueue");
+    handle.kick();
+    let uploaded =
+        wait_until(Duration::from_secs(20), || recording_state(&outbox, "call").is_some_and(|s| s.0 == RecordingState::Uploaded));
+    assert!(uploaded, "state: {:?}", recording_state(&outbox, "call"));
+    let offline = || warnings_of(&events, WarningCode::Offline);
+    assert!(wait_until(Duration::from_secs(5), || offline().last() == Some(&false)), "{:?}", offline());
+    handle.shutdown();
+    assert_eq!(offline(), vec![true, true, false], "raised after each failed attempt, cleared after the upload");
+    // The tray marks the queue offline only when the raise follows the attempt's `uploading` event.
+    let order: Vec<String> = events
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::Warning(w) if w.code == WarningCode::Offline => Some(format!("offline:{}", w.active)),
+            AppEvent::UploadProgress(p) => Some(format!("{:?}", p.state)),
+            _ => None,
+        })
+        .collect();
+    let first_raise = order.iter().position(|e| e == "offline:true").expect("raised");
+    assert!(order[..first_raise].iter().any(|e| e == "Uploading") && order[..first_raise].iter().any(|e| e == "Queued"), "{order:?}");
+}
+
+#[test]
+fn upload_failed_is_raised_while_a_recording_waits_for_the_user() {
+    // D91: a refused upload raises it; Upload pressed again (after topping up) and the upload done clear it.
+    let dir = temp_dir("uploader-failed-warning");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "refused");
+    let picky = Arc::new(Picky {
+        inner: LocalExportBackend::new(dir.path().join("exported")),
+        allow: AtomicBool::new(false),
+        calls: Mutex::new(Vec::new()),
+    });
+    let events = Arc::new(Collector::default());
+    let handle =
+        Uploader::spawn(Box::new(SqliteOutbox::open(&db).expect("open")), vec![picky.clone() as Arc<dyn UploadBackend>], events.clone());
+    let failed = || warnings_of(&events, WarningCode::UploadFailed);
+    outbox.enqueue_upload("refused", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(10), || failed() == vec![true]), "{:?}", failed());
+    assert_eq!(recording_state(&outbox, "refused").map(|s| s.0), Some(RecordingState::Failed));
+    picky.allow.store(true, Ordering::SeqCst);
+    outbox.enqueue_upload("refused", "ironmemo").expect("retry");
+    handle.kick();
+    let uploaded =
+        wait_until(Duration::from_secs(10), || recording_state(&outbox, "refused").is_some_and(|s| s.0 == RecordingState::Uploaded));
+    assert!(uploaded, "state: {:?}", recording_state(&outbox, "refused"));
+    assert!(wait_until(Duration::from_secs(5), || failed() == vec![true, false]), "{:?}", failed());
+    handle.shutdown();
+    assert_eq!(failed(), vec![true, false], "raised once, cleared once");
 }

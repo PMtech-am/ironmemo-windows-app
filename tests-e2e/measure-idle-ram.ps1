@@ -13,8 +13,15 @@
 # listener, event-loop target) that carry WS_VISIBLE at 14x14 px and must never get WM_CLOSE. tray=present means
 # the tray icon's window still exists when the numbers are taken.
 #
+# The main window is a WebView2 window. Creating one took 6-8 s on this PC as a rule and up to 33 s now and then, the
+# same for the build before the review round (2026-12-25, 24 opens and reopens of both builds; decision D124): when it
+# is not up at the end of the warm-up, the script waits up to -WindowWaitSeconds more before it measures or presses the
+# close button, and it gives the reopened window the same time. A window that never comes still fails the run
+# (window=hidden in mode window, an error in mode closed, reopen=failed).
+#
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests-e2e/measure-idle-ram.ps1 -Exe <path>
-#          [-TrayOnly | -CloseWindow] [-WarmupSeconds 30] [-SettleSeconds 15] [-DataDir <dir>] [-MainTitle <title>]
+#          [-TrayOnly | -CloseWindow] [-WarmupSeconds 30] [-SettleSeconds 15] [-WindowWaitSeconds 60]
+#          [-DataDir <dir>] [-MainTitle <title>]
 # Prints:  IDLE WS MEASURED mode=<m> own=<MB> MB tree=<MB> MB private_own=<MB> MB private_tree=<MB> MB processes=<n>
 #          job=<n> tray=<present|missing> [reopen=<ok|failed>, mode closed only] window=<visible|hidden>
 #          engine=<ready|unavailable|unknown>
@@ -26,6 +33,7 @@ param(
     [switch]$CloseWindow,
     [int]$WarmupSeconds = 30,
     [int]$SettleSeconds = 15,
+    [int]$WindowWaitSeconds = 60,
     [string]$DataDir = 'D:\CLAUDE PROJECT\Temp\ironmemo-win\e2e-idle-data',
     [string]$MainTitle = 'IronMemo Recorder'
 )
@@ -33,6 +41,19 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'app-under-test.ps1')
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+function Wait-MainWindow {
+    # Seconds until the main window (-MainTitle) of the app under test is visible: about 0 when it is visible now,
+    # -1 when it is not visible within -Seconds or the app has exited.
+    param([Parameter(Mandatory = $true)]$Job, [Parameter(Mandatory = $true)][int]$Seconds)
+    $start = Get-Date
+    while ($true) {
+        if ($Job.HasExited) { return -1 }
+        if ([IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$Job.Id, $MainTitle) -gt 0) { return ((Get-Date) - $start).TotalSeconds }
+        if (((Get-Date) - $start).TotalSeconds -ge $Seconds) { return -1 }
+        Start-Sleep -Milliseconds 250
+    }
+}
 $marker = '.ironmemo-test-data'
 if ($TrayOnly -and $CloseWindow) { throw '-TrayOnly and -CloseWindow exclude each other' }
 $mode = if ($TrayOnly) { 'tray' } elseif ($CloseWindow) { 'closed' } else { 'window' }
@@ -55,6 +76,11 @@ $measured = $null
 try {
     Start-Sleep -Seconds $WarmupSeconds
     if ($job.HasExited) { throw "app exited during warm-up with code $($job.ExitCode)" }
+    if (-not $TrayOnly) {
+        $late = Wait-MainWindow -Job $job -Seconds $WindowWaitSeconds
+        if ($late -lt 0) { Write-Output "  main window: not visible $WindowWaitSeconds s after the warm-up" }
+        elseif ($late -ge 0.5) { Write-Output ([string]::Format($inv, "  main window: up {0:0.0} s after the warm-up", $late)) }
+    }
     if ($CloseWindow) {
         $before = [IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$job.Id, $MainTitle)
         $posted = [IronMemoInstallTests.WindowTools]::CloseVisibleTitled([uint32]$job.Id, $MainTitle)
@@ -95,14 +121,10 @@ try {
         $handedOver = $second.WaitForExit(15000)
         $secondCode = if ($handedOver) { $second.ExitCode } else { 'running' }
         $secondNote = Stop-AppJob $second
-        $back = $false
-        $deadline = (Get-Date).AddSeconds(15)
-        while ((Get-Date) -lt $deadline) {
-            if ([IronMemoInstallTests.WindowTools]::CountVisibleTitled([uint32]$job.Id, $MainTitle) -gt 0) { $back = $true; break }
-            Start-Sleep -Milliseconds 250
-        }
-        if ($job.HasExited) { $back = $false }
-        Write-Output "  reopen: second launch exited=$handedOver (code $secondCode; $secondNote); main window back=$back"
+        $backAfter = Wait-MainWindow -Job $job -Seconds $WindowWaitSeconds
+        $back = $backAfter -ge 0 -and -not $job.HasExited
+        $backNote = if ($back) { [string]::Format($inv, " after {0:0.0} s", $backAfter) } else { " within $WindowWaitSeconds s" }
+        Write-Output "  reopen: second launch exited=$handedOver (code $secondCode; $secondNote); main window back=$back$backNote"
         $reopen = if ($handedOver -and $back) { ' reopen=ok' } else { ' reopen=failed' }
     }
     $measured = [string]::Format($inv, "IDLE WS MEASURED mode={0} own={1:0.0} MB tree={2:0.0} MB private_own={3:0.0} MB private_tree={4:0.0} MB processes={5} job={6} tray={7}{8} window={9}",

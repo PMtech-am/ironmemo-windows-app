@@ -4,10 +4,15 @@
 //! default root store would panic (docs/04 section 10.3). [`token_agent`] therefore always selects
 //! `TlsProvider::NativeTls` (Windows schannel) with `RootCerts::PlatformVerifier` (the Windows trust store,
 //! which also covers corporate TLS inspection).
+//!
+//! Redirects are never followed (S6 / D93): the token endpoint has no reason to send one, and following it would
+//! repeat the request somewhere else. A 3xx answer is returned as it is and reported as an error.
 
 use std::time::Duration;
 
 use serde_json::Value;
+use ureq::config::{ConfigBuilder, RedirectAuthHeaders};
+use ureq::typestate::AgentScope;
 
 use super::{AuthError, REDIRECT_URI};
 use crate::logging::redact;
@@ -35,18 +40,23 @@ pub trait TokenEndpoint: Send + Sync {
     fn refresh(&self, refresh_token: &str) -> Result<TokenGrant, AuthError>;
 }
 
-/// The HTTP agent for the token endpoint (the mandatory TLS setup, kept verbatim, hence the binding).
-#[allow(clippy::let_and_return)]
+/// The HTTP agent for the token endpoint.
 pub fn token_agent() -> ureq::Agent {
+    token_agent_config().build().into()
+}
+
+/// The configuration of [`token_agent`] (the mandatory TLS setup, kept verbatim). `max_redirects(0)` returns a 3xx
+/// answer as it is instead of following it, and `redirect_auth_headers` is pinned to `Never` so that a library update
+/// cannot start forwarding credentials. The tests build their loopback agent from it too.
+fn token_agent_config() -> ConfigBuilder<AgentScope> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .http_status_as_error(false)
+        .max_redirects(0)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .user_agent(concat!("IronMemoRecorder/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-    agent
 }
 
 /// Token endpoint over ureq.
@@ -102,6 +112,11 @@ pub fn interpret_response(status: u16, body: Option<Value>) -> Result<TokenGrant
         let body = body.ok_or_else(|| AuthError::Protocol(format!("HTTP {status} without a JSON body")))?;
         return parse_grant(&body);
     }
+    if (300..400).contains(&status) {
+        return Err(AuthError::Protocol(format!(
+            "the token endpoint answered with a redirect (HTTP {status}); redirects are not followed"
+        )));
+    }
     let error_code = body
         .as_ref()
         .and_then(|b| b.get("error"))
@@ -148,6 +163,11 @@ mod tests {
 
     /// One-shot HTTP server on 127.0.0.1: answers `status` + `body` and returns the request it received.
     fn serve_once(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        serve_once_with(status, String::new(), body)
+    }
+
+    /// [`serve_once`] with extra header lines (each ending in CRLF) in the answer.
+    fn serve_once_with(status: &'static str, headers: String, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
@@ -170,7 +190,7 @@ mod tests {
             reader.read_exact(&mut body_in).unwrap();
             let mut stream = stream;
             let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(reply.as_bytes()).unwrap();
@@ -179,15 +199,9 @@ mod tests {
         (url, handle)
     }
 
+    /// The production configuration without proxy discovery and with a shorter time limit.
     fn loopback_agent() -> ureq::Agent {
-        use ureq::tls::TlsConfig;
-        ureq::Agent::config_builder()
-            .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(10)))
-            .proxy(None)
-            .build()
-            .into()
+        token_agent_config().timeout_global(Some(Duration::from_secs(10))).proxy(None).build().into()
     }
 
     #[test]
@@ -197,6 +211,33 @@ mod tests {
         assert_eq!(tls.provider(), TlsProvider::NativeTls);
         assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
         assert!(!agent.config().http_status_as_error());
+        assert_eq!(agent.config().max_redirects(), 0, "redirects are never followed");
+        assert_eq!(agent.config().redirect_auth_headers(), RedirectAuthHeaders::Never);
+    }
+
+    #[test]
+    fn a_redirect_is_an_error_and_its_target_is_never_asked() {
+        // A second listener stands for wherever `Location` points: it must never see a connection.
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/oauth/token", target.local_addr().unwrap());
+        let (url, server) = serve_once_with("302 Found", format!("Location: {location}\r\n"), "");
+        let endpoint = UreqTokenEndpoint::with_agent(loopback_agent(), &url, "desktop-client");
+        match endpoint.refresh("old-refresh") {
+            Err(AuthError::Protocol(message)) => assert!(message.contains("redirect (HTTP 302)"), "{message}"),
+            Err(other) => panic!("expected a protocol error, got {other:?}"),
+            Ok(_) => panic!("a redirect must not produce a grant"),
+        }
+        assert!(server.join().unwrap().contains("grant_type=refresh_token"));
+        match target.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("the redirect target could not be checked: {err}"),
+            Ok(_) => panic!("the redirect target was contacted"),
+        }
+        for status in [301, 303, 307, 308] {
+            let err = interpret_response(status, Some(serde_json::json!({"error":"invalid_grant"}))).err();
+            assert!(matches!(err, Some(AuthError::Protocol(ref m)) if m.contains("redirect")), "HTTP {status}: {err:?}");
+        }
     }
 
     #[test]

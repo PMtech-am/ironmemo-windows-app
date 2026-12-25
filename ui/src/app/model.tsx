@@ -20,7 +20,10 @@ import type {
   WarningCode,
 } from '../contract/ipc';
 import { dictionary, I18nContext, resolveLang, type Dict, type Lang } from '../i18n';
+import { commandErrorText } from './displayRules';
+import { endOfRecordingNotice } from './endOfRecording';
 import { call, initialView, isEngineMissing, onAppEvent, toIpcError } from './ipc';
+import { mergeStatusWarnings } from './warnings';
 
 export type Tab = 'record' | 'history' | 'settings';
 
@@ -58,9 +61,6 @@ const WARNING_ORDER: WarningCode[] = [
   'uploadFailed',
   'processCaptureUnavailable',
 ];
-
-/** Warnings that outlive a recording. */
-const PERSISTENT_WARNINGS = new Set<WarningCode>(['offline', 'uploadFailed', 'processCaptureUnavailable']);
 
 export function isActive(phase: Phase): boolean {
   return phase !== 'idle';
@@ -150,6 +150,7 @@ export interface Model {
   applyStatus(status: RecorderStatus): void;
   setAccount(account: Account): void;
   setSaved(info: RecordingInfo | null): void;
+  /** Stop in this window returned `info`: the end is announced once, like an end from anywhere else. */
   recordingStopped(info: RecordingInfo): void;
   dismissWarning(warning: Warning): void;
   setConsent(value: boolean): void;
@@ -214,7 +215,7 @@ export function ModelProvider({ children }: { children: ReactNode }) {
   const errorText = useCallback((err: unknown) => {
     const e = toIpcError(err);
     if (isEngineMissing(e)) return tRef.current.engine.recordDisabled;
-    return tRef.current.errors[e.code] ?? e.message;
+    return commandErrorText(tRef.current, e);
   }, []);
 
   const fail = useCallback((err: unknown) => notify(errorText(err), 4000), [errorText, notify]);
@@ -334,19 +335,30 @@ export function ModelProvider({ children }: { children: ReactNode }) {
   const lastRecordingId = useRef<string | null>(null);
   const handledStop = useRef<string | null>(null);
 
-  const recordingStopped = useCallback(
-    (info: RecordingInfo) => {
-      handledStop.current = info.id;
-      if (info.durationMs < 5000) {
-        setSaved(null);
-        notify(tRef.current.saved.tooShort, 4000);
-      } else {
-        setSaved(info);
-      }
-      refreshRecordings();
+  /** Announce the end of recording `id` once, from the list read after the end (D103). */
+  const announceEnd = useCallback(
+    (id: string) => {
+      if (handledStop.current === id) return;
+      handledStop.current = id;
+      void call('list_recordings')
+        .then((list) => {
+          setRecordings(list);
+          setRecordingsError(null);
+          const notice = endOfRecordingNotice(list.find((r) => r.id === id));
+          if (notice.kind === 'tooShort') {
+            setSaved(null);
+            notify(tRef.current.saved.tooShort, 4000);
+          } else {
+            setSaved(notice.info);
+          }
+        })
+        .catch(() => undefined);
     },
-    [notify, refreshRecordings, setSaved],
+    [notify, setSaved],
   );
+
+  // The stop result is not used to decide: for a discarded recording it still describes a row that is gone (D103).
+  const recordingStopped = useCallback((info: RecordingInfo) => announceEnd(info.id), [announceEnd]);
 
   const applyStatus = useCallback(
     (next: RecorderStatus) => {
@@ -354,17 +366,7 @@ export function ModelProvider({ children }: { children: ReactNode }) {
       phaseRef.current = next.phase;
       setStatus(next);
       setStatusAt(performance.now());
-      setWarningMap((map) => {
-        const out = { ...map };
-        for (const w of next.warnings) {
-          if (w.active) out[w.code] = w;
-          else delete out[w.code];
-        }
-        if (!isActive(next.phase) && isActive(prev)) {
-          for (const code of Object.keys(out) as WarningCode[]) if (!PERSISTENT_WARNINGS.has(code)) delete out[code];
-        }
-        return out;
-      });
+      setWarningMap((map) => mergeStatusWarnings(map, prev, next));
       if (isActive(next.phase)) {
         if (next.recordingId) lastRecordingId.current = next.recordingId;
         if (!isActive(prev)) {
@@ -374,23 +376,14 @@ export function ModelProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (!isActive(prev)) return;
-      // A recording just ended (UI Stop, tray, hotkey, indicator, duration limit).
+      // A recording just ended (UI Stop, tray, hotkey, indicator, duration limit, an engine error).
       levelsStore.set(null);
       setConsent(false);
       setNoticeCopied(false);
       const id = lastRecordingId.current;
-      if (!id || handledStop.current === id) return;
-      handledStop.current = id;
-      void call('list_recordings')
-        .then((list) => {
-          setRecordings(list);
-          const info = list.find((r) => r.id === id);
-          if (info && info.durationMs >= 5000) setSaved(info);
-          else notify(tRef.current.saved.tooShort, 4000);
-        })
-        .catch(() => undefined);
+      if (id) announceEnd(id);
     },
-    [notify, setSaved],
+    [announceEnd, setSaved],
   );
 
   const navigate = useCallback((view: View) => {

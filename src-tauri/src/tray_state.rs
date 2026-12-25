@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
-use audio_pipeline::ipc::{AppEvent, Phase, RecorderStatus, RecordingState, SourceKind, TrayState, WarningCode};
+use audio_pipeline::ipc::{AppEvent, Phase, RecorderStatus, RecordingInfo, RecordingState, SourceKind, TrayState, WarningCode};
+
+use crate::state::AppState;
 
 /// Warnings that turn the tray red during a recording (sound is being lost or the recording is at risk).
 pub const CRITICAL_WARNINGS: &[WarningCode] = &[
@@ -170,6 +172,22 @@ impl TrayTracker {
         self.failed.remove(id);
     }
 
+    /// Start-up (D109): the uploads the last session left, before any event tells of them. A refused or parked upload
+    /// counts as failed; a queued one, or one a crash interrupted mid-upload (the uploader queues it again), as queued.
+    pub fn seed(&mut self, recordings: &[RecordingInfo]) {
+        for recording in recordings {
+            match recording.state {
+                RecordingState::Failed => {
+                    self.failed.insert(recording.id.clone());
+                }
+                RecordingState::Queued | RecordingState::Uploading => {
+                    self.queued.insert(recording.id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn critical_warning(&self) -> Option<WarningCode> {
         CRITICAL_WARNINGS
             .iter()
@@ -305,6 +323,19 @@ pub fn tray_relevant(event: &AppEvent) -> bool {
     matches!(event, AppEvent::Status(_) | AppEvent::Warning(_) | AppEvent::UploadProgress(_))
 }
 
+/// The tracker the tray starts with (D109): seeded from the stored recordings, so a failed or queued upload of the last
+/// session shows at once instead of "idle" until an event tells of it. Events queued meanwhile apply on top, in order.
+pub fn startup_tracker(state: &AppState) -> TrayTracker {
+    let mut tracker = TrayTracker::new();
+    if let Ok(services) = state.services() {
+        match services.history.list() {
+            Ok(recordings) => tracker.seed(&recordings),
+            Err(err) => tracing::warn!(error = %err, "the tray could not read the recordings at start-up"),
+        }
+    }
+    tracker
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +433,40 @@ mod tests {
         tracker.forget_recording("a");
         tracker.apply(&progress("b", RecordingState::Uploaded, 100, 100));
         assert_eq!(tracker.state(), TrayState::Idle);
+    }
+
+    #[test]
+    fn the_tray_starts_with_the_uploads_the_last_session_left() {
+        let harness = crate::test_support::Harness::with_engine();
+        for (id, state) in [
+            ("failed", RecordingState::Failed),
+            ("queued", RecordingState::Queued),
+            ("cut-mid-upload", RecordingState::Uploading),
+            ("saved", RecordingState::SavedLocal),
+            ("uploaded", RecordingState::Uploaded),
+            ("interrupted", RecordingState::Interrupted),
+        ] {
+            let mut info = crate::test_support::recording(id);
+            info.state = state;
+            harness.insert_recording(info);
+        }
+        let mut tracker = startup_tracker(&harness.state);
+        let view = tracker.view();
+        assert_eq!(view.state, TrayState::Error, "a parked upload of the last session needs the user");
+        assert_eq!(view.problem, Some(TrayProblem::UploadFailed));
+        assert_eq!(view.queued, 2);
+        tracker.apply(&warning(WarningCode::Offline, true));
+        assert_eq!(tracker.state(), TrayState::Offline, "the waiting uploads wait for the network");
+
+        // Events move them on as usual.
+        tracker.apply(&warning(WarningCode::Offline, false));
+        tracker.apply(&progress("failed", RecordingState::Queued, 0, 0));
+        tracker.apply(&progress("queued", RecordingState::Uploaded, 10, 10));
+        tracker.apply(&progress("cut-mid-upload", RecordingState::Uploaded, 10, 10));
+        let view = tracker.view();
+        assert_eq!((view.state, view.queued), (TrayState::Idle, 1));
+
+        assert_eq!(startup_tracker(&crate::test_support::Harness::without_engine().state).view().state, TrayState::Idle);
     }
 
     #[test]

@@ -130,13 +130,24 @@ pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     if out.is_empty() {
         out = fallback.to_string();
     }
-    let upper = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT")) && upper.len() == 4 && upper.as_bytes()[3].is_ascii_digit());
-    if reserved {
+    if is_reserved_device_name(&out) {
         out.insert(0, '_');
     }
     out
+}
+
+/// Windows device names (D96): CON, PRN, AUX, NUL, CONIN$, CONOUT$, and COM / LPT followed by one digit or by one of
+/// the superscripts ¹ ² ³. Case-insensitive, also with an extension or spaces before it ("con .txt").
+fn is_reserved_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT")) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
 }
 
 /// `dir/stem.ext`, or `dir/stem (2).ext`, `dir/stem (3).ext`, … — the first name that does not exist yet.
@@ -206,5 +217,20 @@ mod tests {
         assert_eq!(sanitize_file_stem("com1.txt", "x"), "_com1.txt");
         assert_eq!(sanitize_file_stem("Встреча 23.12", "x"), "Встреча 23.12");
         assert_eq!(sanitize_file_stem(&"a".repeat(300), "x").chars().count(), 100);
+    }
+
+    #[test]
+    fn console_and_superscript_device_names_are_reserved() {
+        // D96: CONIN$ / CONOUT$ and COM¹-COM³ / LPT¹-LPT³, any case, also before an extension.
+        assert_eq!(sanitize_file_stem("CONOUT$", "x"), "_CONOUT$");
+        assert_eq!(sanitize_file_stem("conin$.txt", "x"), "_conin$.txt");
+        assert_eq!(sanitize_file_stem("COM¹", "x"), "_COM¹");
+        assert_eq!(sanitize_file_stem("lpt³", "x"), "_lpt³");
+        assert_eq!(sanitize_file_stem("Lpt².opus", "x"), "_Lpt².opus");
+        assert_eq!(sanitize_file_stem("con .txt", "x"), "_con .txt");
+        assert_eq!(sanitize_file_stem("COM0", "x"), "_COM0");
+        for free in ["COM¹0", "CONOUT", "CONIN$x", "COM", "LPT10", "COMA", "Console"] {
+            assert_eq!(sanitize_file_stem(free, "x"), free, "{free} is not a device name");
+        }
     }
 }

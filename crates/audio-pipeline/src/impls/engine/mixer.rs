@@ -11,8 +11,10 @@
 //!
 //! Commands from the API carry the platform clock and take effect at that capture position: pause and
 //! resume cut the paused range out of the recording, mute zeroes L, stop ends the recording once every
-//! source has delivered up to the stop position (or after a 2 s grace). Positions, levels and watchdogs
-//! count recorded samples.
+//! source has delivered up to the stop position (or after a 2 s grace). A stop also arrives as a flag in
+//! [`SessionShared`], checked on every pass of the loop, so it never waits behind a full queue (D118).
+//! Positions, levels and watchdogs count recorded samples. A gap without audio from any source longer than
+//! [`MAX_GAP`] is cut out and published in [`SessionShared::gaps`] for the bookmark positions (D116).
 //!
 //! A device that is being retried after a loss ([`MixerMsg::Retrying`], or a microphone that was missing
 //! at the start) does not hold the frontier; its channel is silence and its warning (`microphoneLost`, or
@@ -32,7 +34,7 @@ use super::analysis::{AnaMsg, AnalysisHandle, AnalysisReport};
 use super::encoder::{EncMsg, EncoderHandle, EncoderReport};
 use super::fold::MicFold;
 use super::source::SourceHandle;
-use super::{recover, Command, MixerMsg, Reporter, Role, SessionShared, SharedOutbox, StopReason};
+use super::{cut_before, recover, Command, MixerMsg, Reporter, Role, SessionShared, SharedOutbox, StopReason};
 use crate::impls::resample::RubatoResampler;
 use crate::impls::util::{lock, position_of, samples_to_ms};
 use crate::{
@@ -111,6 +113,7 @@ pub(crate) struct Setup {
 /// Thread body: mix until stopped, then finish and publish the outcome.
 pub(crate) fn run(setup: Setup) {
     let shared = Arc::clone(&setup.shared);
+    let reporter = Arc::clone(&setup.reporter);
     let mut mixer = Mixer::new(setup);
     let reason = match std::panic::catch_unwind(AssertUnwindSafe(|| mixer.mix_loop())) {
         Ok(reason) => reason,
@@ -125,6 +128,10 @@ pub(crate) fn run(setup: Setup) {
     }
     *lock(&shared.outcome) = Some(outcome);
     shared.finished.store(true, Ordering::SeqCst);
+    // Idle only once the outcome can be reaped: whoever sees the idle status (a start, a stop that stopped waiting for
+    // the disk, D118) finds the session finished.
+    reporter.reset_idle();
+    reporter.emit(AppEvent::RecordingsChanged);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -682,6 +689,7 @@ impl Mixer {
                     std::thread::sleep(TICK);
                 }
             }
+            self.check_stop_request();
             if let Some(reason) = self.auto_stop.take() {
                 return reason;
             }
@@ -899,6 +907,15 @@ impl Mixer {
         }
     }
 
+    /// A stop requested through [`SessionShared::stop_requested`] (D118) takes effect like the queued
+    /// [`Command::Stop`] it stands for: at the capture position of its platform clock stamp.
+    fn check_stop_request(&mut self) {
+        if self.stop_at.is_none() && self.shared.stop_requested.load(Ordering::SeqCst) {
+            let at_ns = self.shared.stop_at_ns.load(Ordering::SeqCst);
+            self.command(at_ns, Command::Stop);
+        }
+    }
+
     fn switch(&mut self, pos: i64, gen: u32, label: String, rate: u32, handle: SourceHandle) {
         tracing::info!(source = %label, "switching the remote source");
         let mut old = std::mem::replace(&mut self.remote, Track::new(Role::Remote, gen, label, rate, pos));
@@ -916,15 +933,10 @@ impl Mixer {
         }
     }
 
-    /// Recorded position of capture position `pos` (known pauses and skipped gaps excluded).
+    /// Recorded position of capture position `pos` (known pauses and skipped gaps excluded; a pause pressed inside a
+    /// skipped gap overlaps it and is excluded once).
     fn recorded_at(&self, pos: i64) -> u64 {
-        let mut cut = 0i64;
-        for (a, b) in &self.cuts {
-            let end = b.unwrap_or(i64::MAX).min(pos);
-            if end > *a {
-                cut += end - a;
-            }
-        }
+        let cut = cut_before(pos, self.cuts.iter().copied());
         u64::try_from(pos - cut).unwrap_or(0)
     }
 
@@ -1076,6 +1088,8 @@ impl Mixer {
                 if let Some(next) = self.long_gap() {
                     tracing::warn!(seconds = (next - self.f) / RATE, "no audio from any source; the gap is cut out");
                     self.cuts.push((self.f, Some(next)));
+                    // Published before any audio after the gap is emitted (D116): see `Session::bookmark_position`.
+                    lock(&self.shared.gaps).push((self.f, next));
                     self.discard_until(next);
                     self.f = next;
                     continue;
@@ -1231,10 +1245,8 @@ impl Mixer {
         if let Err(e) = self.platform.set_keep_awake(false) {
             tracing::warn!(error = %e, "could not release keep-awake");
         }
-        let outcome = self.finalize(&reason, &analysis, encoder);
-        self.reporter.reset_idle();
-        self.reporter.emit(AppEvent::RecordingsChanged);
-        outcome
+        // The status goes back to idle in `run`, once the outcome is published.
+        self.finalize(&reason, &analysis, encoder)
     }
 
     /// Stop every capture thread and wait until they ended (draining their messages meanwhile). A thread
@@ -1284,7 +1296,7 @@ impl Mixer {
             _ => None,
         };
         if let Some(message) = failure {
-            return recover::finalize_interrupted(&self.outbox, &id, &message)?
+            return recover::finalize_interrupted(&self.outbox, &id, &message, false)?
                 .ok_or_else(|| PipelineError::NotFound(format!("recording {id}")));
         }
         let duration_ms = samples_to_ms(self.recorded);

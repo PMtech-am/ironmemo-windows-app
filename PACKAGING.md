@@ -46,10 +46,14 @@ npm run tauri build
 - Порядок в `<Capabilities>`: сначала `<rescap:Capability Name="runFullTrust" />`, затем
   `<DeviceCapability Name="microphone" />`.
 - Скрипт `packaging/msix/build-msix.ps1`: собрать staging из `target\release` + иконки `Square*Logo.png`,
-  `StoreLogo.png` → `makeappx pack /d <staging> /p <out>.msix` → подпись `signtool sign /fd SHA256` тестовым
-  сертификатом. Сертификат создаётся `New-SelfSignedCertificate` в `Cert:\CurrentUser\My`, экспорт `.pfx` —
-  вне репозитория (`D:\CLAUDE PROJECT\Temp\ironmemo-win\msix-cert\`), пароль — из переменной окружения, в лог не
-  пишется.
+  `StoreLogo.png` → `makepri` (`resources.pri`) → `makeappx pack /h SHA256 /d <staging> /p <out>.msix` → для
+  канала C подпись `signtool sign /fd SHA256 /sha1 <отпечаток> /s My` тестовым сертификатом (`/tr <TSA> /td SHA256`
+  только с `-TimestampUrl`). Сертификат одноразовый: `New-SelfSignedCertificate` создаёт его в
+  `Cert:\CurrentUser\My` с неэкспортируемым ключом (`-KeyExportPolicy NonExportable`). Рядом с пакетом
+  выгружается только открытая часть, `.cer` без закрытого ключа (чтобы администратор тестера мог доверять этой
+  сборке); сам сертификат вместе с закрытым ключом скрипт всегда удаляет в блоке `finally`. Файл `.pfx` не
+  создаётся, пароль не нужен, в Root, TrustedPeople и хранилища LocalMachine ничего не добавляется; `-OutDir`
+  должен быть вне репозитория (D113).
 - Проверка на этом ПК без изменения доверия к сертификатам: режим разработчика включён → регистрация
   распакованного пакета `Add-AppxPackage -Register <staging>\AppxManifest.xml`. Установка подписанного
   `.msix` требует доверия тестовому сертификату в `LocalMachine\TrustedPeople` — это изменение настроек
@@ -71,9 +75,15 @@ npm run tauri build
 ## 6. CI
 
 `.github/workflows/release-windows.yml`: `windows-latest`, ASCII `working-directory`, шаги: `cargo test --workspace --locked`,
-`npm ci` + сборка UI, гейты контракта, `npm run tauri build`, подпись (Environment `release-windows`), MSIX
+`npm ci --ignore-scripts` + сборка UI, гейты контракта, `npm run tauri build`, подпись (Environment `release-windows`), MSIX
 через `makeappx`, артефакты. Секреты только в Environment. Required reviewers для Environment в приватном
 репозитории на тарифах Free/Pro/Team недоступны — варианты в `docs/04-windows-tech-architecture.md`.
+Секреты и чужой код (D110): сборка Cargo и Vite и установка `artifact-signing-cli` идут в шагах без секретов; план
+подписи видит только, заданы ли секреты (true/false); подготовка Azure и PFX — разные шаги; ключ апдейтера
+`TAURI_SIGNING_PRIVATE_KEY` есть только у шага `tauri bundle`; перед первым шагом с секретами задание падает, если
+отслеживаемые файлы изменились после checkout. Это порядок шагов, а не изоляция: отдельное задание подписи ещё не
+сделано. Правила проверяет `scripts/gates/check-workflow.py` (контроль
+`scripts/gates/fixtures/workflow-secrets-in-build-steps.yml` даёт FAIL).
 
 ## 7. Версии
 

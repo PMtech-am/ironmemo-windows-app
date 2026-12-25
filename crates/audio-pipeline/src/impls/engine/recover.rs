@@ -10,7 +10,7 @@ use super::SharedOutbox;
 use crate::impls::oggopus::{self, OpusTags, FLAG_EOS};
 use crate::impls::segment::tags;
 use crate::impls::util::{lock, samples_to_ms, sha256_file, sha256_hex};
-use crate::{RecordingInfo, RecordingPatch, RecordingState, Result};
+use crate::{RecordingInfo, RecordingPatch, RecordingState, Result, SpeechSpan};
 
 /// Text stored as `last_error` of a repaired recording.
 pub(crate) const RECOVERED_MESSAGE: &str = "The app stopped unexpectedly; the recording was repaired up to the last saved second.";
@@ -93,17 +93,31 @@ pub(crate) fn seal_open_segments(outbox: &SharedOutbox, recording_id: &str) -> R
     Ok(total)
 }
 
-/// Seal the segments of one recording and mark it `interrupted` with `message`.
-pub(crate) fn finalize_interrupted(outbox: &SharedOutbox, recording_id: &str, message: &str) -> Result<Option<RecordingInfo>> {
+/// Seal the segments of one recording and mark it `interrupted` with `message`. After a crash (`crashed`) the stored
+/// map of sound to keep can end before the audio (the analysis stores an open span every 5 s and can lag behind its
+/// queue): the unmapped rest is added as one span, so the pause compaction never cuts it (LA2). `speech_ms` counts
+/// the stored spans only.
+pub(crate) fn finalize_interrupted(
+    outbox: &SharedOutbox,
+    recording_id: &str,
+    message: &str,
+    crashed: bool,
+) -> Result<Option<RecordingInfo>> {
     let total = seal_open_segments(outbox, recording_id)?;
+    let duration_ms = samples_to_ms(total);
     let mut guard = lock(outbox);
     let spans = guard.speech_spans(recording_id)?;
     let speech_ms = (!spans.is_empty()).then(|| spans.iter().map(|s| s.end_ms.saturating_sub(s.start_ms)).sum());
+    if crashed {
+        if let Some(mapped) = spans.iter().map(|s| s.end_ms).max().filter(|&end| end < duration_ms) {
+            guard.add_speech_spans(recording_id, &[SpeechSpan { start_ms: mapped, end_ms: duration_ms }])?;
+        }
+    }
     guard.update_recording(
         recording_id,
         &RecordingPatch {
             state: Some(RecordingState::Interrupted),
-            duration_ms: Some(samples_to_ms(total)),
+            duration_ms: Some(duration_ms),
             speech_ms,
             last_error: Some(message.to_string()),
             ..Default::default()
@@ -117,7 +131,7 @@ pub(crate) fn recover_interrupted(outbox: &SharedOutbox) -> Result<Vec<Recording
     let open = lock(outbox).interrupted_recordings()?;
     let mut repaired = Vec::with_capacity(open.len());
     for rec in open {
-        match finalize_interrupted(outbox, &rec.id, RECOVERED_MESSAGE) {
+        match finalize_interrupted(outbox, &rec.id, RECOVERED_MESSAGE, true) {
             Ok(Some(info)) => repaired.push(info),
             Ok(None) => {}
             Err(e) => {

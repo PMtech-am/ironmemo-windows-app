@@ -14,6 +14,13 @@
 //! Every position is counted in recorded 48 kHz samples, never in wall-clock time, so pauses, bookmarks,
 //! watchdogs and the duration cap are exact and unpaced synthetic tests run faster than real time. API calls
 //! carry the platform clock ([`AudioPlatform::now_ns`]); the mixer applies them at that capture position.
+//!
+//! No API call waits without a bound for the recording threads (D118): a disk that stops answering holds the
+//! encoder inside a SQLite commit under the outbox lock, then the mixer behind the full encoder queue, and the shell
+//! holds its recorder lock during every call. Commands wait at most [`COMMAND_WAIT`] for room in the mixer queue and
+//! for the outbox, a stop reaches the mixer through a flag even behind a full queue and waits at most [`STOP_WAIT`]
+//! (the engine keeps the session until the mixer has finished), and dropping the engine waits at most
+//! [`DROP_WAIT`].
 
 mod analysis;
 mod encoder;
@@ -23,9 +30,10 @@ mod recover;
 mod source;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub use recover::{repair_segment, RepairedSegment};
 
@@ -48,6 +56,34 @@ const MIXER_QUEUE: usize = 1_024;
 const SEGMENT_SECONDS_MIN: u32 = 10;
 /// Accepted range of `max_duration_minutes` (the shell offers 60..=480; tests use shorter caps).
 const MAX_DURATION_RANGE: std::ops::RangeInclusive<u32> = 1..=1_440;
+/// How long a command (pause, resume, mute, source switch, bookmark) waits for room in the mixer queue and for the
+/// outbox before it reports that the recording does not answer (D118). The mixer queue is full only when the mixer has
+/// taken nothing for about 5 s, never in a merely busy moment, and the outbox stays locked only by a commit that does
+/// not return (LA1).
+const COMMAND_WAIT: Duration = Duration::from_secs(2);
+/// Step of the bounded waits (room in the mixer queue, the outbox, the end of the mixer).
+const WAIT_STEP: Duration = Duration::from_millis(2);
+/// How long `stop()` waits for the mixer to close the recording (D118). A normal stop takes at most about 6 s of
+/// bounded waits (2 s for the sources to reach the stop position, 3.5 s for the capture threads to end) plus the last
+/// disk writes, and an external drive that went to sleep needs several seconds to spin up again. After this the call
+/// returns an error and the engine keeps the session: a later call reaps the outcome once the mixer has finished, and
+/// the status shows "stopping" until then.
+const STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long dropping the engine (app exit) waits for a recording to close (D118). After that the mixer thread is left
+/// to the ending process, and the start-up repair closes the recording at the next launch.
+const DROP_WAIT: Duration = Duration::from_secs(10);
+/// How long the end of a session waits for the capture thread of a source switch the mixer never received, like the
+/// mixer's own wait for its capture threads (D30).
+const ORPHAN_WAIT: Duration = Duration::from_secs(3);
+/// How far (3 s of recorded samples) a bookmark may lie ahead of the audio the mixer has emitted and still keep its
+/// exact position (D116). The mixer trails the capture clock by its latency (tens of ms) and, while one source falls
+/// silent, by up to the 1.5 s after which it stops waiting for that source; a mixer further behind has no audio from
+/// any source, a gap it may still cut out once audio is back.
+const BOOKMARK_SLACK: u64 = 3 * crate::PIPELINE_SAMPLE_RATE as u64;
+/// A command found the recording not answering (D118). No paths: the UI may show it.
+const NOT_RESPONDING: &str = "the recording is not responding: the disk or the recordings folder is busy; try again in a moment";
+/// `stop()` stopped waiting for the mixer; the engine keeps the session until it has finished.
+const STOP_PENDING: &str = "the disk is not answering; the recording is closed as soon as it answers";
 
 /// Which side of the stereo frame a source feeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +148,46 @@ pub(crate) struct SessionShared {
     pub finished: AtomicBool,
     /// Final row (or error) produced by the mixer.
     pub outcome: Mutex<Option<Result<RecordingInfo>>>,
+    /// Gaps without audio from any source that the mixer cut out (longer than its `MAX_GAP`), as capture positions
+    /// `[start, end)`: published so bookmark positions exclude them like the mixer does (LA3, D116). A leaf lock, never
+    /// held while another lock is taken or a thread is waited for.
+    pub gaps: Mutex<Vec<(i64, i64)>>,
+    /// A stop was requested (D118). The mixer checks it on every pass of its loop, so a stop never waits behind a full
+    /// queue; it takes effect at [`Self::stop_at_ns`] (written before the flag) like a queued [`Command::Stop`].
+    pub stop_requested: AtomicBool,
+    /// Platform clock of the stop request (the stamp a [`Command::Stop`] carries).
+    pub stop_at_ns: AtomicU64,
+}
+
+impl SessionShared {
+    pub(crate) fn new(recording_id: String) -> Self {
+        Self {
+            recording_id,
+            recorded: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+            gaps: Mutex::new(Vec::new()),
+            stop_requested: AtomicBool::new(false),
+            stop_at_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Total length of the union of `ranges` below `pos` (capture positions; an open end runs to `pos`). A pause pressed
+/// while no source delivered audio overlaps the gap the mixer cuts there: the overlap is counted once.
+pub(crate) fn cut_before(pos: i64, ranges: impl IntoIterator<Item = (i64, Option<i64>)>) -> i64 {
+    let mut clipped: Vec<(i64, i64)> = ranges.into_iter().map(|(a, b)| (a, b.map_or(pos, |b| b.min(pos)))).filter(|(a, b)| b > a).collect();
+    clipped.sort_unstable();
+    let mut total = 0i64;
+    let mut reach = i64::MIN;
+    for (a, b) in clipped {
+        let from = a.max(reach);
+        if b > from {
+            total += b - from;
+            reach = b;
+        }
+    }
+    total
 }
 
 /// Owner of [`RecorderStatus`]: every change is pushed to the [`EventSink`] (never while the lock is held).
@@ -213,43 +289,173 @@ struct Session {
     pauses: Vec<(i64, Option<i64>)>,
     paused: bool,
     remote_gen: u32,
+    /// A stop was requested ([`Session::request_stop`]); from now on only a stop (which reaps the outcome) is taken.
+    stopping: bool,
+    /// Capture threads of source switches the mixer never received (its queue stayed full): asked to stop, joined when
+    /// the session ends.
+    orphans: Vec<source::SourceHandle>,
 }
 
 impl Session {
+    fn new(shared: Arc<SessionShared>, tx: SyncSender<MixerMsg>, mixer: JoinHandle<()>, start_ns: u64) -> Self {
+        Self {
+            shared,
+            tx,
+            mixer: Some(mixer),
+            start_ns,
+            pauses: Vec::new(),
+            paused: false,
+            remote_gen: 0,
+            stopping: false,
+            orphans: Vec::new(),
+        }
+    }
+
+    /// The mixer has finished: it published the outcome, or its thread ended without doing so (a panic while
+    /// finishing), which a later call must still be able to reap.
     fn finished(&self) -> bool {
-        self.shared.finished.load(Ordering::SeqCst)
+        self.shared.finished.load(Ordering::SeqCst) || self.mixer.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     fn position(&self, now_ns: u64) -> i64 {
         position_of(now_ns, self.start_ns).max(0)
     }
 
-    /// Recorded position (pauses excluded) of capture position `pos`.
+    /// Recorded position of capture position `pos`: the pauses and the gaps the mixer cut excluded, an overlap of the
+    /// two once.
     fn recorded_at(&self, pos: i64) -> u64 {
-        let mut paused = 0i64;
-        for (a, b) in &self.pauses {
-            let end = b.unwrap_or(i64::MAX).min(pos);
-            if end > *a {
-                paused += end - a;
+        let gaps = lock(&self.shared.gaps);
+        let cut = cut_before(pos, self.pauses.iter().copied().chain(gaps.iter().map(|&(a, b)| (a, Some(b)))));
+        u64::try_from(pos - cut).unwrap_or(0)
+    }
+
+    /// Recorded position of a bookmark made at capture position `pos` (LA3, D116). A position more than
+    /// [`BOOKMARK_SLACK`] ahead of the audio the mixer has emitted means that no source has delivered audio since: the
+    /// bookmark may lie in a gap the mixer cuts out only once audio is back, so it lands where the recorded audio stops,
+    /// which is where that gap is cut. Closer, the mixer merely trails the capture clock and the position stays exact.
+    /// `recorded` is read before the gaps: the mixer publishes a gap before it emits the audio after it, so audio
+    /// counted here comes with its gap, and a gap not published yet leaves the position far ahead of that audio.
+    fn bookmark_position(&self, pos: i64) -> u64 {
+        let emitted = self.shared.recorded.load(Ordering::SeqCst);
+        let exact = self.recorded_at(pos);
+        if exact > emitted.saturating_add(BOOKMARK_SLACK) {
+            emitted
+        } else {
+            exact
+        }
+    }
+
+    /// Offer `msg` to the mixer for at most [`COMMAND_WAIT`]. On failure the message comes back inside the error, so
+    /// the caller can stop a capture thread it carries.
+    fn offer(&self, msg: MixerMsg) -> std::result::Result<(), TrySendError<MixerMsg>> {
+        let deadline = Instant::now() + COMMAND_WAIT;
+        let mut msg = msg;
+        loop {
+            match self.tx.try_send(msg) {
+                Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                    msg = back;
+                    std::thread::sleep(WAIT_STEP);
+                }
+                other => return other,
             }
         }
-        u64::try_from(pos - paused).unwrap_or(0)
     }
 
+    /// Queue a command for the mixer, waiting at most [`COMMAND_WAIT`] for room.
     fn send(&self, msg: MixerMsg) -> Result<()> {
-        self.tx.send(msg).map_err(|_| PipelineError::InvalidState("the recording has already stopped".into()))
+        self.offer(msg).map_err(|e| command_error(&e))
     }
 
+    /// Ask the mixer, once, to stop at `at_ns`: the flag in [`SessionShared`] reaches it even behind a full queue, so
+    /// the queued command is only offered, never waited for.
+    fn request_stop(&mut self, at_ns: u64) {
+        if self.stopping {
+            return;
+        }
+        self.stopping = true;
+        self.shared.stop_at_ns.store(at_ns, Ordering::SeqCst);
+        self.shared.stop_requested.store(true, Ordering::SeqCst);
+        // Refused only when the queue is full (the flag covers that) or the mixer has finished already.
+        let _ = self.tx.try_send(MixerMsg::Command { at_ns, cmd: Command::Stop });
+    }
+
+    /// Wait at most `wait` for the mixer to finish, holding no lock meanwhile.
+    fn wait_finished(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.finished() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep((deadline - now).min(WAIT_STEP));
+        }
+    }
+
+    /// Join the mixer (call once it has finished), then the capture threads of refused switches.
     fn join(&mut self) {
         if let Some(handle) = self.mixer.take() {
             if handle.join().is_err() {
                 tracing::error!("recording engine thread panicked while finishing");
             }
         }
+        end_orphans(&mut self.orphans);
+    }
+
+    /// Let go of a mixer that did not finish while the engine is dropped: the process is ending.
+    fn abandon(&mut self) {
+        drop(self.mixer.take());
+        for handle in &mut self.orphans {
+            handle.detach();
+        }
     }
 
     fn take_outcome(&self) -> Result<RecordingInfo> {
         lock(&self.shared.outcome).take().unwrap_or_else(|| Err(PipelineError::Storage("the recording engine stopped unexpectedly".into())))
+    }
+}
+
+/// The error of a command the mixer did not take.
+fn command_error(e: &TrySendError<MixerMsg>) -> PipelineError {
+    match e {
+        TrySendError::Full(_) => PipelineError::Storage(NOT_RESPONDING.into()),
+        TrySendError::Disconnected(_) => PipelineError::InvalidState("the recording has already stopped".into()),
+    }
+}
+
+/// Lock the outbox, waiting at most [`COMMAND_WAIT`] (D118): the encoder and the analysis hold it during SQLite commits,
+/// which a disk that stopped answering keeps from returning (LA1).
+fn lock_outbox(outbox: &SharedOutbox) -> Result<MutexGuard<'_, Box<dyn Outbox>>> {
+    let deadline = Instant::now() + COMMAND_WAIT;
+    loop {
+        match outbox.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(WAIT_STEP),
+            Err(TryLockError::WouldBlock) => return Err(PipelineError::Storage(NOT_RESPONDING.into())),
+        }
+    }
+}
+
+/// Wait at most [`ORPHAN_WAIT`] for the capture threads of refused switches (asked to stop already: they end once the
+/// mixer queue takes their last message or the mixer is gone). One stuck in a driver call is left to finish on its own,
+/// like the mixer does with its capture threads (D30).
+fn end_orphans(orphans: &mut Vec<source::SourceHandle>) {
+    if orphans.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + ORPHAN_WAIT;
+    while orphans.iter().any(|h| !h.finished()) && Instant::now() < deadline {
+        std::thread::sleep(WAIT_STEP);
+    }
+    for mut handle in orphans.drain(..) {
+        if handle.finished() {
+            handle.join();
+        } else {
+            handle.detach();
+        }
     }
 }
 
@@ -316,14 +522,34 @@ impl Engine {
         if self.session.as_ref().is_some_and(Session::finished) {
             let mut session = self.session.take()?;
             session.join();
+            if !session.shared.finished.load(Ordering::SeqCst) {
+                // The mixer thread ended without closing the recording (a panic while finishing): the status must not
+                // stay at "stopping"; the start-up repair closes the recording.
+                self.reporter.reset_idle();
+            }
             return Some(session.take_outcome());
         }
         None
     }
 
+    /// The running session that still takes commands.
     fn active(&mut self) -> Result<&mut Session> {
         self.reap();
-        self.session.as_mut().ok_or_else(|| PipelineError::InvalidState("no recording is running".into()))
+        match self.session.as_mut() {
+            None => Err(PipelineError::InvalidState("no recording is running".into())),
+            Some(session) if session.stopping => Err(PipelineError::InvalidState("the recording is being stopped".into())),
+            Some(session) => Ok(session),
+        }
+    }
+
+    /// Journal the paused or recording state of the running recording. The mixer has taken the command and the status
+    /// shows it, so a failure (the outbox busy past [`COMMAND_WAIT`], a SQLite error) is only logged: nothing reads that
+    /// state before the end (the start-up repair treats both alike), and the end writes the final state (D118).
+    fn journal_state(&self, id: &str, state: RecordingState) {
+        let patch = RecordingPatch { state: Some(state), ..Default::default() };
+        if let Err(e) = lock_outbox(&self.outbox).and_then(|mut outbox| outbox.update_recording(id, &patch)) {
+            tracing::warn!(error = %e, state = ?state, "the recording state could not be journaled; the end of the recording writes it");
+        }
     }
 
     /// Name of the microphone `id` (the default for `None`), whether it is a Bluetooth headset and whether that is in
@@ -445,12 +671,7 @@ impl Engine {
             s.started_at_ms = Some(created_at_ms);
         });
 
-        let shared = Arc::new(SessionShared {
-            recording_id: id.clone(),
-            recorded: AtomicU64::new(0),
-            finished: AtomicBool::new(false),
-            outcome: Mutex::new(None),
-        });
+        let shared = Arc::new(SessionShared::new(id.clone()));
         let (tx, rx) = mpsc::sync_channel::<MixerMsg>(MIXER_QUEUE);
         let mut spawned: Vec<source::SourceHandle> = Vec::new();
         let threads = (|| -> Result<JoinHandle<()>> {
@@ -514,7 +735,7 @@ impl Engine {
         if let Err(e) = self.platform.set_keep_awake(true) {
             tracing::warn!(error = %e, "could not request keep-awake");
         }
-        self.session = Some(Session { shared, tx, mixer: Some(mixer), start_ns, pauses: Vec::new(), paused: false, remote_gen: 0 });
+        self.session = Some(Session::new(shared, tx, mixer, start_ns));
 
         if free < LOW_DISK_WARN_BYTES {
             self.reporter.raise(WarningCode::LowDisk, "Free disk space is low.", 0);
@@ -553,8 +774,15 @@ impl Recorder for Engine {
 
     fn start(&mut self, request: &StartRequest) -> Result<RecordingInfo> {
         self.reap();
-        if self.session.is_some() {
-            return Err(PipelineError::InvalidState("a recording is already running".into()));
+        if let Some(session) = &self.session {
+            // A stop that stopped waiting for the disk (D118): its mixer still owns the recording and the outbox, and a
+            // second writer must never start next to it.
+            let message = if session.stopping {
+                "the previous recording is still being closed because the disk is not answering; try again once it is saved"
+            } else {
+                "a recording is already running"
+            };
+            return Err(PipelineError::InvalidState(message.into()));
         }
         if !request.consent_confirmed {
             return Err(PipelineError::ConsentRequired);
@@ -580,11 +808,23 @@ impl Recorder for Engine {
         let rate = new.format().sample_rate;
         new.start()?;
         let gen = session.remote_gen + 1;
+        // Used up even when the switch fails below: the thread of a refused switch may deliver a few blocks before it
+        // sees its stop flag, and they must never pass for those of the next switch.
+        session.remote_gen = gen;
         let handle = source::spawn(Arc::clone(&platform), new, Role::Remote, gen, session.tx.clone(), source::Bluetooth::default())?;
         let at_ns = platform.now_ns();
         let cmd = Command::SwitchRemote { gen, label: source.label().to_string(), rate, handle };
-        session.send(MixerMsg::Command { at_ns, cmd })?;
-        session.remote_gen = gen;
+        if let Err(refused) = session.offer(MixerMsg::Command { at_ns, cmd }) {
+            let error = command_error(&refused);
+            let (TrySendError::Full(msg) | TrySendError::Disconnected(msg)) = refused;
+            if let MixerMsg::Command { cmd: Command::SwitchRemote { handle, .. }, .. } = msg {
+                // The new source is never mixed: its thread stops it and ends once its last message is taken (or the
+                // mixer is gone); it is joined when the session ends.
+                handle.request_stop();
+                session.orphans.push(handle);
+            }
+            return Err(error);
+        }
         let label = source.label().to_string();
         let kind = source.kind();
         self.reporter.update(|s| {
@@ -601,11 +841,12 @@ impl Recorder for Engine {
             return Ok(());
         }
         let pos = session.position(at_ns);
+        // Nothing changes unless the mixer took the command: a refused pause is not half applied (D118).
         session.send(MixerMsg::Command { at_ns, cmd: Command::Pause })?;
         session.pauses.push((pos, None));
         session.paused = true;
         let id = session.shared.recording_id.clone();
-        lock(&self.outbox).update_recording(&id, &RecordingPatch { state: Some(RecordingState::Paused), ..Default::default() })?;
+        self.journal_state(&id, RecordingState::Paused);
         self.reporter.update(|s| s.phase = Phase::Paused);
         Ok(())
     }
@@ -623,7 +864,7 @@ impl Recorder for Engine {
         }
         session.paused = false;
         let id = session.shared.recording_id.clone();
-        lock(&self.outbox).update_recording(&id, &RecordingPatch { state: Some(RecordingState::Recording), ..Default::default() })?;
+        self.journal_state(&id, RecordingState::Recording);
         self.reporter.update(|s| s.phase = Phase::Recording);
         Ok(())
     }
@@ -632,15 +873,26 @@ impl Recorder for Engine {
         if let Some(outcome) = self.reap() {
             return outcome;
         }
-        let Some(mut session) = self.session.take() else {
+        let Some(session) = self.session.as_mut() else {
             return Err(PipelineError::InvalidState("no recording is running".into()));
         };
-        self.reporter.update(|s| s.phase = Phase::Stopping);
-        let at_ns = self.platform.now_ns();
-        // A send failure means the mixer already finished; its outcome is returned below.
-        let _ = session.send(MixerMsg::Command { at_ns, cmd: Command::Stop });
-        session.join();
-        session.take_outcome()
+        if !session.stopping {
+            // The mixer may have ended by itself a moment ago and gone idle already: never turn that back to stopping.
+            self.reporter.update(|s| {
+                if s.phase != Phase::Idle {
+                    s.phase = Phase::Stopping;
+                }
+            });
+            let at_ns = self.platform.now_ns();
+            session.request_stop(at_ns);
+        }
+        if !session.wait_finished(STOP_WAIT) {
+            // The session stays (D118): the mixer closes the recording once the disk answers, the status shows
+            // "stopping" until then, a later call reaps the outcome, and a start is refused meanwhile.
+            tracing::warn!(recording = %session.shared.recording_id, "the recording did not close within {} s; it closes once the disk answers", STOP_WAIT.as_secs());
+            return Err(PipelineError::Storage(STOP_PENDING.into()));
+        }
+        self.reap().unwrap_or_else(|| Err(PipelineError::InvalidState("no recording is running".into())))
     }
 
     fn add_bookmark(&mut self, label: Option<String>) -> Result<Bookmark> {
@@ -650,10 +902,10 @@ impl Recorder for Engine {
             return Err(PipelineError::InvalidState("the recording has already stopped".into()));
         }
         let pos = session.position(at_ns);
-        let at_ms = samples_to_ms(session.recorded_at(pos));
+        let at_ms = samples_to_ms(session.bookmark_position(pos));
         let bookmark = Bookmark { at_ms, label: label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty()), created_at_ms: unix_ms() };
         let id = session.shared.recording_id.clone();
-        lock(&self.outbox).add_bookmark(&id, &bookmark)?;
+        lock_outbox(&self.outbox)?.add_bookmark(&id, &bookmark)?;
         self.reporter.update(|s| s.bookmark_count += 1);
         Ok(bookmark)
     }
@@ -678,13 +930,155 @@ impl Recorder for Engine {
 }
 
 impl Drop for Engine {
+    /// App exit (or a rebuild of an idle engine): stop a running recording and wait at most [`DROP_WAIT`] for it to
+    /// close (D118). A mixer that does not finish in time (a disk that stopped answering) is left to the ending process;
+    /// the start-up repair closes the recording at the next launch.
     fn drop(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            if !session.finished() {
-                let at_ns = self.platform.now_ns();
-                let _ = session.send(MixerMsg::Command { at_ns, cmd: Command::Stop });
-            }
-            session.join();
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        if !session.finished() {
+            let at_ns = self.platform.now_ns();
+            session.request_stop(at_ns);
         }
+        if session.wait_finished(DROP_WAIT) {
+            session.join();
+        } else {
+            tracing::error!(
+                recording = %session.shared.recording_id,
+                "the recording did not close within {} s while the engine was dropped; it is repaired at the next start",
+                DROP_WAIT.as_secs()
+            );
+            session.abandon();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::impls::outbox::SqliteOutbox;
+    use crate::impls::synthetic::{Signal, SourceScript, SyntheticPlatform};
+
+    const RATE: i64 = crate::PIPELINE_SAMPLE_RATE as i64;
+
+    /// Capture position of `s` seconds.
+    fn at(s: i64) -> i64 {
+        s * RATE
+    }
+
+    /// Recorded samples of `s` seconds.
+    fn samples(s: i64) -> u64 {
+        u64::try_from(at(s)).unwrap_or(0)
+    }
+
+    #[test]
+    fn cut_ranges_are_merged_so_an_overlap_counts_once() {
+        // A pause pressed inside a gap the mixer cut: the overlap is cut once.
+        assert_eq!(cut_before(1_000, [(100, Some(300)), (200, Some(500))]), 400);
+        // A range inside another one, ranges in any order.
+        assert_eq!(cut_before(1_000, [(200, Some(300)), (100, Some(900))]), 800);
+        assert_eq!(cut_before(1_000, [(300, Some(400)), (100, Some(200))]), 200);
+        // Only what lies below the position counts; an open pause runs up to it.
+        assert_eq!(cut_before(250, [(100, Some(300)), (200, Some(500))]), 150);
+        assert_eq!(cut_before(1_000, [(600, None)]), 400);
+        assert_eq!(cut_before(50, [(100, Some(200)), (100, None)]), 0);
+    }
+
+    fn session(pauses: Vec<(i64, Option<i64>)>, gaps: Vec<(i64, i64)>, recorded: u64) -> Session {
+        let shared = SessionShared::new("test".into());
+        *lock(&shared.gaps) = gaps;
+        shared.recorded.store(recorded, Ordering::SeqCst);
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut session = Session::new(Arc::new(shared), tx, std::thread::spawn(|| {}), 0);
+        session.pauses = pauses;
+        session
+    }
+
+    #[test]
+    fn a_bookmark_position_excludes_pauses_and_cut_gaps_and_waits_where_no_source_delivers() {
+        // D116: a gap cut from 10 s to 140 s, a pause pressed at 70 s (inside the gap) and resumed at 150 s.
+        let s = session(vec![(at(70), Some(at(150)))], vec![(at(10), at(140))], u64::MAX);
+        assert_eq!(s.recorded_at(at(5)), samples(5));
+        assert_eq!(s.recorded_at(at(100)), samples(10), "inside the gap: where it was cut");
+        assert_eq!(s.recorded_at(at(160)), samples(20), "the overlap of the pause and the gap is cut once");
+        assert_eq!(s.bookmark_position(at(160)), samples(20));
+        // The mixer trails the capture clock by 10 ms: the bookmark keeps its exact position.
+        let trailing = session(Vec::new(), Vec::new(), samples(2) - 480);
+        assert_eq!(trailing.bookmark_position(at(2)), samples(2));
+        // No source has delivered since 10 s (a gap the mixer can cut only once audio is back): a bookmark made at 70 s
+        // lands where the recorded audio stops.
+        let in_gap = session(Vec::new(), Vec::new(), samples(10));
+        assert_eq!(in_gap.recorded_at(at(70)), samples(70));
+        assert_eq!(in_gap.bookmark_position(at(70)), samples(10));
+        // Once the gap is cut, a bookmark after it counts only recorded audio, exactly.
+        let after = session(Vec::new(), vec![(at(10), at(140))], samples(15) - 480);
+        assert_eq!(after.bookmark_position(at(145)), samples(15));
+    }
+
+    struct Quiet;
+
+    impl EventSink for Quiet {
+        fn emit(&self, _event: AppEvent) {}
+    }
+
+    fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    #[test]
+    fn the_mixer_publishes_the_gap_it_cuts_for_the_bookmark_positions() {
+        // D116: both sources are gone from 10 s to 140 s, longer than the mixer's 120 s limit, so the mixer cuts the gap;
+        // the API side maps a position after it like the mixer does.
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&target).expect("target tmp");
+        let dir = tempfile::Builder::new().prefix("engine-gap").tempdir_in(&target).expect("temp dir");
+        let lost = |freq_hz: f32, rate: u32, channels: u16| {
+            SourceScript::new(Signal::Sine { freq_hz, amplitude: 0.5 }, rate, channels)
+                .device_lost_at(Duration::from_secs(10), Duration::from_secs(130))
+        };
+        let platform = Arc::new(
+            SyntheticPlatform::builder().unpaced().gated().microphone(lost(440.0, 16_000, 1)).app(lost(1_000.0, 48_000, 2)).build(),
+        );
+        let config = EngineConfig {
+            recordings_dir: dir.path().join("recordings"),
+            database_path: dir.path().join("outbox.sqlite3"),
+            opus_bitrate: 64_000,
+            ..EngineConfig::default()
+        };
+        let outbox = SqliteOutbox::open(&config.database_path).expect("outbox");
+        let mut engine = Engine::new(platform.clone(), Box::new(outbox), Arc::new(Quiet), config).expect("engine");
+        let request = StartRequest {
+            source: SyntheticPlatform::app_spec(),
+            microphone_id: None,
+            record_microphone: true,
+            consent_confirmed: true,
+            notice_copied: false,
+            title: None,
+        };
+        engine.start(&request).expect("start");
+        for (gate, recorded_ms) in [(10u64, 10_000u64), (145, 15_000)] {
+            platform.advance_to(Duration::from_secs(gate));
+            assert!(platform.wait_delivered(Duration::from_secs(gate), Duration::from_secs(30)), "the sources reached {gate} s");
+            let reached = wait_for(Duration::from_secs(30), || engine.status().elapsed_ms + 120 >= recorded_ms);
+            assert!(reached, "the engine reached {recorded_ms} ms");
+        }
+        let session = engine.session.as_ref().expect("session");
+        let gaps = lock(&session.shared.gaps).clone();
+        assert_eq!(gaps.len(), 1, "one gap published: {gaps:?}");
+        let (from, to) = gaps[0];
+        assert!((at(10) - RATE / 10..=at(10) + RATE / 5).contains(&from), "cut from {from}");
+        assert_eq!(to, at(140), "cut up to the first audio after the gap");
+        let pos = session.position(platform.now_ns());
+        assert_eq!(pos, at(145));
+        assert_eq!(session.recorded_at(pos), samples(145) - u64::try_from(to - from).unwrap_or(0));
+        engine.stop().expect("stop");
     }
 }

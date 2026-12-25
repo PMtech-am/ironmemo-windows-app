@@ -122,7 +122,10 @@ impl UploadQueue for UploaderQueue {
     }
 
     fn shutdown(&self) {
-        if let Some(handle) = lock(&self.handle).take() {
+        // Taken in a statement of its own (D90): the guard of an `if let` scrutinee would hold the handle lock through
+        // the whole join, and a kick or cancel from another thread (a tray click, an Upload) would wait for it.
+        let handle = lock(&self.handle).take();
+        if let Some(handle) = handle {
             handle.shutdown();
         }
     }
@@ -169,4 +172,247 @@ pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
         exporter: Box::new(OutboxExporter { outbox: Mutex::new(SqliteOutbox::open(&database)?) }),
         account: Some(ironmemo as Arc<dyn AccountApi>),
     })
+}
+
+/// The real outbox, history and upload queue (the uploader runs) under the shell's commands; recorder, platform and
+/// exporter stay fakes.
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use audio_pipeline::impls::opus::LibopusEncoder;
+    use audio_pipeline::impls::segment::SegmentWriter;
+    use audio_pipeline::impls::uploader::attempt_aborted;
+    use audio_pipeline::impls::util::unix_ms;
+    use audio_pipeline::ipc::{AppEvent, SourceKind, TrayState};
+    use audio_pipeline::{NewRecording, OpusEncoder, SegmentMeta, UploadOutcome, UploadReceipt, UploadRequest, UploadResume};
+
+    use super::*;
+    use crate::test_support::{wait_until, Harness, TestDir};
+
+    /// A `savedLocal` recording of 2 s in one sealed segment (as the audio crate's upload tests make it).
+    fn make_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).expect("recording folder");
+        outbox
+            .create_recording(&NewRecording {
+                id: id.to_string(),
+                created_at_ms: unix_ms(),
+                title: format!("Call {id}"),
+                source_label: "Zoom".into(),
+                source_kind: SourceKind::ProcessTree,
+                dir: dir.clone(),
+                consent_confirmed: true,
+                notice_copied: false,
+            })
+            .expect("create");
+        let meta = SegmentMeta {
+            recording_id: id.to_string(),
+            index: 0,
+            path: dir.join("seg-00000.opus"),
+            start_sample: 0,
+            duration_samples: 0,
+            mic_sample_rate: 48_000,
+            remote_sample_rate: 48_000,
+            output_sample_rate: 48_000,
+            channels: 2,
+            bytes: 0,
+            sha256_hex: None,
+            sealed: false,
+        };
+        outbox.add_segment(&meta).expect("segment");
+        let mut encoder = LibopusEncoder::new(2, 48_000).expect("encoder");
+        let mut writer = SegmentWriter::create(&meta, encoder.pre_skip(), &[]).expect("writer");
+        let mut packet = Vec::new();
+        let frame: Vec<f32> = (0..1_920usize).map(|i| 0.25 * ((i / 2) as f32 * 0.0577).sin()).collect();
+        for _ in 0..100 {
+            encoder.encode_frame(&frame, &mut packet).expect("encode");
+            writer.write_packet(&packet, 960).expect("write");
+        }
+        while writer.decoded_samples() < writer.duration_samples() + u64::from(encoder.pre_skip()) {
+            encoder.encode_frame(&[0.0; 1_920], &mut packet).expect("encode");
+            writer.write_packet(&packet, 0).expect("write");
+        }
+        let (duration, bytes, sha) = writer.seal().expect("seal");
+        outbox.seal_segment(id, 0, duration, bytes, &sha).expect("seal row");
+        let patch = RecordingPatch { state: Some(RecordingState::SavedLocal), duration_ms: Some(2_000), ..RecordingPatch::default() };
+        outbox.update_recording(id, &patch).expect("saved");
+    }
+
+    /// A harness whose history and upload queue are the real ones over a fresh outbox holding `ids`, with `backend` as
+    /// the IronMemo backend.
+    fn harness_with_uploader(dir: &TestDir, backend: Arc<dyn UploadBackend>, ids: &[&str]) -> Harness {
+        let db = dir.path().join("outbox.sqlite3");
+        let mut outbox = SqliteOutbox::open(&db).expect("outbox");
+        for id in ids {
+            make_recording(&mut outbox, &dir.path().join("recordings"), id);
+        }
+        Harness::with_queue(|events| {
+            let handle = Uploader::spawn(Box::new(SqliteOutbox::open(&db).expect("outbox")), vec![backend], events.clone());
+            handle.set_vad_compaction(false);
+            let history = OutboxHistory { outbox: Mutex::new(SqliteOutbox::open(&db).expect("outbox")) };
+            let uploads = UploaderQueue { outbox: Mutex::new(SqliteOutbox::open(&db).expect("outbox")), handle: Mutex::new(Some(handle)) };
+            (Box::new(history), Box::new(uploads))
+        })
+    }
+
+    /// Stays in its attempt until released, like a request that hangs; notes when the uploader asked it to stop.
+    #[derive(Default)]
+    struct Hangs {
+        entered: AtomicBool,
+        saw_stop: AtomicBool,
+        released: AtomicBool,
+    }
+
+    impl UploadBackend for Hangs {
+        fn id(&self) -> &'static str {
+            IRONMEMO_BACKEND
+        }
+
+        fn upload(&self, _request: &UploadRequest, _progress: &dyn Fn(u64, u64)) -> PipelineResult<UploadOutcome> {
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                if attempt_aborted() {
+                    self.saw_stop.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(UploadOutcome::RetryLater { after_ms: 0, reason: "Released.".into(), resume: UploadResume::default() })
+        }
+    }
+
+    #[test]
+    fn stopping_the_uploader_never_holds_the_queue_against_kick_and_cancel() {
+        // D90 (a): quit joins the upload worker; a tray click or an Upload meanwhile must not wait for that join.
+        let dir = TestDir::new("wiring-shutdown");
+        let backend = Arc::new(Hangs::default());
+        let harness = harness_with_uploader(&dir, backend.clone(), &["rec-a"]);
+        let uploads = &harness.state.services().expect("services").uploads;
+        uploads.enqueue("rec-a").expect("queued");
+        assert!(wait_until(Duration::from_secs(10), || backend.entered.load(Ordering::SeqCst)), "the attempt started");
+        let answered = std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| uploads.shutdown());
+            // The stop request reached the attempt: `shutdown` is inside the join now.
+            assert!(wait_until(Duration::from_secs(5), || backend.saw_stop.load(Ordering::SeqCst)), "the attempt was told to stop");
+            let (done, finished) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                uploads.kick();
+                uploads.cancel("rec-a").expect("cancel");
+                let _ = done.send(());
+            });
+            let answered = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+            backend.released.store(true, Ordering::SeqCst);
+            stopping.join().expect("shutdown thread");
+            answered
+        });
+        assert!(answered, "kick and cancel waited for the upload worker to stop");
+    }
+
+    /// Reports half the file sent, then waits until the uploader stops the attempt (D90).
+    #[derive(Default)]
+    struct Stalls {
+        entered: AtomicBool,
+        saw_stop: AtomicBool,
+    }
+
+    impl UploadBackend for Stalls {
+        fn id(&self) -> &'static str {
+            IRONMEMO_BACKEND
+        }
+
+        fn upload(&self, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> PipelineResult<UploadOutcome> {
+            progress(request.file_size / 2, request.file_size);
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if attempt_aborted() {
+                    self.saw_stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(UploadOutcome::RetryLater { after_ms: 0, reason: "Stopped.".into(), resume: UploadResume::default() })
+        }
+    }
+
+    #[test]
+    fn deleting_a_recording_during_its_upload_stops_the_attempt_and_the_tray_leaves_uploading() {
+        // LB2: the delete path cancels first, so the attempt stops and the uploader's "Upload cancelled." event ends the
+        // tray's (and the window's) "Uploading" although the row is gone.
+        let dir = TestDir::new("wiring-delete");
+        let backend = Arc::new(Stalls::default());
+        let harness = harness_with_uploader(&dir, backend.clone(), &["rec-a"]);
+        let services = harness.state.services().expect("services");
+        services.uploads.enqueue("rec-a").expect("queued");
+        assert!(wait_until(Duration::from_secs(10), || backend.entered.load(Ordering::SeqCst)), "the attempt started");
+        assert_eq!(harness.tray_view().state, TrayState::Uploading);
+
+        crate::commands::delete_recording(&harness.state, "rec-a").expect("deleted");
+        assert!(wait_until(Duration::from_secs(5), || backend.saw_stop.load(Ordering::SeqCst)), "the attempt was told to stop");
+        let ended = || {
+            harness.events().iter().any(|e| {
+                matches!(e, AppEvent::UploadProgress(p) if p.recording_id == "rec-a"
+                    && p.state == RecordingState::SavedLocal
+                    && p.message.as_deref() == Some("Upload cancelled."))
+            })
+        };
+        assert!(wait_until(Duration::from_secs(10), ended), "the uploader ended the upload of the deleted recording");
+        let view = harness.tray_view();
+        assert_eq!(view.state, TrayState::Idle);
+        assert_eq!(view.upload_percent, None);
+        assert_eq!(view.queued, 0);
+        assert_eq!(services.history.get("rec-a").expect("history"), None);
+        services.uploads.shutdown();
+    }
+
+    /// Asks to come back in a minute the first time, then accepts the file.
+    #[derive(Default)]
+    struct Later {
+        calls: Mutex<Vec<Instant>>,
+    }
+
+    impl UploadBackend for Later {
+        fn id(&self) -> &'static str {
+            IRONMEMO_BACKEND
+        }
+
+        fn upload(&self, request: &UploadRequest, _progress: &dyn Fn(u64, u64)) -> PipelineResult<UploadOutcome> {
+            let mut calls = lock(&self.calls);
+            calls.push(Instant::now());
+            if calls.len() == 1 {
+                return Ok(UploadOutcome::RetryLater { after_ms: 60_000, reason: "Busy.".into(), resume: UploadResume::default() });
+            }
+            Ok(UploadOutcome::Uploaded(UploadReceipt {
+                backend: IRONMEMO_BACKEND.into(),
+                remote_id: "remote-1".into(),
+                bytes: request.file_size,
+                sha256_hex: request.sha256_hex.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn upload_on_a_queued_recording_starts_it_at_once() {
+        // D104: "Retry now" on a job due a minute ahead starts it within a second.
+        let dir = TestDir::new("wiring-retry-now");
+        let backend = Arc::new(Later::default());
+        let harness = harness_with_uploader(&dir, backend.clone(), &["rec-a"]);
+        harness.state.tokens.save_refresh_token("refresh-value").expect("signed in");
+        let services = harness.state.services().expect("services");
+        let state_of = || services.history.get("rec-a").expect("history").map(|r| r.state);
+        crate::commands::upload(&harness.state, "rec-a").expect("queued");
+        let waiting = wait_until(Duration::from_secs(10), || lock(&backend.calls).len() == 1 && state_of() == Some(RecordingState::Queued));
+        assert!(waiting, "the first attempt asked to come back in a minute: {:?}", state_of());
+
+        let pressed = Instant::now();
+        let info = crate::commands::upload(&harness.state, "rec-a").expect("retried");
+        assert_eq!(info.state, RecordingState::Queued);
+        assert!(wait_until(Duration::from_secs(3), || lock(&backend.calls).len() == 2), "the job waited for its retry time");
+        let started = lock(&backend.calls)[1];
+        assert!(started.duration_since(pressed) < Duration::from_secs(1), "started {:?} after the press", started.duration_since(pressed));
+        assert!(wait_until(Duration::from_secs(10), || state_of() == Some(RecordingState::Uploaded)));
+        services.uploads.shutdown();
+    }
 }

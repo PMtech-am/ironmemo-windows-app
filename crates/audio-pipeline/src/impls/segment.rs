@@ -99,7 +99,17 @@ impl SegmentWriter {
             }
         }
         let file = OpenOptions::new().write(true).create_new(true).open(&meta.path)?;
-        let writer = OggOpusWriter::new(file, random_serial()?, &head, &opus_tags)?;
+        // D86: the file is ours from here on; a failure before the writer exists must not leave a stub behind
+        // (the next attempt at this path would fail on `create_new`). The handle is closed when `new` returns.
+        let writer = match random_serial().and_then(|serial| OggOpusWriter::new(file, serial, &head, &opus_tags)) {
+            Ok(writer) => writer,
+            Err(e) => {
+                if let Err(remove) = fs::remove_file(&meta.path) {
+                    tracing::warn!(recording = %meta.recording_id, segment = meta.index, error = %remove, "could not remove a half-written segment");
+                }
+                return Err(e);
+            }
+        };
         let mut meta = meta.clone();
         meta.duration_samples = 0;
         meta.bytes = 0;

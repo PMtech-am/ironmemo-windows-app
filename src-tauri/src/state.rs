@@ -12,6 +12,7 @@ use crate::account::AccountCache;
 use crate::auth::token_store::TokenStore;
 use crate::auth::{AuthManager, OAuthConfig};
 use crate::credits::CreditsWatch;
+use crate::events::EventMemory;
 use crate::paths::Paths;
 use crate::services::Services;
 use crate::settings::SettingsStore;
@@ -53,6 +54,9 @@ pub struct AppState {
     pub auth: AuthManager,
     /// Events to the UI and the tray.
     pub events: Arc<dyn EventSink>,
+    /// What `events` delivered last: the status (answered while an engine call holds the recorder, D118) and the active
+    /// upload warnings (part of the status a window reads, D91).
+    pub memory: Arc<EventMemory>,
     /// Tray and indicator thread.
     pub reactor: ReactorHandle,
     /// Last account numbers fetched from the API.

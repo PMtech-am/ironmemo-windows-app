@@ -21,8 +21,10 @@ export function when(ms: number, t: Dict, now: Date = new Date()): string {
   const d = new Date(ms);
   const time = d.toLocaleTimeString(t.locale, { hour: '2-digit', minute: '2-digit', hour12: false });
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  // The calendar day before, not 24 h: around a DST change yesterday has 23 or 25 hours (D108).
+  const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
   if (ms >= startOfToday) return t.history.today(time);
-  if (ms >= startOfToday - 86_400_000) return t.history.yesterday(time);
+  if (ms >= startOfYesterday) return t.history.yesterday(time);
   const day = String(d.getDate()).padStart(2, '0');
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const year = d.getFullYear() === now.getFullYear() ? '' : `.${d.getFullYear()}`;

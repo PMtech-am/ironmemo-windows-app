@@ -647,4 +647,17 @@ impl UploadJournal for SqliteOutbox {
         tx.commit().map_err(db)?;
         Ok(ParkedJobs { jobs, failed })
     }
+
+    fn upload_job(&self, recording_id: &str) -> Result<Option<UploadJob>> {
+        let sql = format!("SELECT {UPLOAD_COLUMNS} FROM uploads WHERE recording_id = ?1");
+        self.conn.query_row(&sql, params![recording_id], job_from_row).optional().map_err(db)
+    }
+
+    fn failed_recordings(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM recordings WHERE state = ?1", params![state_str(RecordingState::Failed)], |r| r.get(0))
+            .map_err(db)?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
 }

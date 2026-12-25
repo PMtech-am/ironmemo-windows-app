@@ -168,3 +168,17 @@ fn segment_writer_flushes_pages_within_one_second() {
     }
     assert_eq!(pcm.len(), 60 * OPUS_FRAME_SAMPLES * 2);
 }
+
+#[test]
+fn a_failed_segment_start_leaves_no_file_behind() {
+    // D86: the BOS page is already on disk when the comment header turns out invalid.
+    let dir = temp_dir("segment-start-fails");
+    let m = meta(dir.path(), 0);
+    let bad = [("BAD=NAME".to_string(), "x".to_string())];
+    let err = SegmentWriter::create(&m, 312, &bad).err().expect("an invalid comment name fails");
+    assert!(err.to_string().contains("invalid comment field name"), "{err}");
+    assert!(!m.path.exists(), "the half-written segment file was removed");
+    // The path is free again for the next attempt.
+    drop(SegmentWriter::create(&m, 312, &[]).expect("create again"));
+    assert!(m.path.exists());
+}

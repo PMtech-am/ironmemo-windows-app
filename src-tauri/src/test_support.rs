@@ -5,26 +5,27 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use audio_pipeline::ipc::{
-    AppEvent, AppSource, Bookmark, ExportFormat, ExportResult, IpcError, MicrophoneInfo, Phase, PlatformCapabilities,
+    AppEvent, AppSource, Bookmark, ExportFormat, ExportResult, Hotkeys, IpcError, MicrophoneInfo, Phase, PlatformCapabilities,
     ProcessCaptureSupport, RecorderStatus, RecordingInfo, RecordingState, SourceKind, SourceSpec, StartRequest,
 };
 use audio_pipeline::{
-    AudioBlock, AudioPlatform, BlockFlags, CaptureSource, EngineConfig, EventSink, PipelineError, Recorder, Result as PipelineResult,
-    SourceHealth, StreamFormat,
+    AccountApi, AudioBlock, AudioPlatform, BlockFlags, CaptureSource, EngineConfig, EventSink, PipelineError, Recorder,
+    Result as PipelineResult, SourceHealth, StreamFormat,
 };
 
 use crate::auth::token_store::{MemoryBackend, TokenStore};
 use crate::auth::AuthManager;
 use crate::credits::CreditsWatch;
+use crate::events::{EventMemory, RememberingSink};
 use crate::paths::Paths;
 use crate::services::{engine_config, Exporter, HistoryStore, RecorderFactory, Services, UploadQueue};
 use crate::settings::{default_settings, SettingsStore};
 use crate::state::{idle_status, AppState, IndicatorState};
-use crate::tray_state::{ReactorHandle, ReactorMsg};
+use crate::tray_state::{tray_relevant, ReactorHandle, ReactorMsg, TrayTracker, TrayView};
 use crate::util::lock;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -59,13 +60,73 @@ impl Drop for TestDir {
     }
 }
 
-/// Event sink that keeps every event.
+/// Polls `done` every 5 ms until it holds or `timeout` passes; returns whether it held.
+pub fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// How long [`Gate::wait`] waits at most, so a broken test fails instead of hanging.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Holds a fake call (a recorder's stop, an account query) until the test opens it.
+#[derive(Default)]
+pub struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    entered: bool,
+    open: bool,
+}
+
+impl Gate {
+    /// Called by the fake: note that the call arrived, then wait until the gate opens (at most [`GATE_TIMEOUT`]).
+    pub fn wait(&self) {
+        let mut state = lock(&self.state);
+        state.entered = true;
+        self.changed.notify_all();
+        let waited = self.changed.wait_timeout_while(state, GATE_TIMEOUT, |s| !s.open);
+        drop(waited.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Whether a call arrived within `timeout`.
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let state = lock(&self.state);
+        let waited = self.changed.wait_timeout_while(state, timeout, |s| !s.entered);
+        waited.unwrap_or_else(PoisonError::into_inner).0.entered
+    }
+
+    /// Let every waiting and later call through.
+    pub fn open(&self) {
+        lock(&self.state).open = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Event sink that keeps every event and, like the app's sink, passes the tray-relevant ones to the tray channel.
 #[derive(Default)]
 pub struct CollectingSink {
     events: Mutex<Vec<AppEvent>>,
+    tray: Option<ReactorHandle>,
 }
 
 impl CollectingSink {
+    /// A sink that also forwards status, warnings and upload progress to `tray`.
+    pub fn forwarding(tray: ReactorHandle) -> Self {
+        Self { events: Mutex::default(), tray: Some(tray) }
+    }
+
     /// Events so far.
     pub fn events(&self) -> Vec<AppEvent> {
         lock(&self.events).clone()
@@ -74,7 +135,87 @@ impl CollectingSink {
 
 impl EventSink for CollectingSink {
     fn emit(&self, event: AppEvent) {
+        if let Some(tray) = self.tray.as_ref().filter(|_| tray_relevant(&event)) {
+            tray.event(event.clone());
+        }
         lock(&self.events).push(event);
+    }
+}
+
+/// Behaviour the tests switch on in the fakes after the harness is built.
+#[derive(Default)]
+pub struct FakeHooks {
+    /// The fake recorder's `stop` waits at this gate (a stop that waits for the disk, D118).
+    stop_gate: Mutex<Option<Arc<Gate>>>,
+    /// The fake upload queue's `shutdown` runs this once (quit tests).
+    on_shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Start with Windows and the other side effects of `update_settings`, recorded instead of performed: the real
+/// registry Run keys are never touched in tests.
+#[derive(Default)]
+pub struct FakeEffects {
+    /// The process counts as elevated.
+    elevated: bool,
+    /// A Run value for every user exists; like the unelevated removal of the plugin, `set(false)` leaves it.
+    machine_entry: bool,
+    enabled: AtomicBool,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeEffects {
+    /// Effects of a run that is `elevated` and/or finds a Run value for every user (`machine_entry`).
+    pub fn new(elevated: bool, machine_entry: bool) -> Self {
+        Self { elevated, machine_entry, ..Self::default() }
+    }
+
+    /// Calls so far (`autostart on|off`, `hotkeys ...`, `restore hotkeys`, `create <folder>`).
+    pub fn calls(&self) -> Vec<String> {
+        lock(&self.calls).clone()
+    }
+
+    fn note(&self, call: String) {
+        lock(&self.calls).push(call);
+    }
+}
+
+impl crate::shell::Autostart for FakeEffects {
+    fn is_enabled(&self) -> Result<bool, String> {
+        Ok(self.enabled.load(Ordering::SeqCst) || self.machine_entry)
+    }
+
+    fn set(&self, enabled: bool) -> Result<(), String> {
+        self.note(format!("autostart {}", if enabled { "on" } else { "off" }));
+        self.enabled.store(enabled, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn elevated(&self) -> bool {
+        self.elevated
+    }
+
+    fn machine_entry(&self) -> bool {
+        self.machine_entry
+    }
+}
+
+impl crate::shell::SettingsEffects for FakeEffects {
+    fn autostart(&self) -> &dyn crate::shell::Autostart {
+        self
+    }
+
+    fn register_hotkeys(&self, hotkeys: &Hotkeys) -> Result<(), String> {
+        self.note(format!("hotkeys {} {} {}", hotkeys.start_stop, hotkeys.bookmark, hotkeys.pause_resume));
+        Ok(())
+    }
+
+    fn restore_hotkeys(&self, _hotkeys: &Hotkeys) {
+        self.note("restore hotkeys".into());
+    }
+
+    fn create_folder(&self, dir: &Path) -> std::io::Result<()> {
+        self.note(format!("create {}", dir.display()));
+        Ok(())
     }
 }
 
@@ -238,14 +379,15 @@ type Store = Arc<Mutex<Vec<RecordingInfo>>>;
 struct FakeRecorder {
     log: Log,
     store: Store,
+    hooks: Arc<FakeHooks>,
     status: RecorderStatus,
     current: Option<RecordingInfo>,
     counter: usize,
 }
 
 impl FakeRecorder {
-    fn new(log: Log, store: Store) -> Self {
-        Self { log, store, status: idle_status(240), current: None, counter: 0 }
+    fn new(log: Log, store: Store, hooks: Arc<FakeHooks>) -> Self {
+        Self { log, store, hooks, status: idle_status(240), current: None, counter: 0 }
     }
 
     fn note(&self, call: &str) {
@@ -317,6 +459,10 @@ impl Recorder for FakeRecorder {
 
     fn stop(&mut self) -> PipelineResult<RecordingInfo> {
         self.require(&[Phase::Recording, Phase::Paused])?;
+        let gate = lock(&self.hooks.stop_gate).clone();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         self.note("stop");
         let mut info = self.current.take().ok_or_else(|| PipelineError::InvalidState("no recording".into()))?;
         info.state = RecordingState::SavedLocal;
@@ -346,13 +492,14 @@ impl Recorder for FakeRecorder {
 struct FakeFactory {
     log: Log,
     store: Store,
+    hooks: Arc<FakeHooks>,
     builds: Arc<AtomicUsize>,
 }
 
 impl RecorderFactory for FakeFactory {
     fn build(&self, _config: EngineConfig) -> PipelineResult<Box<dyn Recorder>> {
         self.builds.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FakeRecorder::new(self.log.clone(), self.store.clone())))
+        Ok(Box::new(FakeRecorder::new(self.log.clone(), self.store.clone(), self.hooks.clone())))
     }
 }
 
@@ -396,6 +543,7 @@ impl HistoryStore for FakeHistory {
 struct FakeUploads {
     log: Log,
     store: Store,
+    hooks: Arc<FakeHooks>,
 }
 
 impl FakeUploads {
@@ -435,6 +583,10 @@ impl UploadQueue for FakeUploads {
 
     fn shutdown(&self) {
         lock(&self.log).push("shutdown".into());
+        let hook = lock(&self.hooks.on_shutdown).take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -451,35 +603,81 @@ impl Exporter for FakeExporter {
     }
 }
 
-/// An `AppState` with fakes (or without an engine), its folder and the shared call log.
+/// What the fake services of a harness share with it.
+struct FakeParts<'a> {
+    paths: &'a Paths,
+    settings: &'a SettingsStore,
+    log: &'a Log,
+    builds: &'a Arc<AtomicUsize>,
+    store: &'a Store,
+    hooks: &'a Arc<FakeHooks>,
+    /// The sink the real outbox and uploader of the wiring tests report to.
+    #[cfg_attr(not(feature = "integrated"), allow(dead_code))]
+    events: &'a Arc<dyn EventSink>,
+}
+
+impl FakeParts<'_> {
+    /// Every service faked; sources play `signal`.
+    fn services(&self, signal: Vec<f32>) -> Services {
+        Services {
+            platform: Arc::new(FakePlatform::with_signal(signal)),
+            recorder: Mutex::new(Box::new(FakeRecorder::new(self.log.clone(), self.store.clone(), self.hooks.clone()))),
+            recorder_config: Mutex::new(engine_config(self.paths, &self.settings.get())),
+            factory: Box::new(FakeFactory {
+                log: self.log.clone(),
+                store: self.store.clone(),
+                hooks: self.hooks.clone(),
+                builds: self.builds.clone(),
+            }),
+            history: Box::new(FakeHistory { store: self.store.clone() }),
+            uploads: Box::new(FakeUploads { log: self.log.clone(), store: self.store.clone(), hooks: self.hooks.clone() }),
+            exporter: Box::new(FakeExporter),
+            account: None,
+        }
+    }
+}
+
+/// An `AppState` with fakes (or without an engine), its folder, the shared call log, the events it emitted and the
+/// tray as the tray thread would see it.
 pub struct Harness {
     /// The state under test.
-    pub state: AppState,
+    pub state: Arc<AppState>,
+    sink: Arc<CollectingSink>,
     log: Log,
     builds: Arc<AtomicUsize>,
-    _reactor: Receiver<ReactorMsg>,
+    store: Store,
+    hooks: Arc<FakeHooks>,
+    /// What the shell sent to the tray thread, and the tray folded from it (`tray_view`, wiring tests).
+    #[cfg_attr(not(feature = "integrated"), allow(dead_code))]
+    tray: Mutex<(Receiver<ReactorMsg>, TrayTracker)>,
     _dir: TestDir,
 }
 
 impl Harness {
-    fn new(
-        make_services: impl FnOnce(&Paths, &crate::settings::SettingsStore, &Log, &Arc<AtomicUsize>) -> Result<Services, IpcError>,
-    ) -> Self {
+    fn new(make_services: impl FnOnce(&FakeParts<'_>) -> Result<Services, IpcError>) -> Self {
         let dir = TestDir::new("harness");
         let paths = Paths::new(dir.path().join("data"));
         let settings = SettingsStore::with_value(paths.settings_file(), default_settings(&dir.path().join("recordings")));
         let log: Log = Arc::default();
         let builds = Arc::new(AtomicUsize::new(0));
-        let services = make_services(&paths, &settings, &log, &builds);
+        let store: Store = Arc::default();
+        let hooks = Arc::new(FakeHooks::default());
         let (reactor, rx) = ReactorHandle::channel();
-        let state = AppState {
+        let sink = Arc::new(CollectingSink::forwarding(reactor.clone()));
+        let memory = Arc::new(EventMemory::default());
+        let events: Arc<dyn EventSink> = Arc::new(RememberingSink::new(memory.clone(), sink.clone()));
+        let parts =
+            FakeParts { paths: &paths, settings: &settings, log: &log, builds: &builds, store: &store, hooks: &hooks, events: &events };
+        let services = make_services(&parts);
+        let state = Arc::new(AppState {
             paths,
             settings,
             services,
             tokens: Arc::new(TokenStore::new(Box::new(MemoryBackend::default()), None)),
             oauth: None,
             auth: AuthManager::new(),
-            events: Arc::new(CollectingSink::default()),
+            events,
+            memory,
             reactor,
             account: Mutex::default(),
             credits: CreditsWatch::default(),
@@ -487,29 +685,44 @@ impl Harness {
             hotkeys: Mutex::default(),
             quitting: AtomicBool::new(false),
             auto_upload: Mutex::default(),
-        };
-        Self { state, log, builds, _reactor: rx, _dir: dir }
+        });
+        Self { state, sink, log, builds, store, hooks, tray: Mutex::new((rx, TrayTracker::new())), _dir: dir }
     }
 
     /// A build without the audio engine.
     pub fn without_engine() -> Self {
-        Self::new(|_, _, _, _| Err(crate::error::engine_not_linked()))
+        Self::new(|_| Err(crate::error::engine_not_linked()))
     }
 
     /// Fake engine services.
     pub fn with_engine() -> Self {
-        Self::new(|paths, settings, log, builds| {
-            let store: Store = Arc::default();
-            Ok(Services {
-                platform: Arc::new(FakePlatform::with_signal(Vec::new())),
-                recorder: Mutex::new(Box::new(FakeRecorder::new(log.clone(), store.clone()))),
-                recorder_config: Mutex::new(engine_config(paths, &settings.get())),
-                factory: Box::new(FakeFactory { log: log.clone(), store: store.clone(), builds: builds.clone() }),
-                history: Box::new(FakeHistory { store: store.clone() }),
-                uploads: Box::new(FakeUploads { log: log.clone(), store }),
-                exporter: Box::new(FakeExporter),
-                account: None,
-            })
+        Self::with_engine_signal(Vec::new())
+    }
+
+    /// Fake engine services whose every source plays `signal` (self-tests).
+    pub fn with_engine_signal(signal: Vec<f32>) -> Self {
+        Self::new(move |parts| Ok(parts.services(signal)))
+    }
+
+    /// Fake engine services with `account` as the account API (credits checks).
+    pub fn with_account(account: Arc<dyn AccountApi>) -> Self {
+        Self::new(move |parts| {
+            let mut services = parts.services(Vec::new());
+            services.account = Some(account);
+            Ok(services)
+        })
+    }
+
+    /// Fake recorder, platform and exporter around the history and upload queue `make` builds from the harness's event
+    /// sink (the real outbox and uploader in the wiring tests).
+    #[cfg_attr(not(feature = "integrated"), allow(dead_code))]
+    pub fn with_queue(make: impl FnOnce(&Arc<dyn EventSink>) -> (Box<dyn HistoryStore>, Box<dyn UploadQueue>)) -> Self {
+        Self::new(move |parts| {
+            let mut services = parts.services(Vec::new());
+            let (history, uploads) = make(parts.events);
+            services.history = history;
+            services.uploads = uploads;
+            Ok(services)
         })
     }
 
@@ -521,5 +734,45 @@ impl Harness {
     /// Recorders built by the factory.
     pub fn builds(&self) -> usize {
         self.builds.load(Ordering::SeqCst)
+    }
+
+    /// Events emitted so far (by the shell and by the services through the state's sink).
+    pub fn events(&self) -> Vec<AppEvent> {
+        self.sink.events()
+    }
+
+    /// Put a recording into the fake history (the stored rows of an earlier session).
+    pub fn insert_recording(&self, info: RecordingInfo) {
+        lock(&self.store).push(info);
+    }
+
+    /// From now on the fake recorder's `stop` waits at the returned gate until the test opens it.
+    pub fn hold_stop(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *lock(&self.hooks.stop_gate) = Some(gate.clone());
+        gate
+    }
+
+    /// The fake upload queue runs `hook` once inside its `shutdown`.
+    pub fn on_uploads_shutdown(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.hooks.on_shutdown) = Some(Box::new(hook));
+    }
+
+    /// The tray after every message the shell sent to the tray thread so far (events and deleted recordings), folded
+    /// like the tray thread does.
+    #[cfg_attr(not(feature = "integrated"), allow(dead_code))]
+    pub fn tray_view(&self) -> TrayView {
+        let mut tray = lock(&self.tray);
+        let (rx, tracker) = &mut *tray;
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                ReactorMsg::Event(event) => {
+                    tracker.apply(&event);
+                }
+                ReactorMsg::Forget(id) => tracker.forget_recording(&id),
+                ReactorMsg::LanguageChanged | ReactorMsg::Shutdown => {}
+            }
+        }
+        tracker.view()
     }
 }

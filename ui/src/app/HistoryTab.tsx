@@ -2,6 +2,8 @@
 import { useEffect, useState } from 'react';
 import type { RecordingInfo } from '../contract/ipc';
 import { Banner, MoreIcon } from './components';
+import { stoppedByError } from './displayRules';
+import { stopError, stopErrorText } from './endOfRecording';
 import { hms, when } from './format';
 import { call, isEngineMissing } from './ipc';
 import { useModel } from './model';
@@ -14,7 +16,13 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
   const [confirm, setConfirm] = useState(false);
   const pill = statusPill(t, r, uploadPercent(m, r.id));
   const running = r.state === 'recording' || r.state === 'paused';
-  const canSend = r.state === 'savedLocal' || r.state === 'interrupted' || r.state === 'queued';
+  // A recording without audio (an engine error before anything was sealed) has nothing to upload or export (D103).
+  const uploadable = r.durationMs > 0;
+  const canSend = uploadable && (r.state === 'savedLocal' || r.state === 'interrupted' || r.state === 'queued');
+  // The cause of a failed upload, or of the engine error that stopped an `interrupted` recording (D103). A recording
+  // repaired after a crash carries the repair text instead, which its pill already says (WP2a2).
+  const stopped = stoppedByError(r) ? stopError(r) : null;
+  const errorText = stopped ? stopErrorText(t, stopped) : r.state === 'failed' ? r.lastError : null;
 
   const send = async () => {
     if (!m.account?.signedIn) {
@@ -54,7 +62,11 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
           {t.history.bookmarks}: {r.bookmarks.map((b) => (b.label ? `${hms(b.atMs)} — ${b.label}` : hms(b.atMs))).join('; ')}
         </span>
       )}
-      {r.state === 'failed' && r.lastError && <span className="muted err-text">{r.lastError}</span>}
+      {errorText && (
+        <span className="muted err-text" title={stopped && errorText !== stopped ? stopped : undefined}>
+          {errorText}
+        </span>
+      )}
       {confirm ? (
         <Banner
           kind="warn"
@@ -67,7 +79,7 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
         </Banner>
       ) : (
         <div className="grid">
-          {r.state === 'failed' && (
+          {r.state === 'failed' && uploadable && (
             <button type="button" className="btn primary" data-retry={r.id} onClick={() => void send()}>
               {t.common.retry}
             </button>
@@ -77,9 +89,11 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
               {t.history.send}
             </button>
           )}
-          <button type="button" className="btn" data-exp={r.id} disabled={running} onClick={() => void exportRecording(m, r.id, 'opus')}>
-            {t.history.export}
-          </button>
+          {uploadable && (
+            <button type="button" className="btn" data-exp={r.id} disabled={running} onClick={() => void exportRecording(m, r.id, 'opus')}>
+              {t.history.export}
+            </button>
+          )}
           <button
             type="button"
             className="btn icon"
@@ -94,9 +108,11 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
       )}
       {menu && !confirm && (
         <div className="menu" role="menu">
-          <button type="button" role="menuitem" onClick={() => void exportRecording(m, r.id, 'wav')} disabled={running}>
-            {t.saved.exportWav}
-          </button>
+          {uploadable && (
+            <button type="button" role="menuitem" onClick={() => void exportRecording(m, r.id, 'wav')} disabled={running}>
+              {t.saved.exportWav}
+            </button>
+          )}
           <button type="button" role="menuitem" onClick={() => void call('open_recordings_folder', { id: r.id }).catch(m.fail)}>
             {t.saved.openFolder}
           </button>

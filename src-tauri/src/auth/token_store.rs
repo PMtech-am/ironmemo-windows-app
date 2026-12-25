@@ -8,8 +8,15 @@
 //! shortly before it expires. `clear` (logout) deletes every entry. A refresh that was already on the network
 //! when the user signed out or signed in again is discarded (sign-in generation counter). Credential Manager sits
 //! behind [`CredentialBackend`]; tests use [`MemoryBackend`] and never touch the real store.
+//!
+//! A renewal keeps the new grant in memory first and then writes the rotated refresh credential (D106): when
+//! Credential Manager refuses the write, the server has already retired the old credential, so the new one stays in
+//! memory, the next renewal sends it, and it is written again before that renewal and at quit. A renewal the sign-in
+//! server answers with something unusable (not a network failure, not a refused grant) is retried as a transient
+//! failure [`RENEWAL_FAILURES_BEFORE_SIGN_IN`] times, then reported as "sign in again" (LB15). Whether the account is
+//! signed in is read from Credential Manager once and then kept by every write and removal (LB15).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +43,9 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const MAX_ACCESS_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// Hex characters of the SHA-256 prefix kept in the chunk marker.
 const MARKER_HASH_HEX: usize = 16;
+/// Renewals in a row the sign-in server answered with something unusable (LB15) before the uploads are told to wait
+/// for a new sign-in instead of retrying as if offline.
+pub const RENEWAL_FAILURES_BEFORE_SIGN_IN: u32 = 3;
 
 /// Credential store failure (no secret in the message).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -206,7 +216,7 @@ struct AccessCredential {
 /// Refresh credential in the OS store, access credential in memory.
 ///
 /// Lock order: `refresh_serial` (held across the network refresh) before `writes` (held only while the stores
-/// change) before `access`.
+/// change) before `access`, `unsaved` and `signed_in` (each held alone, never two at once).
 pub struct TokenStore {
     backend: Box<dyn CredentialBackend>,
     endpoint: Option<Arc<dyn TokenEndpoint>>,
@@ -216,6 +226,14 @@ pub struct TokenStore {
     /// Bumped by every sign-in and logout (before the stores change); a refresh result from an older generation is
     /// dropped, and the uploader parks an upload that started under another generation (decision D47).
     generation: AtomicU64,
+    /// A rotated refresh credential Credential Manager did not take (D106): the valid one, sent by the next renewal and
+    /// written again before it and at quit. Changed under `writes`.
+    unsaved: Mutex<Option<String>>,
+    /// Whether a refresh credential is stored, as far as this process knows (LB15); `None` until the first read and
+    /// after a write or removal that failed half-way. Changed under `writes`.
+    signed_in: Mutex<Option<bool>>,
+    /// Renewals in a row the sign-in server answered with something unusable (LB15).
+    renewal_failures: AtomicU32,
 }
 
 impl TokenStore {
@@ -228,6 +246,9 @@ impl TokenStore {
             refresh_serial: Mutex::new(()),
             writes: Mutex::new(()),
             generation: AtomicU64::new(0),
+            unsaved: Mutex::new(None),
+            signed_in: Mutex::new(None),
+            renewal_failures: AtomicU32::new(0),
         }
     }
 
@@ -247,6 +268,13 @@ impl TokenStore {
     /// last; leftover chunks of a longer previous value are removed afterwards (best effort: `clear` removes any
     /// orphan at logout).
     pub fn save_refresh_token(&self, value: &str) -> Result<(), CredentialError> {
+        let saved = self.write_refresh_token(value);
+        // A failed write may have left the store half-written: it is read again when asked (LB15).
+        *lock(&self.signed_in) = saved.is_ok().then_some(true);
+        saved
+    }
+
+    fn write_refresh_token(&self, value: &str) -> Result<(), CredentialError> {
         let previous_chunks = self.backend.get(KEYRING_ACCOUNT)?.as_deref().and_then(parse_marker).map_or(0, |m| m.count);
         let chunk_count = if utf16_len(value) <= CHUNK_UTF16_UNITS && !value.starts_with(CHUNK_MARKER_PREFIX) {
             self.backend.set(KEYRING_ACCOUNT, value)?;
@@ -295,45 +323,125 @@ impl TokenStore {
         Ok(Some(value))
     }
 
-    /// A refresh credential is stored (the account counts as signed in).
+    /// A refresh credential is stored, or a renewed one waits in memory for its write (D106): the account counts as
+    /// signed in. Credential Manager is read once; afterwards every write and removal keeps the answer (LB15). A read
+    /// that fails is not kept.
     pub fn is_signed_in(&self) -> bool {
-        self.load_refresh_token().ok().flatten().is_some()
+        if lock(&self.unsaved).is_some() {
+            return true;
+        }
+        if let Some(known) = *lock(&self.signed_in) {
+            return known;
+        }
+        let _writes = lock(&self.writes);
+        if let Some(known) = *lock(&self.signed_in) {
+            return known;
+        }
+        match self.read_stored() {
+            Ok(value) => value.is_some(),
+            Err(err) => {
+                tracing::warn!(error = %err, "the stored sign-in could not be read");
+                false
+            }
+        }
     }
 
-    /// Keep the result of a code exchange (a new sign-in: refreshes still on the network are discarded).
+    /// The stored refresh credential; the answer also settles [`Self::is_signed_in`]. The caller holds `writes`.
+    fn read_stored(&self) -> Result<Option<String>, CredentialError> {
+        let value = self.load_refresh_token()?;
+        *lock(&self.signed_in) = Some(value.is_some());
+        Ok(value)
+    }
+
+    /// Keep the result of a code exchange (a new sign-in: refreshes still on the network are discarded). A sign-in
+    /// Credential Manager did not take fails and leaves nothing of it in memory.
     pub fn store_grant(&self, grant: &TokenGrant) -> Result<(), CredentialError> {
         let _writes = lock(&self.writes);
         // Before the write: an upload that reads the new credential must already see the new generation.
         self.next_generation();
-        self.write_grant(grant)
+        let stored = self.write_grant(grant);
+        if stored.is_err() {
+            *lock(&self.unsaved) = None;
+            *lock(&self.access) = None;
+        }
+        stored
     }
 
     /// Move the account generation and drop the access credential in one step (D71): whoever sees the new generation
-    /// can no longer get the previous sign-in's access credential from memory.
+    /// can no longer get the previous sign-in's access credential from memory. A renewed credential of the previous
+    /// sign-in still waiting for its write goes with it (D106). The caller holds `writes`.
     fn next_generation(&self) {
+        *lock(&self.unsaved) = None;
+        self.renewal_failures.store(0, Ordering::SeqCst);
         let mut access = lock(&self.access);
         *access = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Keep a refresh result unless a sign-in or logout happened since `generation` was read.
-    fn store_refreshed(&self, grant: &TokenGrant, generation: u64) -> Result<bool, CredentialError> {
+    /// Keep a refresh result unless a sign-in or logout happened since `generation` was read; `false` when it was
+    /// dropped. A rotated refresh credential Credential Manager did not take stays in memory (D106): the server has
+    /// retired the old one, so the next renewal must send the new one.
+    fn store_refreshed(&self, grant: &TokenGrant, generation: u64) -> bool {
         let _writes = lock(&self.writes);
         if self.generation.load(Ordering::SeqCst) != generation {
-            return Ok(false);
+            return false;
         }
-        self.write_grant(grant).map(|()| true)
+        if let Err(err) = self.write_grant(grant) {
+            tracing::warn!(error = %err, "the renewed sign-in could not be stored; it is kept in memory and stored later");
+        }
+        true
     }
 
+    /// Keep a grant: memory first (the access credential, a rotated refresh credential as `unsaved`), then the refresh
+    /// credential to Credential Manager (D106). A failed write leaves it in `unsaved` and is returned; the caller
+    /// decides (a sign-in fails, a renewal goes on). The caller holds `writes`.
     fn write_grant(&self, grant: &TokenGrant) -> Result<(), CredentialError> {
-        if let Some(refresh) = grant.refresh_token.as_deref().filter(|r| !r.is_empty()) {
-            self.save_refresh_token(refresh)?;
-        }
         let lifetime = grant.expires_in.min(MAX_ACCESS_LIFETIME).saturating_sub(EXPIRY_MARGIN).max(Duration::from_secs(5));
         let now = Instant::now();
         let renew_at = now.checked_add(lifetime).unwrap_or(now);
         *lock(&self.access) = Some(AccessCredential { value: grant.access_token.clone(), renew_at });
+        let Some(refresh) = grant.refresh_token.as_deref().filter(|r| !r.is_empty()) else {
+            return Ok(());
+        };
+        *lock(&self.unsaved) = Some(refresh.to_string());
+        self.save_refresh_token(refresh)?;
+        *lock(&self.unsaved) = None;
         Ok(())
+    }
+
+    /// Write a rotated refresh credential Credential Manager did not take before (D106) and return it, stored or still
+    /// waiting, for the renewal; `None` when none waits. The caller holds `writes`.
+    fn store_unsaved_locked(&self) -> Option<String> {
+        let value = lock(&self.unsaved).clone()?;
+        match self.save_refresh_token(&value) {
+            Ok(()) => {
+                *lock(&self.unsaved) = None;
+                tracing::info!("the renewed sign-in was stored");
+            }
+            Err(err) => tracing::warn!(error = %err, "the renewed sign-in still cannot be stored; it stays in memory"),
+        }
+        Some(value)
+    }
+
+    /// One more write of a renewed sign-in that still waits in memory (quit, the end of the Windows session), so it
+    /// survives the restart (D106).
+    pub fn store_pending(&self) {
+        let _writes = lock(&self.writes);
+        self.store_unsaved_locked();
+    }
+
+    /// LB15: a renewal the sign-in server answered with something unusable. Retried as a transient failure a few times
+    /// in a row, then reported as "sign in again": the uploads park with that message instead of waiting as if
+    /// offline for ever.
+    fn renewal_failed(&self, err: &AuthError) -> PipelineError {
+        let failures = self.renewal_failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if failures >= RENEWAL_FAILURES_BEFORE_SIGN_IN {
+            tracing::warn!(error = %err, failures, "the sign-in cannot be renewed; the uploads wait for a new sign-in");
+            PipelineError::AuthRequired
+        } else {
+            tracing::info!(error = %err, failures, "the sign-in could not be renewed; trying again");
+            PipelineError::Network(err.to_string())
+        }
     }
 
     /// Logout: delete the main entry and every chunk (also orphans of an interrupted write), drop the access
@@ -363,11 +471,19 @@ impl TokenStore {
         if let Err(e) = self.backend.delete(KEYRING_ACCOUNT) {
             first_error.get_or_insert(e);
         }
+        // A removal that failed half-way is read again when asked (LB15).
+        *lock(&self.signed_in) = first_error.is_none().then_some(false);
         first_error.map_or(Ok(()), Err)
     }
 
     fn fresh_access(&self) -> Option<String> {
         lock(&self.access).as_ref().filter(|a| Instant::now() < a.renew_at).map(|a| a.value.clone())
+    }
+
+    /// The access credential reaches its renewal time now (tests).
+    #[cfg(test)]
+    fn expire_access(&self) {
+        *lock(&self.access) = None;
     }
 }
 
@@ -388,7 +504,13 @@ impl TokenProvider for TokenStore {
             if let Some(value) = self.fresh_access() {
                 return Ok(Some(value));
             }
-            (self.generation.load(Ordering::SeqCst), self.load_refresh_token().map_err(|e| PipelineError::Storage(e.to_string()))?)
+            let generation = self.generation.load(Ordering::SeqCst);
+            // D106: a rotated credential that is not stored yet is the valid one; it is written again first.
+            let refresh = match self.store_unsaved_locked() {
+                Some(unsaved) => Some(unsaved),
+                None => self.read_stored().map_err(|e| PipelineError::Storage(e.to_string()))?,
+            };
+            (generation, refresh)
         };
         let Some(refresh) = refresh else {
             return Ok(None);
@@ -398,7 +520,8 @@ impl TokenProvider for TokenStore {
         };
         match endpoint.refresh(&refresh) {
             Ok(grant) => {
-                if self.store_refreshed(&grant, generation).map_err(|e| PipelineError::Storage(e.to_string()))? {
+                self.renewal_failures.store(0, Ordering::SeqCst);
+                if self.store_refreshed(&grant, generation) {
                     Ok(Some(grant.access_token))
                 } else {
                     // Signed out or signed in again while the refresh was on the network.
@@ -413,7 +536,7 @@ impl TokenProvider for TokenStore {
                 Ok(self.fresh_access())
             }
             Err(AuthError::Network(message)) => Err(PipelineError::Network(message)),
-            Err(other) => Err(PipelineError::Network(other.to_string())),
+            Err(other) => Err(self.renewal_failed(&other)),
         }
     }
 }
@@ -717,5 +840,187 @@ mod tests {
         assert_ne!(stored.as_deref(), Some("refresh-a-rotated"), "account A came back over the new sign-in");
         assert_eq!(stored.as_deref(), Some("refresh-b"));
         assert_eq!(got.as_deref(), Some("access-b"));
+    }
+
+    /// Refuses the first `failures` writes (a busy or locked Credential Manager), then stores.
+    struct FlakyBackend {
+        inner: Arc<MemoryBackend>,
+        failures: AtomicUsize,
+    }
+
+    impl CredentialBackend for FlakyBackend {
+        fn get(&self, account: &str) -> Result<Option<String>, CredentialError> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), CredentialError> {
+            if self.failures.load(Ordering::SeqCst) > 0 {
+                self.failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(CredentialError("the credential store did not answer".into()));
+            }
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), CredentialError> {
+            self.inner.delete(account)
+        }
+    }
+
+    /// Renews every credential it is sent (rotating it to `<old>+`) and keeps what it was sent.
+    #[derive(Default)]
+    struct RotatingEndpoint {
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl TokenEndpoint for RotatingEndpoint {
+        fn exchange_code(&self, _code: &str, _verifier: &str) -> Result<TokenGrant, AuthError> {
+            Err(AuthError::Protocol("unused".into()))
+        }
+        fn refresh(&self, old: &str) -> Result<TokenGrant, AuthError> {
+            let mut sent = lock(&self.sent);
+            sent.push(old.to_string());
+            Ok(TokenGrant {
+                access_token: format!("access-{}", sent.len()),
+                refresh_token: Some(format!("{old}+")),
+                expires_in: Duration::from_secs(3600),
+            })
+        }
+    }
+
+    /// Signed in with `r0`; Credential Manager refuses the next `failures` writes.
+    fn flaky_store(failures: usize) -> (TokenStore, Arc<MemoryBackend>, Arc<RotatingEndpoint>) {
+        let memory = Arc::new(MemoryBackend::default());
+        memory.set(KEYRING_ACCOUNT, "r0").unwrap();
+        let endpoint = Arc::new(RotatingEndpoint::default());
+        let backend = FlakyBackend { inner: memory.clone(), failures: AtomicUsize::new(failures) };
+        (TokenStore::new(Box::new(backend), Some(endpoint.clone())), memory, endpoint)
+    }
+
+    #[test]
+    fn a_renewed_sign_in_the_store_refused_is_sent_by_the_next_renewal() {
+        // D106: the server retired `r0` when it issued `r0+`; a lost `r0+` would end the sign-in at the next renewal.
+        for failures in [1, 2] {
+            let (store, memory, endpoint) = flaky_store(failures);
+            assert_eq!(store.access_token().unwrap().as_deref(), Some("access-1"), "the renewal is used although its write failed");
+            assert_eq!(memory.raw(KEYRING_ACCOUNT).as_deref(), Some("r0"), "Credential Manager refused the write");
+            assert!(store.is_signed_in());
+            store.expire_access();
+            assert_eq!(store.access_token().unwrap().as_deref(), Some("access-2"));
+            assert_eq!(
+                *lock(&endpoint.sent),
+                vec!["r0".to_string(), "r0+".to_string()],
+                "{failures} refused write(s): the new one was sent"
+            );
+            assert_eq!(memory.raw(KEYRING_ACCOUNT).as_deref(), Some("r0++"), "stored once Credential Manager took it");
+        }
+    }
+
+    #[test]
+    fn a_renewed_sign_in_waiting_in_memory_is_stored_at_quit() {
+        let (store, memory, _endpoint) = flaky_store(1);
+        assert_eq!(store.access_token().unwrap().as_deref(), Some("access-1"));
+        assert_eq!(memory.raw(KEYRING_ACCOUNT).as_deref(), Some("r0"));
+        store.store_pending();
+        assert_eq!(memory.raw(KEYRING_ACCOUNT).as_deref(), Some("r0+"), "written at quit");
+        store.store_pending();
+        assert_eq!(memory.raw(KEYRING_ACCOUNT).as_deref(), Some("r0+"), "nothing waits any more");
+    }
+
+    #[test]
+    fn a_sign_in_the_store_refused_leaves_nothing_in_memory() {
+        let memory = Arc::new(MemoryBackend::default());
+        let store = TokenStore::new(Box::new(FlakyBackend { inner: memory.clone(), failures: AtomicUsize::new(1) }), None);
+        let grant = TokenGrant { access_token: "a".into(), refresh_token: Some("r".into()), expires_in: Duration::from_secs(300) };
+        assert!(store.store_grant(&grant).is_err());
+        assert_eq!(store.fresh_access(), None);
+        assert!(!store.is_signed_in());
+        assert_eq!(store.access_token().unwrap(), None);
+        store.store_grant(&grant).unwrap();
+        assert!(store.is_signed_in());
+        assert_eq!(store.access_token().unwrap().as_deref(), Some("a"));
+        assert_eq!(memory.raw(KEYRING_ACCOUNT).as_deref(), Some("r"));
+    }
+
+    /// Answers every renewal with a protocol failure (`invalid_client`), or with a network failure while `offline`.
+    #[derive(Default)]
+    struct BrokenEndpoint {
+        offline: std::sync::atomic::AtomicBool,
+    }
+
+    impl TokenEndpoint for BrokenEndpoint {
+        fn exchange_code(&self, _code: &str, _verifier: &str) -> Result<TokenGrant, AuthError> {
+            Err(AuthError::Protocol("unused".into()))
+        }
+        fn refresh(&self, _old: &str) -> Result<TokenGrant, AuthError> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(AuthError::Network("timed out".into()));
+            }
+            Err(AuthError::Protocol("HTTP 400: invalid_client".into()))
+        }
+    }
+
+    #[test]
+    fn renewals_the_server_cannot_answer_end_in_a_request_to_sign_in() {
+        let endpoint = Arc::new(BrokenEndpoint::default());
+        let (store, _memory) = store_with(Some(endpoint.clone()));
+        store.save_refresh_token("r0").unwrap();
+        for attempt in 1..RENEWAL_FAILURES_BEFORE_SIGN_IN {
+            assert!(matches!(store.access_token(), Err(PipelineError::Network(_))), "attempt {attempt} is retried as transient");
+        }
+        assert!(matches!(store.access_token(), Err(PipelineError::AuthRequired)), "then the uploads wait for a new sign-in");
+        assert!(matches!(store.access_token(), Err(PipelineError::AuthRequired)));
+
+        // A new sign-in starts over, and network failures never count.
+        let grant = TokenGrant { access_token: "a".into(), refresh_token: Some("r1".into()), expires_in: Duration::from_secs(300) };
+        store.store_grant(&grant).unwrap();
+        store.expire_access();
+        endpoint.offline.store(true, Ordering::SeqCst);
+        for _ in 0..RENEWAL_FAILURES_BEFORE_SIGN_IN + 2 {
+            assert!(matches!(store.access_token(), Err(PipelineError::Network(_))));
+        }
+        endpoint.offline.store(false, Ordering::SeqCst);
+        assert!(matches!(store.access_token(), Err(PipelineError::Network(_))), "the first protocol failure after the sign-in");
+        assert!(store.is_signed_in(), "nothing was removed");
+    }
+
+    /// Counts every read.
+    struct CountingBackend {
+        inner: Arc<MemoryBackend>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl CredentialBackend for CountingBackend {
+        fn get(&self, account: &str) -> Result<Option<String>, CredentialError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), CredentialError> {
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), CredentialError> {
+            self.inner.delete(account)
+        }
+    }
+
+    #[test]
+    fn the_sign_in_state_is_read_from_credential_manager_once() {
+        let memory = Arc::new(MemoryBackend::default());
+        memory.set(KEYRING_ACCOUNT, "r0").unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let store = TokenStore::new(Box::new(CountingBackend { inner: memory, reads: reads.clone() }), None);
+        assert!(store.is_signed_in());
+        let first = reads.load(Ordering::SeqCst);
+        assert!(first >= 1, "the first answer is read");
+        for _ in 0..10 {
+            assert!(store.is_signed_in());
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), first, "later answers come from memory");
+
+        store.clear().unwrap();
+        let cleared = reads.load(Ordering::SeqCst);
+        assert!(!store.is_signed_in());
+        assert_eq!(reads.load(Ordering::SeqCst), cleared, "a sign-out is known without a read");
+        store.save_refresh_token("r1").unwrap();
+        let saved = reads.load(Ordering::SeqCst);
+        assert!(store.is_signed_in());
+        assert_eq!(reads.load(Ordering::SeqCst), saved, "a sign-in is known without a read");
     }
 }

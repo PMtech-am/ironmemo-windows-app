@@ -5,7 +5,8 @@
 //! it swaps icon, menu and tooltip, emits `AppEvent::Tray`, and opens or closes the indicator when a
 //! recording starts or ends. While recording it animates the red dot (8 frames per 1.2 s) unless Windows
 //! animations are off. Menus per state follow docs/05; deviations: Offline and Error also offer Open/Quit or
-//! Stop so the user is never stuck, and "Quit" while uploading is a submenu whose single item confirms.
+//! Stop so the user is never stuck, and "Quit" while uploading is a submenu whose single item confirms. The tracker
+//! starts from the stored recordings (D109), and "Retry" makes every waiting upload due now (D104).
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 use crate::i18n::{self, Lang};
 use crate::state::AppState;
 use crate::tray_icons::{self, ICON_SIZE, PULSE_FRAMES, PULSE_FRAME_MS};
-use crate::tray_state::{EndWatcher, ReactorMsg, TrayTracker, TrayView};
+use crate::tray_state::{startup_tracker, EndWatcher, ReactorMsg, TrayTracker, TrayView};
 
 /// Tray icon id.
 pub const TRAY_ID: &str = "ironmemo";
@@ -158,10 +159,7 @@ fn menu_action(app: &AppHandle, state: &AppState, id: &str) -> Result<(), audio_
         ids::PAUSE | ids::RESUME => crate::recording::toggle_pause(state).map(drop),
         ids::BOOKMARK => crate::recording::bookmark(state, None).map(drop),
         ids::STOP => crate::recording::stop(state).map(drop),
-        ids::RETRY => {
-            state.services()?.uploads.kick();
-            Ok(())
-        }
+        ids::RETRY => crate::commands::retry_queued_uploads(state).map(drop),
         ids::QUIT | ids::QUIT_CONFIRM => {
             crate::shell::quit(app, state);
             Ok(())
@@ -206,7 +204,8 @@ struct Reactor {
 
 impl Reactor {
     fn new(app: AppHandle, state: Arc<AppState>, lang: Lang) -> Self {
-        let tracker = TrayTracker::new();
+        // Seeded on this thread, before the first refresh (D109): the outbox read never delays the start-up.
+        let tracker = startup_tracker(&state);
         let shown = tracker.view();
         Self {
             app,

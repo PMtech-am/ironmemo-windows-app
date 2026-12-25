@@ -15,6 +15,8 @@
         ],
         "displayLanguageSelector": false,
         "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "../packaging/nsis/installer-hooks.nsh"
       },
       "wix": {

@@ -40,6 +40,14 @@
 ; Optional trace for diagnostics: when the environment variable IRONMEMO_NSIS_HOOK_LOG names a file, every check and the
 ; final decision are appended to it, one line each (milliseconds since Windows started, GetTickCount64, then the text).
 ; Nothing is written when the variable is not set or the file cannot be opened.
+;
+; SECURITY (review S15, decision D112): this trace is safe only while the NSIS installer is per-user and never elevates
+; (bundle.windows.nsis.installMode = "currentUser" in src-tauri/tauri.windows.conf.json). An elevated installer
+; (installMode "perMachine" or "both") inherits the user's environment, so a process of that user could point the
+; variable at a protected file and get an elevated append of partly chosen text (the process name of the first user of
+; the exe goes into the line). Before any perMachine or both mode, change this first: accept only a path under $TEMP,
+; or switch the trace on with a command-line option instead of the environment. scripts/gates/check-workflow.py fails
+; while this file reads the variable and installMode is not currentUser.
 Var IronMemoHookLog
 
 ; Appends one trace line. Uses $8 and $9.

@@ -8,15 +8,23 @@
 //!   `upload(request, progress)` and emits throttled `uploadProgress` events. The staging copy is removed
 //!   after every attempt (it is rebuilt byte-identically on the next one).
 //! * `Uploaded` → job removed, recording `uploaded` with its `remote_id`.
-//! * `RetryLater` (and transient errors: network, file system, segments not sealed yet) → exponential
+//! * `RetryLater` (and transient errors: network, file system) → exponential
 //!   backoff with the backend's resume state stored: 500 ms doubling up to 30 s for the first 6 attempts like
 //!   the web client, then every 5 minutes, ±10 % jitter, never sooner than the backend asked.
 //! * `Rejected`, sign-in required and other permanent errors → recording `failed` with `last_error`. The job
 //!   stays in the journal, parked, with its resume state; the shell's "retry" action calls
 //!   [`Outbox::enqueue_upload`] (which makes it due again and keeps the state for the same backend), so a
-//!   retry after topping up credits continues the same server recording instead of creating a duplicate.
-//! * [`UploaderHandle::cancel`] drops a job and returns the recording to `savedLocal`. An attempt already in
-//!   flight cannot be interrupted through the frozen backend trait: its result is discarded unless it uploaded.
+//!   retry after topping up credits continues the same server recording instead of creating a duplicate. A recording
+//!   without complete audio (no segment, or one never sealed; D87) and one whose segment fails its checksum (D94) are
+//!   permanent too: no retry can change them.
+//! * [`UploaderHandle::cancel`] drops a job and returns the recording to `savedLocal` (with an `uploadProgress` event
+//!   even when the recording is already deleted). An attempt of that recording in flight is told to stop
+//!   ([`attempt_aborted`], D90): a backend that asks sends nothing more and never finalizes; the result is discarded
+//!   unless it already uploaded.
+//! * Warnings (D91): `offline` is raised whenever an attempt is retried because the server could not be reached
+//!   (a backend reports it with [`note_transport_failure`], or returns a network error), and cleared once an attempt
+//!   reaches the server again or no waiting job is left; `uploadFailed` is raised while any recording is `failed`
+//!   (a refused or parked upload) and cleared once none is.
 //! * [`UploaderHandle::begin_account_change`] (sign-in or sign-out; decisions D47, D69, D70) parks every server job
 //!   in one journal transaction ([`UploadJournal::park_server_jobs`]) before the credential store changes and again
 //!   after it, and no upload starts in between, so a job queued meanwhile is parked as well; a park the journal
@@ -27,8 +35,12 @@
 //!   worker notes the account generation when a server attempt starts; once it changes, [`account_changed`] tells the
 //!   backend (on the worker thread) to send nothing more for that attempt, and the retry it reports is parked
 //!   instead, so an upload started under one sign-in never continues with another sign-in's credential.
-//! * [`UploaderHandle::shutdown`] stops and joins (an attempt in flight finishes first); dropping the handle
-//!   only signals the stop and lets the thread end on its own.
+//! * [`UploaderHandle::shutdown`] stops and joins; the attempt in flight is told to stop (D90) and its job goes back
+//!   to `queued` with the resume state the backend reported, without counting an attempt. Dropping the handle only
+//!   signals the stop and lets the thread end on its own.
+//! * At start the recording states are brought in line with the journal (D89): `queued` or `uploading` without a job
+//!   → `savedLocal` (`uploaded` when the server recording is known), with a parked job → `failed`, `uploading` with a
+//!   waiting job → `queued`.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -39,9 +51,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::impls::export::{assemble_upload_copy, LOCAL_BACKEND_ID};
+use crate::impls::export::{assemble_upload_copy, is_integrity_error, LOCAL_BACKEND_ID};
 use crate::impls::util::{lock, unix_ms};
-use crate::ipc::{AppEvent, RecordingState, UploadProgress};
+use crate::ipc::{AppEvent, RecordingState, UploadProgress, Warning, WarningCode};
 use crate::{
     EventSink, Outbox, PipelineError, RecordingPatch, Result, UploadBackend, UploadJob, UploadOutcome, UploadReceipt, UploadResume,
 };
@@ -73,6 +85,14 @@ pub(crate) const PARKED: i64 = i64::MAX;
 /// given (an expired sign-in was removed, for example).
 pub const ACCOUNT_CHANGED_MESSAGE: &str =
     "The sign-in changed during the upload. Check which account is signed in and press Upload to send this recording.";
+/// `lastError` of an upload whose recording has no complete audio: no segment, or one that was never sealed (D87).
+pub const NO_COMPLETE_AUDIO_MESSAGE: &str = "This recording has no complete audio; export what is left or delete it.";
+/// `lastError` given at start to a recording whose parked job holds no message of its own (D89).
+const PARKED_MESSAGE: &str = "The upload stopped and needs your attention. Press Upload to send this recording.";
+/// Text of the `offline` warning (D91).
+const OFFLINE_MESSAGE: &str = "The upload server cannot be reached; uploads wait and are retried automatically.";
+/// Text of the `uploadFailed` warning (D91).
+const UPLOAD_FAILED_MESSAGE: &str = "An upload failed and needs your attention.";
 
 /// How long [`UploaderHandle::begin_account_change`] waits for the first park to be stored before the credential
 /// store may change (an attempt in flight keeps the worker busy longer; its generation check covers it).
@@ -101,6 +121,12 @@ pub trait UploadJournal: Outbox {
     /// `uploading` or `failed` (one still being recorded ends as `savedLocal`). Jobs of `local_backends` are not
     /// touched.
     fn park_server_jobs(&mut self, message: &str, local_backends: &[&str]) -> Result<ParkedJobs>;
+
+    /// The job of `recording_id`, due or parked (the start-up reconciliation, D89).
+    fn upload_job(&self, recording_id: &str) -> Result<Option<UploadJob>>;
+
+    /// Number of recordings in state `failed` (the `uploadFailed` warning, D91).
+    fn failed_recordings(&self) -> Result<usize>;
 }
 
 /// The generation a server attempt started under and the source to compare it with.
@@ -109,6 +135,27 @@ pub(crate) type AttemptSlot = Option<(u64, AccountGeneration)>;
 thread_local! {
     /// The account of the attempt running on this thread (set by the worker around `UploadBackend::upload`).
     static ATTEMPT_ACCOUNT: RefCell<AttemptSlot> = const { RefCell::new(None) };
+    /// The stop flag of the attempt running on this thread (D90): set by shutdown and by a cancel of its recording.
+    static ATTEMPT_ABORT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    /// `Some(true)` once a backend noted a transport failure during the attempt on this thread, `None` outside one
+    /// (D91).
+    static ATTEMPT_TRANSPORT: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the uploader stopped the attempt running on this thread: shutdown, or a cancel of its recording (D90).
+/// Backends ask before every request and while the file goes out, send nothing more once it is set, and report a
+/// retry with their resume state. Outside an attempt it is always `false`.
+pub fn attempt_aborted() -> bool {
+    ATTEMPT_ABORT.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)))
+}
+
+/// A backend reports that the attempt on this thread got no answer from the server (no connection, a timeout, a
+/// failed TLS handshake): when the attempt is retried, the uploader raises the `offline` warning (D91). Outside an
+/// attempt it does nothing.
+pub fn note_transport_failure() {
+    if ATTEMPT_TRANSPORT.get().is_some() {
+        ATTEMPT_TRANSPORT.set(Some(true));
+    }
 }
 
 /// Whether the sign-in changed since the upload attempt running on this thread started. Backends ask before every
@@ -119,18 +166,40 @@ pub fn account_changed() -> bool {
 }
 
 /// Sets the attempt account of this thread for its lifetime and restores the previous one on drop (also after a
-/// panic that `catch_unwind` stopped).
-pub(crate) struct AttemptAccount(AttemptSlot);
+/// panic that `catch_unwind` stopped); likewise the attempt's stop flag (D90) and its transport-failure note (D91).
+pub(crate) struct AttemptAccount {
+    account: AttemptSlot,
+    abort: Option<Arc<AtomicBool>>,
+    transport: Option<bool>,
+}
 
 impl AttemptAccount {
+    /// [`Self::enter_abortable`] without a stop flag (tests).
+    #[cfg(test)]
     pub(crate) fn enter(slot: AttemptSlot) -> Self {
-        Self(ATTEMPT_ACCOUNT.replace(slot))
+        Self::enter_abortable(slot, None)
+    }
+
+    /// Like [`Self::enter`], with the flag that stops the attempt (D90).
+    pub(crate) fn enter_abortable(slot: AttemptSlot, abort: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            account: ATTEMPT_ACCOUNT.replace(slot),
+            abort: ATTEMPT_ABORT.replace(abort),
+            transport: ATTEMPT_TRANSPORT.replace(Some(false)),
+        }
+    }
+
+    /// Whether a backend noted a transport failure since this guard was entered (D91).
+    pub(crate) fn transport_failed(&self) -> bool {
+        ATTEMPT_TRANSPORT.get() == Some(true)
     }
 }
 
 impl Drop for AttemptAccount {
     fn drop(&mut self) {
-        ATTEMPT_ACCOUNT.set(self.0.take());
+        ATTEMPT_ACCOUNT.set(self.account.take());
+        ATTEMPT_ABORT.set(self.abort.take());
+        ATTEMPT_TRANSPORT.set(self.transport.take());
     }
 }
 
@@ -158,7 +227,7 @@ impl Uploader {
             parked: Condvar::new(),
             compaction: AtomicBool::new(true),
         });
-        let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared), account };
+        let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared), account, offline: false, upload_failed: false };
         let join = match std::thread::Builder::new().name("im-uploader".into()).spawn(move || worker.run()) {
             Ok(handle) => Some(handle),
             Err(e) => {
@@ -183,12 +252,18 @@ impl UploaderHandle {
         self.shared.wake.notify_all();
     }
 
-    /// Cancel the upload of `recording_id`: the job is dropped and the recording returns to `savedLocal`.
+    /// Cancel the upload of `recording_id`: the job is dropped and the recording returns to `savedLocal`. An attempt
+    /// of that recording in flight is told to stop (D90): it sends nothing more and never finalizes.
     pub fn cancel(&self, recording_id: &str) {
         {
             let mut control = lock(&self.shared.control);
             if !control.cancels.iter().any(|id| id == recording_id) {
                 control.cancels.push(recording_id.to_string());
+            }
+            if let Some((current, abort)) = &control.attempt {
+                if current == recording_id {
+                    abort.store(true, Ordering::SeqCst);
+                }
             }
         }
         self.shared.wake.notify_all();
@@ -245,7 +320,8 @@ impl UploaderHandle {
         self.join.as_ref().is_some_and(|j| !j.is_finished())
     }
 
-    /// Stop the worker and wait for it (an attempt in flight finishes first).
+    /// Stop the worker and wait for it. The attempt in flight is told to stop (D90); a backend that asks returns at its
+    /// next check, and the job goes back to `queued` with its resume state.
     pub fn shutdown(mut self) {
         self.signal_stop();
         if let Some(handle) = self.join.take() {
@@ -256,7 +332,14 @@ impl UploaderHandle {
     }
 
     fn signal_stop(&self) {
-        lock(&self.shared.control).stop = true;
+        {
+            let mut control = lock(&self.shared.control);
+            control.stop = true;
+            // D90: the attempt in flight stops at its next check instead of running to its end.
+            if let Some((_, abort)) = &control.attempt {
+                abort.store(true, Ordering::SeqCst);
+            }
+        }
         self.shared.wake.notify_all();
     }
 }
@@ -331,6 +414,41 @@ struct Control {
     changes: u32,
     /// ... nor before the park with this number, requested after the latest of them, is stored.
     release_epoch: Option<u64>,
+    /// Recording and stop flag of the attempt in flight (D90).
+    attempt: Option<(String, Arc<AtomicBool>)>,
+}
+
+/// Registers the attempt in flight in [`Control::attempt`] and removes it again when the attempt ends (D90).
+struct Registration(Arc<Shared>);
+
+impl Registration {
+    /// The stop flag is set at once when a stop or a cancel of `recording_id` came in before the registration.
+    fn new(shared: &Arc<Shared>, recording_id: &str) -> (Self, Arc<AtomicBool>) {
+        let abort = Arc::new(AtomicBool::new(false));
+        let mut control = lock(&shared.control);
+        if control.stop || control.cancels.iter().any(|id| id == recording_id) {
+            abort.store(true, Ordering::SeqCst);
+        }
+        control.attempt = Some((recording_id.to_string(), Arc::clone(&abort)));
+        (Self(Arc::clone(shared)), abort)
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        lock(&self.0.control).attempt = None;
+    }
+}
+
+/// Whether an attempt reached the upload server (D91).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The server answered (a refusal and a busy status count), or the upload finished.
+    Server,
+    /// No answer at all: no connection, a timeout, a failed TLS handshake.
+    Unreachable,
+    /// Not known: no server attempt, a local export, a stopped attempt.
+    Unknown,
 }
 
 impl Control {
@@ -350,8 +468,9 @@ enum Step {
     Fail { message: String },
     /// The recording is still being recorded: look again later without counting an attempt.
     Busy,
-    /// Stop or a park was requested before the upload began: leave the job as it was (a park then parks it).
-    Interrupted,
+    /// Stop, a cancel or a park was requested before the upload began: leave the job as it was (a park then parks it,
+    /// a cancel drops it). With `resume`, the shutdown stopped the upload itself (D90): its resume state is stored.
+    Interrupted { resume: Option<UploadResume> },
     /// The sign-in changed during the attempt: park like `Fail` and forget the server state of that sign-in (D70).
     Park { message: String },
 }
@@ -363,6 +482,10 @@ struct Worker {
     shared: Arc<Shared>,
     /// Account generation source ([`Uploader::spawn_watching`]).
     account: Option<AccountGeneration>,
+    /// The `offline` warning is raised (D91).
+    offline: bool,
+    /// The `uploadFailed` warning is raised (D91).
+    upload_failed: bool,
 }
 
 impl Worker {
@@ -393,6 +516,9 @@ impl Worker {
             if stop {
                 break;
             }
+            // D91: after the last attempt, the cancels and parks, and whatever the app changed meanwhile (Upload
+            // pressed, a recording deleted), the warnings follow what is left in the journal.
+            self.follow_journal();
             if pending.is_some() {
                 self.wait(ERROR_WAIT);
                 continue;
@@ -477,7 +603,10 @@ impl Worker {
         lock(&self.shared.control).cancels.iter().any(|id| id == recording_id)
     }
 
-    /// A previous run ended during an upload (crash, kill): those recordings are queued again.
+    /// Bring the recording states in line with the journal (D89): a previous run can end during an upload (crash,
+    /// kill) or between the journal write and the state write. `queued` / `uploading` without a job → `savedLocal`, or
+    /// `uploaded` when the server recording is known; with a parked job → `failed` with the job's message (it waits for
+    /// the user); `uploading` with a waiting job → `queued`; `queued` with a waiting job stays.
     fn reset_stale(&mut self) {
         let list = match self.outbox.list_recordings() {
             Ok(list) => list,
@@ -487,11 +616,30 @@ impl Worker {
             }
         };
         let mut changed = false;
-        for rec in list.into_iter().filter(|r| r.state == RecordingState::Uploading) {
-            let patch = RecordingPatch { state: Some(RecordingState::Queued), ..RecordingPatch::default() };
+        for rec in list.into_iter().filter(|r| matches!(r.state, RecordingState::Queued | RecordingState::Uploading)) {
+            let job = match self.outbox.upload_job(&rec.id) {
+                Ok(job) => job,
+                Err(e) => {
+                    tracing::warn!(recording = %rec.id, error = %e, "cannot read the upload job at upload start");
+                    continue;
+                }
+            };
+            let (state, last_error) = match job {
+                None if rec.remote_id.as_deref().is_some_and(|r| !r.is_empty()) => (RecordingState::Uploaded, Some(String::new())),
+                None => (RecordingState::SavedLocal, Some(String::new())),
+                Some(job) if job.not_before_ms == PARKED => {
+                    (RecordingState::Failed, Some(job.last_error.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| PARKED_MESSAGE.into())))
+                }
+                Some(_) if rec.state == RecordingState::Uploading => (RecordingState::Queued, None),
+                Some(_) => continue,
+            };
+            let patch = RecordingPatch { state: Some(state), last_error, ..RecordingPatch::default() };
             match self.outbox.update_recording(&rec.id, &patch) {
-                Ok(()) => changed = true,
-                Err(e) => tracing::warn!(recording = %rec.id, error = %e, "cannot requeue an interrupted upload"),
+                Ok(()) => {
+                    tracing::info!(recording = %rec.id, from = ?rec.state, to = ?state, "upload state reconciled with the journal");
+                    changed = true;
+                }
+                Err(e) => tracing::warn!(recording = %rec.id, error = %e, "cannot reconcile the upload state"),
             }
         }
         if changed {
@@ -506,27 +654,30 @@ impl Worker {
 
     fn process(&mut self, job: UploadJob) {
         let id = job.recording_id.clone();
-        let step = match self.outbox.get_recording(&id) {
+        let (step, reach) = match self.outbox.get_recording(&id) {
             Ok(None) => {
                 if let Err(e) = self.outbox.remove_upload(&id) {
                     tracing::warn!(recording = %id, error = %e, "cannot drop the job of a deleted recording");
                 }
                 return;
             }
-            Ok(Some(rec)) if matches!(rec.state, RecordingState::Recording | RecordingState::Paused) => Step::Busy,
+            Ok(Some(rec)) if matches!(rec.state, RecordingState::Recording | RecordingState::Paused) => (Step::Busy, Reach::Unknown),
             Ok(Some(_)) => match self.backend_for(&job.backend) {
                 Some(backend) => self.attempt(&job, backend.as_ref()),
-                None => Step::Fail { message: format!("No upload destination \"{}\" is available.", job.backend) },
+                None => (Step::Fail { message: format!("No upload destination \"{}\" is available.", job.backend) }, Reach::Unknown),
             },
-            Err(e) => classify(e),
+            Err(e) => (classify(e), Reach::Unknown),
         };
-        if !self.apply(job, step) {
+        let retried = matches!(step, Step::Retry { .. }) && !self.cancel_requested(&id);
+        let stored = self.apply(job, step);
+        self.follow_reach(reach, retried);
+        if !stored {
             // The journal refused the result: do not spin on the same job.
             self.wait(ERROR_WAIT);
         }
     }
 
-    fn attempt(&mut self, job: &UploadJob, backend: &dyn UploadBackend) -> Step {
+    fn attempt(&mut self, job: &UploadJob, backend: &dyn UploadBackend) -> (Step, Reach) {
         let id = job.recording_id.as_str();
         self.set_recording(id, RecordingState::Uploading, Some(String::new()), None);
         self.events.emit(AppEvent::RecordingsChanged);
@@ -535,7 +686,10 @@ impl Worker {
         let compaction = self.shared.compaction.load(Ordering::SeqCst);
         let mut request = match assemble_upload_copy(self.outbox.as_ref(), id, compaction) {
             Ok(request) => request,
-            Err(e) => return classify(e),
+            // D87: no segment, or one that was never sealed (the start-up repair seals the segments of a crashed
+            // recording, so this one will not change): no retry can help, the user decides.
+            Err(PipelineError::InvalidState(_)) => return (Step::Fail { message: NO_COMPLETE_AUDIO_MESSAGE.into() }, Reach::Unknown),
+            Err(e) => return (classify(e), Reach::Unknown),
         };
         request.resume = job.resume.clone();
         // Noted before the park check: sign-out and sign-in store their park request before the token store moves
@@ -544,10 +698,12 @@ impl Worker {
         let local = is_local(&job.backend);
         let account = if local { None } else { self.account.as_ref().map(|generation| (generation(), Arc::clone(generation))) };
         let started = account.as_ref().map(|(generation, _)| *generation);
-        if self.stop_requested() || (!local && self.park_requested()) {
+        if self.stop_requested() || self.cancel_requested(id) || (!local && self.park_requested()) {
             remove_staging(&request.file);
-            return Step::Interrupted;
+            return (Step::Interrupted { resume: None }, Reach::Unknown);
         }
+        // D90: shutdown and a cancel of this recording reach the backend through this flag from here on.
+        let (registration, abort) = Registration::new(&self.shared, id);
         self.progress(id, 0, request.file_size, RecordingState::Uploading, None);
 
         let last_emit: Cell<Option<Instant>> = Cell::new(None);
@@ -566,11 +722,22 @@ impl Worker {
                 }));
             }
         };
-        let result = {
-            let _account = AttemptAccount::enter(account);
-            catch_unwind(AssertUnwindSafe(|| backend.upload(&request, &report)))
+        let (result, transport_failed) = {
+            let attempt = AttemptAccount::enter_abortable(account, Some(Arc::clone(&abort)));
+            let result = catch_unwind(AssertUnwindSafe(|| backend.upload(&request, &report)));
+            (result, attempt.transport_failed())
         };
+        drop(registration);
         remove_staging(&request.file);
+        let aborted = abort.load(Ordering::SeqCst);
+        // D91: whether the server answered. A local export and a stopped attempt say nothing about the network.
+        let reach = match &result {
+            _ if local || aborted => Reach::Unknown,
+            Ok(Ok(UploadOutcome::RetryLater { .. })) if transport_failed => Reach::Unreachable,
+            Ok(Ok(_)) => Reach::Server,
+            Ok(Err(PipelineError::Network(_))) => Reach::Unreachable,
+            _ => Reach::Unknown,
+        };
         let step = match result {
             Ok(Ok(UploadOutcome::Uploaded(receipt))) => Step::Done(receipt),
             Ok(Ok(UploadOutcome::RetryLater { after_ms, reason, resume })) => Step::Retry { after_ms, reason, resume: Some(resume) },
@@ -581,7 +748,7 @@ impl Worker {
                 Step::Fail { message: "The upload stopped with an internal error.".into() }
             }
         };
-        match step {
+        let step = match step {
             // The backend stopped sending because the sign-in changed (or a retry came back after it changed): the
             // job waits for the user instead of continuing under the new sign-in.
             Step::Retry { .. } if self.account_moved(started) => {
@@ -589,8 +756,15 @@ impl Worker {
                 tracing::info!(recording = %id, "the sign-in changed during the upload; the job is parked");
                 Step::Park { message }
             }
+            // D90: stopped by the shutdown: back to `queued` with the resume state the backend reported, no attempt
+            // counted. (Stopped by a cancel, the retry is discarded in `apply` and the cancel applied next.)
+            Step::Retry { resume, .. } if aborted && self.stop_requested() => {
+                tracing::info!(recording = %id, "the upload was stopped by the shutdown; it continues at the next start");
+                Step::Interrupted { resume }
+            }
             step => step,
-        }
+        };
+        (step, reach)
     }
 
     /// Persist the result of one pass; `false` when the journal refused the job update.
@@ -644,10 +818,24 @@ impl Worker {
                 }
                 stored.is_ok()
             }
-            Step::Interrupted => {
+            Step::Interrupted { resume } => {
+                let mut stored = true;
+                let stopped_during_upload = resume.is_some();
+                if let Some(resume) = resume {
+                    // D90: the next start continues from the state the backend reported; this attempt does not count.
+                    job.resume = resume;
+                    if let Err(e) = self.outbox.update_upload(&job) {
+                        tracing::warn!(recording = %id, error = %e, "cannot store the interrupted upload");
+                        stored = false;
+                    }
+                }
                 self.set_recording(&id, RecordingState::Queued, None, None);
+                if stopped_during_upload {
+                    // Ends the `uploading` progress the attempt started.
+                    self.progress(&id, 0, 0, RecordingState::Queued, None);
+                }
                 self.events.emit(AppEvent::RecordingsChanged);
-                true
+                stored
             }
         }
     }
@@ -696,7 +884,13 @@ impl Worker {
         }
         let state = match self.outbox.get_recording(id) {
             Ok(Some(rec)) => rec.state,
-            Ok(None) => return,
+            Ok(None) => {
+                // D90: deleted while it was uploading (the shell cancels, then deletes): the window and the tray still
+                // hold its `uploading` progress, which this event ends.
+                tracing::info!(recording = %id, "upload cancelled; the recording is deleted");
+                self.progress(id, 0, 0, RecordingState::SavedLocal, Some("Upload cancelled.".into()));
+                return;
+            }
             Err(e) => {
                 tracing::warn!(recording = %id, error = %e, "cannot read the cancelled recording");
                 return;
@@ -726,16 +920,61 @@ impl Worker {
             message,
         }));
     }
+
+    /// D91: `offline` after an attempt. Raised again after every retry for lack of an answer: the tray drops its
+    /// offline mark on each `uploading` event, and the window shows the banner while the warning is active.
+    fn follow_reach(&mut self, reach: Reach, retried: bool) {
+        match reach {
+            Reach::Unreachable if retried => {
+                self.offline = true;
+                self.warning(WarningCode::Offline, true, OFFLINE_MESSAGE);
+            }
+            Reach::Server => self.clear_offline(),
+            _ => {}
+        }
+    }
+
+    fn clear_offline(&mut self) {
+        if std::mem::replace(&mut self.offline, false) {
+            self.warning(WarningCode::Offline, false, OFFLINE_MESSAGE);
+        }
+    }
+
+    /// D91: `offline` ends when no job waits any more (cancelled, parked, deleted); `uploadFailed` is active while any
+    /// recording is `failed` (refused or parked: it waits for the user) and ends once none is (Upload pressed again,
+    /// cancelled, deleted).
+    fn follow_journal(&mut self) {
+        if self.offline && matches!(self.outbox.next_upload(PARKED - 1), Ok(None)) {
+            self.clear_offline();
+        }
+        match self.outbox.failed_recordings() {
+            Ok(count) => {
+                let failed = count > 0;
+                if failed != self.upload_failed {
+                    self.upload_failed = failed;
+                    self.warning(WarningCode::UploadFailed, failed, UPLOAD_FAILED_MESSAGE);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot count the failed uploads"),
+        }
+    }
+
+    /// An upload warning: no recording position applies (`at_ms` 0); the text carries no personal data.
+    fn warning(&self, code: WarningCode, active: bool, message: &str) {
+        self.events.emit(AppEvent::Warning(Warning { code, message: message.to_string(), at_ms: 0, active }));
+    }
 }
 
-/// Errors that go away by themselves are retried (network, journal, file locks, segments not sealed yet);
-/// everything else needs the user.
+/// Errors that go away by themselves are retried (network, journal, file locks); everything else needs the user.
+/// (A recording without complete audio is caught before, D87.)
 fn classify(e: PipelineError) -> Step {
     let text = format!("{}.", capitalize(&e.to_string()));
     match e {
         PipelineError::AuthRequired => Step::Fail { message: "Sign in to upload this recording.".into() },
         PipelineError::UploadRejected { code, message } => Step::Fail { message: rejected_message(&code, &message) },
         PipelineError::Io(ref io) if io.kind() == ErrorKind::NotFound => Step::Fail { message: text },
+        // D94: a segment that no longer matches its checksum does not heal by waiting.
+        ref e if is_integrity_error(e) => Step::Fail { message: text },
         PipelineError::Network(_) | PipelineError::Storage(_) | PipelineError::Io(_) | PipelineError::InvalidState(_) => {
             Step::Retry { after_ms: 0, reason: text, resume: None }
         }
@@ -816,6 +1055,13 @@ mod tests {
         assert!(matches!(classify(PipelineError::Io(std::io::Error::other("disk"))), Step::Retry { .. }));
         assert!(matches!(classify(PipelineError::AuthRequired), Step::Fail { .. }));
         assert!(matches!(classify(PipelineError::Codec("corrupt".into())), Step::Fail { .. }));
+        // D94: a segment that fails its checksum stays broken; other storage errors (a locked file) pass.
+        let integrity = format!("{}segment 0 (seg-00000.opus) does not match", crate::impls::export::INTEGRITY_ERROR_PREFIX);
+        match classify(PipelineError::Storage(integrity)) {
+            Step::Fail { message } => assert!(message.contains("seg-00000.opus"), "{message}"),
+            _ => panic!("an integrity error needs the user"),
+        }
+        assert!(matches!(classify(PipelineError::Storage("database is locked".into())), Step::Retry { .. }));
         match classify(PipelineError::UploadRejected { code: "error.402.insufficient_credits".into(), message: "No credits".into() }) {
             Step::Fail { message } => assert_eq!(message, "No credits (error.402.insufficient_credits)"),
             _ => panic!("a rejection needs the user"),

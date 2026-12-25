@@ -3,7 +3,12 @@
 //! recorded timeline.
 //!
 //! * Speech map: earshot on L and on R; a frame is speech when either side speaks. Spans get 300 ms of
-//!   pre-roll and 500 ms of hangover; closed spans are written to the outbox at once (they survive a crash).
+//!   pre-roll and 500 ms of hangover. The spans written to the outbox (they survive a crash) and used by the pause
+//!   compaction of the upload copy are "sound to keep" (D83): a 16 ms frame also counts when either channel carries
+//!   audible sound, 6 dB above its noise floor (the quietest frame of the last 1.5 s) and above -70 dBFS, so a short
+//!   word the detector scores low (a whisper, voiceless sounds) is never cut. `speech_ms` counts speech only. An
+//!   open span is stored in parts every 5 s of audio, so a crash never loses a span that was still open (LA2); a
+//!   failed write is retried at the next store and at the end (LA4).
 //! * `silenceFromSource`: R below RMS 1e-4 for `silence_watchdog_secs` while the microphone VAD saw speech
 //!   within that window; cleared when R has sound again.
 //! * `microphoneSilent`: L below RMS 1e-6 for 120 s while the microphone is recorded and not muted.
@@ -22,7 +27,7 @@ use std::thread::JoinHandle;
 
 use super::{Reporter, SharedOutbox};
 use crate::impls::util::{lock, samples_to_ms};
-use crate::impls::vad::EarshotVad;
+use crate::impls::vad::{EarshotVad, VAD_FRAME, VAD_RATE};
 use crate::{Result, SpeechSpan, Vad, VadFrame, WarningCode, PIPELINE_SAMPLE_RATE};
 
 const RATE: u64 = PIPELINE_SAMPLE_RATE as u64;
@@ -32,6 +37,22 @@ const QUEUE: usize = 500;
 const WINDOW: usize = 4_800;
 const PREROLL: u64 = RATE * 300 / 1_000;
 const HANGOVER: u64 = RATE / 2;
+/// One VAD frame on the recorded timeline (earshot: 256 samples at 16 kHz = 768 at 48 kHz); the sound gate uses the
+/// same frames, so the two decisions pair up by start sample.
+const GATE_FRAME: usize = VAD_FRAME * (PIPELINE_SAMPLE_RATE / VAD_RATE) as usize;
+/// Sound to keep (D83): a frame is audible on a channel above this RMS (-70 dBFS) ...
+const ACTIVITY_MIN_RMS: f64 = 3.16e-4;
+/// ... and at least this factor (6 dB) above the channel's noise floor ...
+const ACTIVITY_MARGIN: f64 = 2.0;
+/// ... the quietest frame of the last 1.5 s (94 frames of 16 ms): a word shorter than that keeps the pause before it
+/// in the window, while the floor follows a noise that grows within 1.5 s.
+const ACTIVITY_FLOOR_FRAMES: usize = 94;
+/// The recorded part of an open sound-to-keep span is stored every 5 s of audio (LA2): a crash loses at most that
+/// much of the map, never a whole span that was still open.
+const STORE_EVERY: u64 = 5 * RATE;
+/// Frames one side of the VAD / gate merge may run ahead before its frames are fed alone (1 s); in practice the
+/// detector is at most one frame ahead of the gate.
+const MERGE_SLACK: usize = 64;
 /// "Silence" of the remote channel for `silenceFromSource`.
 const REMOTE_SILENCE_RMS: f64 = 1e-4;
 /// "Digital zero" of the microphone for `microphoneSilent`.
@@ -102,7 +123,7 @@ pub(crate) struct AnalysisSetup {
 pub(crate) struct AnalysisReport {
     /// Both channels were digital silence over the whole recording.
     pub empty: bool,
-    /// Speech in the stored spans (ms).
+    /// Speech (ms): the speech detector's spans. The stored spans (sound to keep, D83) can be longer.
     pub speech_ms: u64,
 }
 
@@ -138,7 +159,23 @@ struct Analysis {
     left: Vec<f32>,
     right: Vec<f32>,
     pos: u64,
-    span: Option<(u64, u64)>,
+    /// Speech spans (speech detector only): `speech_ms`.
+    speech_span: SpanTracker,
+    /// Sound-to-keep spans (speech or audible sound): stored, used by the pause compaction (D83).
+    keep_span: SpanTracker,
+    gate: ActivityGate,
+    /// VAD decisions (start, length, speech on either side) waiting for the gate frame of the same start.
+    pending_vad: VecDeque<(u64, u64, bool)>,
+    /// Gate decisions (start, length, audible on either side) waiting for the VAD frame of the same start.
+    pending_gate: VecDeque<(u64, u64, bool)>,
+    /// End of the last frame fed to the span maps; a later frame never starts before it.
+    fed: u64,
+    /// End (samples) of the keep spans handed to the outbox so far; the open span is stored from here (LA2).
+    stored_until: u64,
+    /// Recorded position of the next store of the open keep span.
+    next_store: u64,
+    /// Keep spans whose write failed, retried at every store and at the end (LA4).
+    unsaved: Vec<SpeechSpan>,
     speech_ms: u64,
     last_mic_speech: Option<u64>,
     win_n: usize,
@@ -165,7 +202,15 @@ impl Analysis {
             left: Vec::with_capacity(960),
             right: Vec::with_capacity(960),
             pos: 0,
-            span: None,
+            speech_span: SpanTracker::default(),
+            keep_span: SpanTracker::default(),
+            gate: ActivityGate::new(),
+            pending_vad: VecDeque::new(),
+            pending_gate: VecDeque::new(),
+            fed: 0,
+            stored_until: 0,
+            next_store: STORE_EVERY,
+            unsaved: Vec::new(),
             speech_ms: 0,
             last_mic_speech: None,
             win_n: 0,
@@ -197,13 +242,18 @@ impl Analysis {
             tracing::warn!(error = %e, "VAD failed on the remote channel");
         }
         // Both detectors see the same number of samples, so their frames pair up one to one.
-        let pairs: Vec<(VadFrame, bool)> = self.mic_frames.iter().zip(self.rem_frames.iter()).map(|(m, r)| (*m, r.speech)).collect();
-        for (m, remote_speech) in pairs {
-            self.vad_frame(m.start_sample, u64::from(m.len), m.speech || remote_speech, m.speech);
+        for (m, r) in self.mic_frames.iter().zip(self.rem_frames.iter()) {
+            if m.speech {
+                self.last_mic_speech = Some(m.start_sample + u64::from(m.len));
+            }
+            self.pending_vad.push_back((m.start_sample, u64::from(m.len), m.speech || r.speech));
         }
         for i in 0..samples {
             let l = f64::from(self.left[i]);
             let r = f64::from(self.right[i]);
+            if let Some(frame) = self.gate.sample(l, r) {
+                self.pending_gate.push_back(frame);
+            }
             self.win_l += l * l;
             self.win_r += r * r;
             self.total_l += l * l;
@@ -218,38 +268,111 @@ impl Analysis {
                 self.window();
             }
         }
-    }
-
-    fn vad_frame(&mut self, start: u64, len: u64, speech: bool, mic_speech: bool) {
-        let end = start + len;
-        if mic_speech {
-            self.last_mic_speech = Some(end);
-        }
-        match (speech, self.span) {
-            (true, Some((s, last))) if start <= last + HANGOVER + PREROLL => self.span = Some((s, end)),
-            (true, Some((s, last))) => {
-                self.close_span(s, last + HANGOVER);
-                self.span = Some((start.saturating_sub(PREROLL), end));
-            }
-            (true, None) => self.span = Some((start.saturating_sub(PREROLL), end)),
-            (false, Some((s, last))) if start >= last + HANGOVER + PREROLL => {
-                self.close_span(s, last + HANGOVER);
-                self.span = None;
-            }
-            (false, _) => {}
+        self.merge_frames(MERGE_SLACK);
+        if self.pos >= self.next_store {
+            self.next_store = self.pos + STORE_EVERY;
+            self.store_open_span();
         }
     }
 
-    fn close_span(&mut self, start: u64, end: u64) {
-        let end = end.min(self.pos.max(start));
-        if end <= start {
+    /// Feed both span maps in time order with every frame that has its VAD and its gate decision. Both cut the
+    /// timeline into the same 16 ms frames, but either can be one frame ahead at the end of a block of audio (the
+    /// detector's decimator completes a frame two samples early). A frame without a partner of the same start, or
+    /// one whose side runs more than `slack` frames ahead (never expected; 0 at the end), is fed with the decision it
+    /// has.
+    fn merge_frames(&mut self, slack: usize) {
+        loop {
+            let (start, len, speech, audible) = match (self.pending_vad.front().copied(), self.pending_gate.front().copied()) {
+                (Some(v), Some(g)) if v.0 == g.0 => {
+                    self.pending_vad.pop_front();
+                    self.pending_gate.pop_front();
+                    (v.0, v.1, v.2, g.2)
+                }
+                (Some(v), Some(g)) if g.0 < v.0 => {
+                    self.pending_gate.pop_front();
+                    (g.0, g.1, false, g.2)
+                }
+                (Some(v), Some(_)) => {
+                    self.pending_vad.pop_front();
+                    (v.0, v.1, v.2, false)
+                }
+                (Some(v), None) if self.pending_vad.len() > slack => {
+                    self.pending_vad.pop_front();
+                    (v.0, v.1, v.2, false)
+                }
+                (None, Some(g)) if self.pending_gate.len() > slack => {
+                    self.pending_gate.pop_front();
+                    (g.0, g.1, false, g.2)
+                }
+                _ => break,
+            };
+            self.span_frame(start, len, speech, audible);
+        }
+    }
+
+    fn span_frame(&mut self, start: u64, len: u64, speech: bool, audible: bool) {
+        // A late frame (its side fell more than the slack behind) covers time already decided.
+        if start < self.fed {
             return;
         }
-        let span = SpeechSpan { start_ms: samples_to_ms(start), end_ms: samples_to_ms(end) };
-        self.speech_ms += span.end_ms - span.start_ms;
-        if self.setup.store_spans {
-            if let Err(e) = lock(&self.setup.outbox).add_speech_spans(&self.setup.recording_id, &[span]) {
-                tracing::warn!(error = %e, "could not store a speech span");
+        self.fed = start + len;
+        if let Some((s, e)) = self.speech_span.frame(start, len, speech) {
+            self.count_speech(s, e);
+        }
+        if let Some((s, e)) = self.keep_span.frame(start, len, speech || audible) {
+            self.queue_span(s, e);
+            self.flush_spans();
+        }
+    }
+
+    /// A closed span clamped to the recorded timeline; `None` when nothing of it was recorded.
+    fn clamp(&self, start: u64, end: u64) -> Option<SpeechSpan> {
+        let end = end.min(self.pos.max(start));
+        (end > start).then(|| SpeechSpan { start_ms: samples_to_ms(start), end_ms: samples_to_ms(end) })
+    }
+
+    fn count_speech(&mut self, start: u64, end: u64) {
+        if let Some(span) = self.clamp(start, end) {
+            self.speech_ms += span.end_ms - span.start_ms;
+        }
+    }
+
+    /// Queue the part of a keep span not stored yet, clamped to the recorded timeline. The parts of one span are
+    /// contiguous and never overlap, so their sum is the span's length.
+    fn queue_span(&mut self, start: u64, end: u64) {
+        let start = start.max(self.stored_until);
+        let end = end.min(self.pos);
+        if end > start {
+            self.unsaved.push(SpeechSpan { start_ms: samples_to_ms(start), end_ms: samples_to_ms(end) });
+            self.stored_until = end;
+        }
+    }
+
+    /// Hand the recorded part of the open keep span to the outbox (LA2): after a crash the map ends at most
+    /// `STORE_EVERY` before the audio, not where the last pause was.
+    fn store_open_span(&mut self) {
+        if let Some((start, last)) = self.keep_span.open() {
+            self.queue_span(start, last + HANGOVER);
+        }
+        self.flush_spans();
+    }
+
+    /// Write the queued keep spans in one transaction; after a failure they stay queued for the next try (LA4).
+    fn flush_spans(&mut self) -> bool {
+        if !self.setup.store_spans {
+            self.unsaved.clear();
+        }
+        if self.unsaved.is_empty() {
+            return true;
+        }
+        match lock(&self.setup.outbox).add_speech_spans(&self.setup.recording_id, &self.unsaved) {
+            Ok(()) => {
+                self.unsaved.clear();
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, queued = self.unsaved.len(), "could not store speech spans; trying again later");
+                false
             }
         }
     }
@@ -321,13 +444,154 @@ impl Analysis {
     }
 
     fn finish(mut self) -> AnalysisReport {
-        if let Some((s, last)) = self.span.take() {
-            self.close_span(s, last + HANGOVER);
+        if let Some(frame) = self.gate.flush() {
+            self.pending_gate.push_back(frame);
+        }
+        // Everything left, in time order: the last partial frame has only its gate decision (the detector drops it).
+        self.merge_frames(0);
+        if let Some((s, e)) = self.speech_span.finish() {
+            self.count_speech(s, e);
+        }
+        if let Some((s, e)) = self.keep_span.finish() {
+            self.queue_span(s, e);
+        }
+        if !self.flush_spans() {
+            tracing::error!(lost = self.unsaved.len(), "speech spans not stored: the pause compaction may cut sound of this recording");
         }
         let n = self.pos.max(1) as f64;
         let empty = (self.total_l / n).sqrt() < EMPTY_RMS && (self.total_r / n).sqrt() < EMPTY_RMS;
         AnalysisReport { empty, speech_ms: self.speech_ms }
     }
+}
+
+/// Spans over frames in time order: a span starts `PREROLL` before its first active frame and ends `HANGOVER` after
+/// its last one; active stretches closer than `PREROLL + HANGOVER` merge.
+#[derive(Debug, Default)]
+struct SpanTracker {
+    /// (start, end of the last active frame) of the open span, in samples.
+    span: Option<(u64, u64)>,
+}
+
+impl SpanTracker {
+    /// One frame; returns the span this frame closed (start, end in samples).
+    fn frame(&mut self, start: u64, len: u64, active: bool) -> Option<(u64, u64)> {
+        let end = start + len;
+        match (active, self.span) {
+            (true, Some((s, last))) if start <= last + HANGOVER + PREROLL => {
+                self.span = Some((s, end));
+                None
+            }
+            (true, Some((s, last))) => {
+                self.span = Some((start.saturating_sub(PREROLL), end));
+                Some((s, last + HANGOVER))
+            }
+            (true, None) => {
+                self.span = Some((start.saturating_sub(PREROLL), end));
+                None
+            }
+            (false, Some((s, last))) if start >= last + HANGOVER + PREROLL => {
+                self.span = None;
+                Some((s, last + HANGOVER))
+            }
+            (false, _) => None,
+        }
+    }
+
+    /// The open span: (start, end of its last active frame).
+    fn open(&self) -> Option<(u64, u64)> {
+        self.span
+    }
+
+    /// Close the open span at the end of the recording.
+    fn finish(&mut self) -> Option<(u64, u64)> {
+        self.span.take().map(|(s, last)| (s, last + HANGOVER))
+    }
+}
+
+/// Minimum of the last `cap` values (monotonic queue).
+#[derive(Debug)]
+struct MinWindow {
+    cap: u64,
+    next: u64,
+    queue: VecDeque<(u64, f64)>,
+}
+
+impl MinWindow {
+    fn new(cap: usize) -> Self {
+        Self { cap: cap as u64, next: 0, queue: VecDeque::with_capacity(cap) }
+    }
+
+    /// Add a value; returns the minimum of the last `cap` values, this one included.
+    fn push(&mut self, value: f64) -> f64 {
+        while self.queue.back().is_some_and(|&(_, v)| v >= value) {
+            self.queue.pop_back();
+        }
+        self.queue.push_back((self.next, value));
+        while self.queue.front().is_some_and(|&(i, _)| i + self.cap <= self.next) {
+            self.queue.pop_front();
+        }
+        self.next += 1;
+        self.queue.front().map_or(value, |&(_, v)| v)
+    }
+}
+
+/// Sound to keep (D83): cuts the recorded timeline into `GATE_FRAME` frames and calls a frame audible when either
+/// channel's RMS is above `ACTIVITY_MIN_RMS` and at least `ACTIVITY_MARGIN` times that channel's noise floor (the
+/// quietest of its last `ACTIVITY_FLOOR_FRAMES` frames, this one included). A steady noise stays below its own floor
+/// plus 6 dB; a word on top of it, or any sound after digital silence, does not.
+#[derive(Debug)]
+struct ActivityGate {
+    start: u64,
+    n: usize,
+    sum_l: f64,
+    sum_r: f64,
+    floor_l: MinWindow,
+    floor_r: MinWindow,
+}
+
+impl ActivityGate {
+    fn new() -> Self {
+        Self {
+            start: 0,
+            n: 0,
+            sum_l: 0.0,
+            sum_r: 0.0,
+            floor_l: MinWindow::new(ACTIVITY_FLOOR_FRAMES),
+            floor_r: MinWindow::new(ACTIVITY_FLOOR_FRAMES),
+        }
+    }
+
+    /// One recorded stereo frame; returns (start, length, audible) when it completes a gate frame.
+    fn sample(&mut self, l: f64, r: f64) -> Option<(u64, u64, bool)> {
+        self.sum_l += l * l;
+        self.sum_r += r * r;
+        self.n += 1;
+        (self.n == GATE_FRAME).then(|| self.close())
+    }
+
+    /// The last, shorter frame at the end of the recording; `None` when it is empty.
+    fn flush(&mut self) -> Option<(u64, u64, bool)> {
+        (self.n > 0).then(|| self.close())
+    }
+
+    fn close(&mut self) -> (u64, u64, bool) {
+        let n = self.n as f64;
+        let left = audible(&mut self.floor_l, (self.sum_l / n).sqrt());
+        let right = audible(&mut self.floor_r, (self.sum_r / n).sqrt());
+        let frame = (self.start, self.n as u64, left || right);
+        self.start += self.n as u64;
+        self.n = 0;
+        self.sum_l = 0.0;
+        self.sum_r = 0.0;
+        frame
+    }
+}
+
+/// One channel's frame RMS against its noise floor (which this frame updates).
+fn audible(floor: &mut MinWindow, rms: f64) -> bool {
+    let rms = if rms.is_finite() { rms } else { 0.0 };
+    let quietest = floor.push(rms);
+    rms > ACTIVITY_MIN_RMS && rms >= ACTIVITY_MARGIN * quietest
 }
 
 /// Outcome of one speaker-echo check.
@@ -574,6 +838,141 @@ mod tests {
     }
 
     const MS: usize = RATE as usize / 1_000;
+
+    /// Uniform noise with the given RMS in dBFS at sample `i`.
+    fn noise_db(seed: u64, db: f64, i: usize) -> f64 {
+        10f64.powf(db / 20.0) * 3f64.sqrt() * noise(seed, i as u64)
+    }
+
+    /// Gate decisions over `seconds` of `signal` on the remote channel (microphone in digital silence).
+    fn gate_frames(seconds: f64, signal: impl Fn(usize) -> f64) -> Vec<bool> {
+        let mut gate = ActivityGate::new();
+        (0..(seconds * RATE as f64) as usize).filter_map(|i| gate.sample(0.0, signal(i))).map(|(_, _, audible)| audible).collect()
+    }
+
+    /// Gate frame index at `secs` seconds.
+    fn at(secs: f64) -> usize {
+        (secs * RATE as f64) as usize / GATE_FRAME
+    }
+
+    #[test]
+    fn the_sound_gate_marks_a_word_over_steady_noise_and_not_the_noise() {
+        // D83: steady noise at -65 dBFS with a 0.3 s whisper-like burst at -55 dBFS on top at 2.0 s.
+        let burst = 2 * RATE as usize..2 * RATE as usize + 3 * RATE as usize / 10;
+        let frames = gate_frames(4.0, |i| noise_db(21, -65.0, i) + if burst.contains(&i) { noise_db(22, -55.0, i) } else { 0.0 });
+        assert_eq!(GATE_FRAME, 768, "one VAD frame at 48 kHz");
+        assert!(frames[..at(2.0)].iter().all(|a| !a), "steady noise before the burst is not sound to keep");
+        assert!(frames[at(2.0) + 1..at(2.3)].iter().all(|&a| a), "the burst 10 dB above the floor is audible");
+        assert!(frames[at(2.4)..].iter().all(|a| !a), "the noise after the burst is not audible again");
+    }
+
+    #[test]
+    fn after_digital_silence_any_sound_above_minus_70_dbfs_is_audible() {
+        let quiet = |db: f64| {
+            gate_frames(2.0, move |i| if (RATE as usize..RATE as usize * 13 / 10).contains(&i) { noise_db(23, db, i) } else { 0.0 })
+        };
+        let whisper = quiet(-60.0);
+        assert!(whisper[..at(1.0)].iter().all(|a| !a), "digital silence is not audible");
+        assert!(whisper[at(1.0) + 1..at(1.3)].iter().all(|&a| a), "a -60 dBFS whisper after silence is audible");
+        assert!(quiet(-75.0).iter().all(|a| !a), "-75 dBFS stays below the -70 dBFS minimum");
+    }
+
+    #[test]
+    fn the_noise_floor_follows_a_louder_noise_within_one_and_a_half_seconds() {
+        let frames = gate_frames(6.0, |i| if i < 2 * RATE as usize { noise_db(24, -65.0, i) } else { noise_db(25, -50.0, i) });
+        assert!(frames[at(2.0) + 1..at(3.4)].iter().all(|&a| a), "the step to -50 dBFS is audible while the old floor is in the window");
+        assert!(frames[at(3.6)..].iter().all(|a| !a), "1.5 s later the louder noise is the floor");
+        let mut window = MinWindow::new(3);
+        let mins: Vec<f64> = [5.0, 3.0, 4.0, 6.0, 7.0, 1.0].iter().map(|&v| window.push(v)).collect();
+        assert_eq!(mins, vec![5.0, 3.0, 3.0, 3.0, 4.0, 1.0], "minimum of the last three values");
+    }
+
+    struct NoEvents;
+
+    impl crate::EventSink for NoEvents {
+        fn emit(&self, _: crate::AppEvent) {}
+    }
+
+    /// An analysis of recording "rec" on a fresh outbox in a temp folder (the recording row is not created yet).
+    fn analysis_rig() -> (tempfile::TempDir, SharedOutbox, Analysis) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = crate::impls::outbox::SqliteOutbox::open(&dir.path().join("outbox.sqlite3")).expect("outbox");
+        let outbox: SharedOutbox = Arc::new(std::sync::Mutex::new(Box::new(db)));
+        let setup = AnalysisSetup {
+            outbox: Arc::clone(&outbox),
+            reporter: Arc::new(super::super::Reporter::new(Arc::new(NoEvents), 0)),
+            recording_id: "rec".into(),
+            store_spans: true,
+            silence_watchdog_secs: 30,
+        };
+        let vad = || EarshotVad::new(PIPELINE_SAMPLE_RATE).expect("vad");
+        (dir, outbox, Analysis::new(setup, vad(), vad()))
+    }
+
+    fn create_recording(outbox: &SharedOutbox, dir: &tempfile::TempDir) {
+        lock(outbox)
+            .create_recording(&crate::NewRecording {
+                id: "rec".into(),
+                created_at_ms: 0,
+                title: "Test".into(),
+                source_label: "Test".into(),
+                source_kind: crate::SourceKind::SystemOutput,
+                dir: dir.path().join("rec"),
+                consent_confirmed: true,
+                notice_copied: false,
+            })
+            .expect("recording");
+    }
+
+    /// Feed `seconds` of `signal` on the remote channel (microphone silent) in blocks of 20 ms.
+    fn feed(a: &mut Analysis, seconds: f64, signal: impl Fn(usize) -> f64) {
+        let block = 960;
+        let first = a.pos as usize;
+        for b in 0..(seconds * RATE as f64) as usize / block {
+            let pcm: Vec<f32> = (0..block).flat_map(|k| [0.0, signal(first + b * block + k) as f32]).collect();
+            a.frame(&pcm, block, true);
+        }
+    }
+
+    fn stored(outbox: &SharedOutbox) -> Vec<SpeechSpan> {
+        lock(outbox).speech_spans("rec").expect("spans")
+    }
+
+    #[test]
+    fn an_open_span_reaches_the_outbox_every_five_seconds() {
+        // LA2: sound without a pause for 60 s (noise switching between -20 and -50 dBFS every 0.25 s) keeps one span
+        // open the whole time; its recorded part is stored every 5 s, so a crash loses at most the last 5 s of the map.
+        let (dir, outbox, mut a) = analysis_rig();
+        create_recording(&outbox, &dir);
+        feed(&mut a, 60.0, |i| noise_db(31, if (i / 12_000).is_multiple_of(2) { -20.0 } else { -50.0 }, i));
+        let open = stored(&outbox);
+        assert!(open.len() >= 10, "stored in parts while open: {open:?}");
+        assert!(open.windows(2).all(|w| w[0].end_ms == w[1].start_ms), "the parts are contiguous: {open:?}");
+        let end = open.last().map_or(0, |s| s.end_ms);
+        assert!(end + 5_020 >= 60_000, "the stored map ends at most 5 s before the audio, at {end} ms");
+        a.finish();
+        let done = stored(&outbox);
+        assert!(done.windows(2).all(|w| w[0].end_ms == w[1].start_ms), "still contiguous: {done:?}");
+        assert!(done[0].start_ms <= 500 && done.last().map(|s| s.end_ms) == Some(60_000), "the whole sound is kept: {done:?}");
+    }
+
+    #[test]
+    fn a_failed_span_write_is_retried() {
+        // LA4: the first write fails (the recording row is missing: foreign key); the span waits and lands with the
+        // next store. The sound: a 0.3 s burst of noise at -30 dBFS at 1 s in digital silence.
+        let (dir, outbox, mut a) = analysis_rig();
+        let burst = |i: usize| if (RATE as usize..RATE as usize * 13 / 10).contains(&i) { noise_db(41, -30.0, i) } else { 0.0 };
+        feed(&mut a, 4.0, burst);
+        assert_eq!(a.unsaved.len(), 1, "the write failed, the span waits");
+        create_recording(&outbox, &dir);
+        feed(&mut a, 1.5, burst);
+        assert!(a.unsaved.is_empty(), "retried at the next store (5 s)");
+        let spans = stored(&outbox);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!((650..=750).contains(&spans[0].start_ms) && (1_750..=1_850).contains(&spans[0].end_ms), "{spans:?}");
+        a.finish();
+        assert_eq!(stored(&outbox), spans, "nothing else to store");
+    }
 
     /// Feed `seconds` of frames and return every change of the warning state with its time in seconds.
     fn run(seconds: usize, frame: impl Fn(usize) -> (f64, f64, bool)) -> Vec<(f64, EchoChange)> {
