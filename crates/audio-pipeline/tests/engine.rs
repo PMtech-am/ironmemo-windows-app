@@ -210,6 +210,46 @@ fn engine_silence_watchdog_fires_after_20s() {
     assert!(control.events.raised(WarningCode::SilenceFromSource).is_empty());
 }
 
+/// The remote speech, `delay` later at `gain`, plus room noise: what the microphone hears.
+fn heard(delay: Duration, gain: f32) -> Signal {
+    Signal::Mix(vec![
+        Signal::Delayed { delay, gain, signal: Box::new(Signal::Speech { clip: speech_clip(), gain: 1.0 }) },
+        Signal::Noise { amplitude: 0.01, seed: 7 },
+    ])
+}
+
+#[test]
+fn engine_warns_when_the_microphone_hears_the_speakers() {
+    // D60: speakers without a headset - the microphone carries the remote voice 120 ms late at -10 dB.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(heard(Duration::from_millis(120), 0.3), 48_000, 1))
+        .app(SourceScript::new(Signal::Speech { clip: speech_clip(), gain: 1.0 }, 48_000, 2));
+    let mut rig = Rig::new(builder, "echo");
+    rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(15.0));
+    let seen = wait_until(Duration::from_secs(30), || !rig.events.raised(WarningCode::SpeakerEcho).is_empty());
+    assert!(seen, "the echo warning was raised");
+    let raised = rig.events.raised(WarningCode::SpeakerEcho);
+    assert_eq!(raised.len(), 1, "raised once");
+    assert!((6_500..=11_000).contains(&raised[0].at_ms), "raised at {} ms", raised[0].at_ms);
+    assert!(rig.engine.status().warnings.iter().any(|w| w.code == WarningCode::SpeakerEcho));
+    rig.engine.stop().expect("stop");
+
+    // Control: the other side and the microphone carry the speech 3 s apart (two independent voices).
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(heard(secs(3.0), 1.0), 48_000, 1))
+        .app(SourceScript::new(Signal::Speech { clip: speech_clip(), gain: 1.0 }, 48_000, 2));
+    let mut control = Rig::new(builder, "echo-control");
+    control.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    control.run_to(secs(20.0));
+    control.engine.stop().expect("stop");
+    assert!(control.events.raised(WarningCode::SpeakerEcho).is_empty());
+}
+
 #[test]
 fn engine_target_exit_raises_warning_and_keeps_mic() {
     let builder = SyntheticPlatform::builder()

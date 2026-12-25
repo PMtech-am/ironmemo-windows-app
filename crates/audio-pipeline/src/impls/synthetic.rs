@@ -140,6 +140,18 @@ pub enum Signal {
     },
     /// Consecutive parts; the last part lasts forever.
     Sequence(Vec<(Duration, Signal)>),
+    /// `signal` starting `delay` later, scaled by `gain`; silence before. Noise inside keeps its sample index
+    /// (only time-based parts move).
+    Delayed {
+        /// Delay.
+        delay: Duration,
+        /// Linear gain.
+        gain: f32,
+        /// The delayed waveform.
+        signal: Box<Signal>,
+    },
+    /// Sum of waveforms, clamped to [-1, 1].
+    Mix(Vec<Signal>),
 }
 
 impl Signal {
@@ -172,6 +184,15 @@ impl Signal {
                 }
                 0.0
             }
+            Signal::Delayed { delay, gain, signal } => {
+                let d = delay.as_secs_f64();
+                if t < d {
+                    0.0
+                } else {
+                    (signal.value(t - d, n) * gain).clamp(-1.0, 1.0)
+                }
+            }
+            Signal::Mix(parts) => parts.iter().map(|p| p.value(t, n)).sum::<f32>().clamp(-1.0, 1.0),
         }
     }
 }
