@@ -19,10 +19,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{MixerMsg, Role};
-use crate::{AudioPlatform, CaptureSource, Result, SourceHealth, SourceSpec, HEALTH_POLL_INTERVAL};
+use crate::{AudioBlock, AudioPlatform, CaptureSource, PipelineError, Result, SourceHealth, SourceSpec, HEALTH_POLL_INTERVAL};
 
 /// Wait for one block at most this long, so the stop flag is seen quickly.
 const READ_TIMEOUT: Duration = Duration::from_millis(20);
+/// While the default device stands in for the device the recording asked for, the requested one is tried again
+/// after this much audio or wall time (D59), and after twice as long after each failed try ...
+const RETURN_FIRST_TRY: Duration = Duration::from_secs(5);
+/// ... up to this.
+const RETURN_MAX_WAIT: Duration = Duration::from_secs(60);
+/// The requested device must deliver its first block within this long; until then the stand-in keeps recording
+/// and the try costs nothing (the capture layer buffers about 2.5 s).
+const RETURN_FIRST_BLOCK: Duration = Duration::from_millis(1_500);
+/// Wait for a block of a device on trial at most this long per loop, so the stand-in keeps being read.
+const TRIAL_READ_TIMEOUT: Duration = Duration::from_millis(1);
 /// Report [`MixerMsg::Idle`] after this long without audio while reading.
 const IDLE_AFTER: Duration = Duration::from_millis(1_500);
 /// Delays between reopen attempts after a device loss (about 3 s in total).
@@ -115,7 +125,22 @@ fn start_thread(
     };
     let join = std::thread::Builder::new().name(name).spawn(move || {
         let waiting = source.is_none();
-        let mut worker = Worker { platform, spec, role, gen, tx, stop: flag, last_end_ns: None, recovering: waiting, retrying: waiting };
+        let mut worker = Worker {
+            platform,
+            spec,
+            role,
+            gen,
+            tx,
+            stop: flag,
+            last_end_ns: None,
+            recovering: waiting,
+            retrying: waiting,
+            exclusive_reported: false,
+            stand_in: false,
+            return_wait: RETURN_FIRST_TRY,
+            pending: None,
+            trial: None,
+        };
         worker.run(source);
     })?;
     Ok(SourceHandle { role, gen, stop, join: Some(join) })
@@ -127,6 +152,8 @@ enum Exit {
     Stop,
     /// The device was lost.
     Lost,
+    /// The requested device is back and delivered this first block: replace the stand-in with it (D59).
+    Return(Box<dyn CaptureSource>, AudioBlock),
 }
 
 /// Outcome of a reopen.
@@ -173,6 +200,16 @@ struct Worker {
     recovering: bool,
     /// The mixer was told [`MixerMsg::Retrying`] (or the source started without a device).
     retrying: bool,
+    /// The mixer was told that another application holds the device exclusively (once per outage, D58).
+    exclusive_reported: bool,
+    /// The running stream is the default device standing in for the requested one (D59).
+    stand_in: bool,
+    /// Audio or wall time to the next try of the requested device while a stand-in runs.
+    return_wait: Duration,
+    /// First block of the requested device after a return, forwarded before anything else is read.
+    pending: Option<AudioBlock>,
+    /// The requested device on trial while the stand-in keeps recording, and when the trial started.
+    trial: Option<(Box<dyn CaptureSource>, Instant)>,
 }
 
 impl Worker {
@@ -189,6 +226,18 @@ impl Worker {
         self.tx.send(msg).is_ok()
     }
 
+    /// A read or an open failed because another application holds the device exclusively: tell the mixer once
+    /// per outage (D58), so the person sees that hint (close the other application) and not only "the device
+    /// disappeared". `false` when the mixer is gone.
+    fn note_failure(&mut self, error: &PipelineError) -> bool {
+        if !matches!(error, PipelineError::ExclusiveMode) || self.exclusive_reported {
+            return true;
+        }
+        self.exclusive_reported = true;
+        let at_ns = self.position_ns();
+        self.send(MixerMsg::Health { role: self.role, gen: self.gen, health: SourceHealth::ExclusiveMode, at_ns })
+    }
+
     fn run(&mut self, first: Option<Box<dyn CaptureSource>>) {
         let mut source = match first {
             Some(source) => source,
@@ -202,8 +251,21 @@ impl Worker {
         };
         let mut discontinuity = self.recovering;
         loop {
-            match self.capture(&mut *source, &mut discontinuity) {
+            let exit = self.capture(&mut *source, &mut discontinuity);
+            self.end_trial();
+            match exit {
                 Exit::Stop => break,
+                Exit::Return(next, first) => {
+                    if let Err(e) = source.stop() {
+                        tracing::debug!(role = ?self.role, error = %e, "stop of the stand-in device failed");
+                    }
+                    tracing::info!(role = ?self.role, "the requested device delivers again; leaving the default device");
+                    source = next;
+                    self.stand_in = false;
+                    self.recovering = true;
+                    self.pending = Some(first);
+                    discontinuity = true;
+                }
                 Exit::Lost => {
                     if let Err(e) = source.stop() {
                         tracing::debug!(role = ?self.role, error = %e, "stop of the lost source failed");
@@ -235,24 +297,33 @@ impl Worker {
         self.send(MixerMsg::Ended { role: self.role, gen: self.gen });
     }
 
-    /// Read and forward blocks until a stop request ([`Exit::Stop`]) or a device loss ([`Exit::Lost`]).
+    /// Read and forward blocks until a stop request ([`Exit::Stop`]), a device loss ([`Exit::Lost`]) or, while
+    /// the default device stands in, the return of the requested one ([`Exit::Return`]).
     fn capture(&mut self, source: &mut dyn CaptureSource, discontinuity: &mut bool) -> Exit {
         let mut audio_since_poll = Duration::ZERO;
         let mut last_poll = Instant::now();
         let mut last_data = Instant::now();
         let mut idle_reported = false;
+        let mut audio_since_try = Duration::ZERO;
+        let mut last_try = Instant::now();
         loop {
             if self.stopping() {
                 return Exit::Stop;
             }
-            match source.read(READ_TIMEOUT) {
+            let read = match self.pending.take() {
+                Some(block) => Ok(Some(block)),
+                None => source.read(READ_TIMEOUT),
+            };
+            match read {
                 Ok(Some(mut block)) => {
+                    audio_since_try += block.duration();
                     if std::mem::take(discontinuity) {
                         block.flags.discontinuity = true;
                     }
                     if self.recovering {
                         self.recovering = false;
                         self.retrying = false;
+                        self.exclusive_reported = false;
                         tracing::info!(role = ?self.role, "capture source delivers again");
                         let at_ns = block.timestamp_ns;
                         if !self.send(MixerMsg::Reopened { role: self.role, gen: self.gen, at_ns }) {
@@ -277,7 +348,15 @@ impl Worker {
                 }
                 Err(e) => {
                     tracing::warn!(role = ?self.role, error = %e, "capture read failed; reopening");
+                    if !self.note_failure(&e) {
+                        return Exit::Stop;
+                    }
                     return Exit::Lost;
+                }
+            }
+            if self.stand_in {
+                if let Some(exit) = self.trial_step(&mut audio_since_try, &mut last_try) {
+                    return exit;
                 }
             }
             if audio_since_poll >= HEALTH_POLL_INTERVAL || last_poll.elapsed() >= HEALTH_POLL_INTERVAL {
@@ -299,9 +378,66 @@ impl Worker {
         }
     }
 
-    /// Open and start `spec`.
-    fn open(&self, spec: &SourceSpec) -> std::result::Result<Box<dyn CaptureSource>, String> {
-        self.platform.open(spec).and_then(|mut s| s.start().map(|()| s)).map_err(|e| e.to_string())
+    /// One step of trying the requested device while the default device stands in (D59): start a trial once
+    /// [`Self::return_wait`] of audio or wall time has passed, read the trial without blocking the stand-in, and
+    /// return it as soon as it delivers. A trial that fails or stays silent for [`RETURN_FIRST_BLOCK`] is closed and
+    /// the wait doubles (up to [`RETURN_MAX_WAIT`]), so a device that cannot work is not hammered and a working
+    /// stand-in is never given up for it.
+    fn trial_step(&mut self, audio: &mut Duration, since: &mut Instant) -> Option<Exit> {
+        let Some((trial, started)) = self.trial.as_mut() else {
+            if *audio < self.return_wait && since.elapsed() < self.return_wait {
+                return None;
+            }
+            *audio = Duration::ZERO;
+            *since = Instant::now();
+            let spec = self.spec.clone();
+            match self.open(&spec) {
+                Ok(source) => self.trial = Some((source, Instant::now())),
+                Err(e) => {
+                    tracing::debug!(role = ?self.role, error = %e, "the requested device is still unavailable");
+                    self.return_wait = (self.return_wait * 2).min(RETURN_MAX_WAIT);
+                }
+            }
+            return None;
+        };
+        let started = *started;
+        match trial.read(TRIAL_READ_TIMEOUT) {
+            Ok(Some(block)) => {
+                let (source, _) = self.trial.take()?;
+                Some(Exit::Return(source, block))
+            }
+            Ok(None) if started.elapsed() < RETURN_FIRST_BLOCK => None,
+            outcome => {
+                if let Err(e) = outcome {
+                    tracing::debug!(role = ?self.role, error = %e, "the requested device failed on trial");
+                }
+                self.end_trial();
+                self.return_wait = (self.return_wait * 2).min(RETURN_MAX_WAIT);
+                *audio = Duration::ZERO;
+                *since = Instant::now();
+                None
+            }
+        }
+    }
+
+    /// Close a trial of the requested device, if one is open.
+    fn end_trial(&mut self) {
+        if let Some((mut source, _)) = self.trial.take() {
+            if let Err(e) = source.stop() {
+                tracing::debug!(role = ?self.role, error = %e, "stop of the device on trial failed");
+            }
+        }
+    }
+
+    /// Open and start `spec`; an exclusive-mode refusal is reported to the mixer ([`Self::note_failure`]).
+    fn open(&mut self, spec: &SourceSpec) -> std::result::Result<Box<dyn CaptureSource>, String> {
+        match self.platform.open(spec).and_then(|mut s| s.start().map(|()| s)) {
+            Ok(source) => Ok(source),
+            Err(e) => {
+                self.note_failure(&e);
+                Err(e.to_string())
+            }
+        }
     }
 
     /// Reopen after a loss: the backoff on the requested spec and one try of the default device, then
@@ -316,7 +452,8 @@ impl Worker {
                 }
                 match self.open(candidate) {
                     Ok(source) => {
-                        tracing::info!(role = ?self.role, "capture source reopened");
+                        tracing::info!(role = ?self.role, stand_in = round > 0, "capture source reopened");
+                        self.begin_stand_in(round > 0);
                         return Reopen::Opened(source);
                     }
                     Err(e) => last_error = e,
@@ -351,10 +488,11 @@ impl Worker {
             if !self.wait(RETRY_EVERY) {
                 return Reopen::Stopped;
             }
-            for candidate in &list {
+            for (index, candidate) in list.iter().enumerate() {
                 match self.open(candidate) {
                     Ok(source) => {
-                        tracing::info!(role = ?self.role, "capture device is available again");
+                        tracing::info!(role = ?self.role, stand_in = index > 0, "capture device is available again");
+                        self.begin_stand_in(index > 0);
                         return Reopen::Opened(source);
                     }
                     Err(e) if e != last_logged => {
@@ -365,6 +503,13 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// The stream just opened is the default device standing in for the requested one (`true`), or the requested
+    /// device itself.
+    fn begin_stand_in(&mut self, stand_in: bool) {
+        self.stand_in = stand_in;
+        self.return_wait = RETURN_FIRST_TRY;
     }
 
     /// Sleep `d` in small steps; `false` when a stop was requested meanwhile.

@@ -41,6 +41,11 @@ fn ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// A microphone or an output device chosen by id (not the default device).
+fn explicit_device(spec: &SourceSpec) -> bool {
+    matches!(spec, SourceSpec::Microphone { device_id: Some(_), .. } | SourceSpec::SystemOutput { device_id: Some(_), .. })
+}
+
 /// How blocks are paced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pacing {
@@ -198,6 +203,14 @@ pub struct SourceScript {
     /// Gain per channel (missing entries are 1.0): a microphone array with a channel in opposite phase (-1.0) or an
     /// empty channel (0.0).
     pub channel_gains: Vec<f32>,
+    /// Another application takes the device exclusively at the first time and releases it at the second: `read`
+    /// fails once with [`PipelineError::ExclusiveMode`] (like a loss, once per platform) and `open` fails with it in
+    /// between; the reopened device delivers from the second time.
+    pub exclusive: Option<(Duration, Duration)>,
+    /// The device chosen by id fails at the first time (a stream opened with an explicit device id: `read` fails
+    /// once, like a loss) and `open` with an explicit id fails until the second time; the default device (no id)
+    /// keeps working and delivers from the first time on.
+    pub chosen_device_gone: Option<(Duration, Duration)>,
 }
 
 impl SourceScript {
@@ -215,7 +228,21 @@ impl SourceScript {
             unavailable: None,
             hang_on_stop: None,
             channel_gains: Vec::new(),
+            exclusive: None,
+            chosen_device_gone: None,
         }
+    }
+
+    /// The device chosen by id is gone in `[from, until)`; the default device keeps working.
+    pub fn chosen_device_gone_between(mut self, from: Duration, until: Duration) -> Self {
+        self.chosen_device_gone = Some((from, until));
+        self
+    }
+
+    /// Another application holds the device exclusively in `[from, until)`.
+    pub fn exclusive_between(mut self, from: Duration, until: Duration) -> Self {
+        self.exclusive = Some((from, until));
+        self
     }
 
     /// Scale channel `c` by `gains[c]`.
@@ -542,6 +569,12 @@ impl AudioPlatform for SyntheticPlatform {
         if script.unavailable.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
             return Err(PipelineError::SourceUnavailable(format!("scripted {kind:?} device is not available yet")));
         }
+        if script.exclusive.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
+            return Err(PipelineError::ExclusiveMode);
+        }
+        if explicit_device(spec) && script.chosen_device_gone.is_some_and(|(from, until)| (ns(from)..ns(until)).contains(&now)) {
+            return Err(PipelineError::SourceUnavailable(format!("scripted chosen {kind:?} device is gone")));
+        }
         if script.sample_rate == 0 || script.channels == 0 {
             return Err(PipelineError::Format("scripted source has no format".into()));
         }
@@ -703,6 +736,30 @@ impl CaptureSource for SyntheticSource {
                     self.dead = true;
                     self.unregister();
                     return Err(PipelineError::DeviceInvalidated);
+                }
+            }
+        }
+        if let Some((from, until)) = self.script.chosen_device_gone.map(|(f, u)| (ns(f), ns(u))) {
+            if explicit_device(&self.spec) && (from..until).contains(&start_ns) {
+                let mut st = self.inner.lock();
+                if st.loss_fired.insert(self.kind) {
+                    st.resume_at.insert(self.kind, from);
+                    drop(st);
+                    self.dead = true;
+                    self.unregister();
+                    return Err(PipelineError::DeviceInvalidated);
+                }
+            }
+        }
+        if let Some((from, until)) = self.script.exclusive.map(|(f, u)| (ns(f), ns(u))) {
+            if (from..until).contains(&start_ns) {
+                let mut st = self.inner.lock();
+                if st.loss_fired.insert(self.kind) {
+                    st.resume_at.insert(self.kind, until);
+                    drop(st);
+                    self.dead = true;
+                    self.unregister();
+                    return Err(PipelineError::ExclusiveMode);
                 }
             }
         }

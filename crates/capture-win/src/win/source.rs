@@ -64,10 +64,12 @@ const MIC_STALL_AFTER_PACKETS: Duration = Duration::from_secs(4);
 const MIC_STALL_BEFORE_FIRST_PACKET: Duration = Duration::from_secs(10);
 /// A loopback without a packet for this long past its expected position is silent: silence is handed
 /// out from then on (packets normally arrive every 10 ms).
-const FILL_AFTER_NS: u64 = 100_000_000;
+const FILL_AFTER_NS: u64 = 200_000_000;
 /// Silence is handed out only up to this far behind the moment the queue was found empty, so a packet
-/// that becomes available later (stamped at most one period earlier) never overlaps it.
-const FILL_LAG_NS: u64 = 50_000_000;
+/// that becomes available later never overlaps it (the mixer would cut the overlap from the real audio):
+/// endpoint loopback packets are stamped about one period before they become available, process loopback
+/// ones 30-50 ms and more after a pause (D53; it was 50 ms).
+const FILL_LAG_NS: u64 = 150_000_000;
 /// A longer stretch means the thread did not run at all (system sleep or hibernation): it is not filled,
 /// the next block starts a new alignment and the engine decides about the gap (long gaps are cut).
 const FILL_MAX_NS: u64 = 5_000_000_000;
@@ -1013,10 +1015,12 @@ impl EndpointMonitor {
         }
     }
 
-    /// Exclusive-mode probe: initialise (never start) a fresh shared client on the same endpoint.
+    /// Exclusive-mode probe: initialise (never start) a fresh shared client on the same endpoint. Polling, not
+    /// events (D57): an event-driven client released without `SetEventHandle` may hold the endpoint for a few
+    /// seconds, which would delay the reopen that follows; the share-mode conflict shows the same either way.
     fn endpoint_held_exclusively(&self) -> bool {
         let Ok(mut probe) = self.device.get_iaudioclient() else { return false };
-        let mode = StreamMode::EventsShared { autoconvert: false, buffer_duration_hns: BUFFER_HNS };
+        let mode = StreamMode::PollingShared { autoconvert: false, buffer_duration_hns: BUFFER_HNS };
         match probe.initialize_client(&self.mix, Direction::Capture, mode, None) {
             Ok(()) => false,
             Err(error) => wasapi_failure(&error) == AudioFailure::ExclusiveMode,
@@ -1189,20 +1193,44 @@ mod tests {
     fn a_silent_loopback_is_filled_behind_the_clock_and_a_suspend_is_skipped() {
         const MS: u64 = 1_000_000;
         let start = 10_000 * MS;
-        // Packets are 10 ms apart: an empty queue 60 ms after the expected position is normal.
-        assert_eq!(fill_plan(Some(start), 0, start + 60 * MS, false), Fill::Wait);
-        // Nothing for 100 ms: silence up to 50 ms before the moment the queue was found empty.
-        assert_eq!(fill_plan(Some(start), 0, start + 100 * MS, false), Fill::Silence { from: start, until: start + 50 * MS });
+        // Packets are 10 ms apart, process loopback ones may lag: an empty queue 150 ms after the expected
+        // position is still normal.
+        assert_eq!(fill_plan(Some(start), 0, start + 150 * MS, false), Fill::Wait);
+        // Nothing for 200 ms: silence up to 150 ms before the moment the queue was found empty.
+        assert_eq!(fill_plan(Some(start), 0, start + 200 * MS, false), Fill::Silence { from: start, until: start + 50 * MS });
         // Already filling: continue as soon as there is anything to fill.
         let next = start + 50 * MS;
-        assert_eq!(fill_plan(Some(next), 0, next + 50 * MS, true), Fill::Wait);
-        assert_eq!(fill_plan(Some(next), 0, next + 70 * MS, true), Fill::Silence { from: next, until: next + 20 * MS });
+        assert_eq!(fill_plan(Some(next), 0, next + 150 * MS, true), Fill::Wait);
+        assert_eq!(fill_plan(Some(next), 0, next + 170 * MS, true), Fill::Silence { from: next, until: next + 20 * MS });
         // Nothing playing since the stream started: the stretch counts from the start.
-        assert_eq!(fill_plan(None, start, start + 150 * MS, false), Fill::Silence { from: start, until: start + 100 * MS });
+        assert_eq!(fill_plan(None, start, start + 250 * MS, false), Fill::Silence { from: start, until: start + 100 * MS });
         // The thread did not run for a minute (sleep): no minute of zeros, the engine decides about the gap.
-        assert_eq!(fill_plan(Some(start), 0, start + 60_000 * MS, true), Fill::Skip { to: start + 59_950 * MS });
+        assert_eq!(fill_plan(Some(start), 0, start + 60_000 * MS, true), Fill::Skip { to: start + 59_850 * MS });
         // Up to 5 s is still filled (a busy PC).
         assert!(matches!(fill_plan(Some(start), 0, start + 5_000 * MS, true), Fill::Silence { .. }));
+    }
+
+    #[test]
+    fn a_late_process_loopback_packet_never_overlaps_the_filled_silence() {
+        // D53: a packet that turns up after the queue was found empty is stamped up to its latency earlier;
+        // process loopback reports 30-50 ms and more after a pause. Whatever the fill handed out ends before
+        // such a packet, so the mixer never cuts the start of the remote side's speech.
+        const MS: u64 = 1_000_000;
+        let start = 10_000 * MS;
+        for drained in [200, 210, 500, 1_000, 4_000].map(|d| start + d * MS) {
+            for filling in [false, true] {
+                if let Fill::Silence { until, .. } = fill_plan(Some(start), 0, drained, filling) {
+                    for latency_ms in [10, 50, 100, 140] {
+                        let stamped = drained - latency_ms * MS;
+                        assert!(
+                            stamped >= until,
+                            "a packet {latency_ms} ms late overlaps the fill (drained at +{} ms)",
+                            (drained - start) / MS
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

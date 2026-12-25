@@ -133,13 +133,20 @@ pub fn sine(hz: f32, level: f32, rate: u32, secs: f32) -> Vec<f32> {
 /// Platform whose every source plays `signal` (stereo, 10 ms blocks at 48 kHz).
 pub struct FakePlatform {
     signal: Arc<Vec<f32>>,
+    gains: [f32; 2],
     tones: AtomicUsize,
 }
 
 impl FakePlatform {
     /// Sources deliver this mono signal on both channels.
     pub fn with_signal(signal: Vec<f32>) -> Self {
-        Self { signal: Arc::new(signal), tones: AtomicUsize::new(0) }
+        Self { signal: Arc::new(signal), gains: [1.0, 1.0], tones: AtomicUsize::new(0) }
+    }
+
+    /// Scale the left and right channel (a microphone pair in opposite phase, an empty channel).
+    pub fn with_channel_gains(mut self, gains: [f32; 2]) -> Self {
+        self.gains = gains;
+        self
     }
 
     /// Test tones played so far.
@@ -151,6 +158,7 @@ impl FakePlatform {
 struct FakeSource {
     spec: SourceSpec,
     signal: Arc<Vec<f32>>,
+    gains: [f32; 2],
     pos: usize,
 }
 
@@ -173,7 +181,8 @@ impl CaptureSource for FakeSource {
             return Ok(None);
         }
         let end = (self.pos + 480).min(self.signal.len());
-        let samples = self.signal[self.pos..end].iter().flat_map(|s| [*s, *s]).collect();
+        let [gl, gr] = self.gains;
+        let samples = self.signal[self.pos..end].iter().flat_map(|s| [*s * gl, *s * gr]).collect();
         let timestamp_ns = self.pos as u64 * 1_000_000_000 / 48_000;
         self.pos = end;
         Ok(Some(AudioBlock { samples, channels: 2, sample_rate: 48_000, timestamp_ns, flags: BlockFlags::default() }))
@@ -202,7 +211,7 @@ impl AudioPlatform for FakePlatform {
     }
 
     fn open(&self, spec: &SourceSpec) -> PipelineResult<Box<dyn CaptureSource>> {
-        Ok(Box::new(FakeSource { spec: spec.clone(), signal: self.signal.clone(), pos: 0 }))
+        Ok(Box::new(FakeSource { spec: spec.clone(), signal: self.signal.clone(), gains: self.gains, pos: 0 }))
     }
 
     fn now_ns(&self) -> u64 {

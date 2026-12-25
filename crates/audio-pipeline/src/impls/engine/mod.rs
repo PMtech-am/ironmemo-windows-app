@@ -17,7 +17,7 @@
 
 mod analysis;
 mod encoder;
-mod fold;
+pub mod fold;
 mod mixer;
 mod recover;
 mod source;

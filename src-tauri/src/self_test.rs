@@ -10,8 +10,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use audio_pipeline::impls::engine::fold::MicFold;
 use audio_pipeline::ipc::{AppEvent, IpcError, Levels, SelfTestKind, SelfTestResult};
-use audio_pipeline::{AudioPlatform, CaptureSource, EventSink, SourceSpec, LEVELS_EVENT_HZ};
+use audio_pipeline::{AudioBlock, AudioPlatform, CaptureSource, EventSink, SourceSpec, LEVELS_EVENT_HZ};
 
 /// Microphone test length.
 pub const MIC_TEST_AUDIO: Duration = Duration::from_secs(5);
@@ -155,8 +156,9 @@ fn emit_levels(events: &dyn EventSink, side: Side, window: &[f32]) {
     events.emit(AppEvent::Levels(levels));
 }
 
-/// Read until `audio` worth of samples arrived or `deadline` passed; mono-mix; one `Levels` event per
-/// 1/15 s of audio (real devices deliver in real time, so that is about 15 events per second).
+/// Read until `audio` worth of samples arrived or `deadline` passed; mono-mix (a microphone with several
+/// channels through the same fold as the recording, D55; other sources by averaging); one `Levels` event
+/// per 1/15 s of audio (real devices deliver in real time, so that is about 15 events per second).
 fn capture_loop(
     source: &mut dyn CaptureSource,
     audio: Duration,
@@ -167,18 +169,17 @@ fn capture_loop(
     let started = Instant::now();
     let mut captured = Captured { samples: Vec::new(), sample_rate: 0 };
     let mut window: Vec<f32> = Vec::new();
+    let mut fold = MicFold::default();
+    let mut mono: Vec<f32> = Vec::new();
     while started.elapsed() < deadline {
         if let Some(block) = source.read(Duration::from_millis(50))? {
             if block.channels > 0 && block.sample_rate > 0 {
                 if captured.sample_rate == 0 {
                     captured.sample_rate = block.sample_rate;
                 }
-                let channels = usize::from(block.channels);
-                for frame in block.samples.chunks_exact(channels) {
-                    let mono = frame.iter().sum::<f32>() / channels as f32;
-                    captured.samples.push(mono);
-                    window.push(mono);
-                }
+                fold_block(&block, side, &mut fold, &mut mono);
+                captured.samples.extend_from_slice(&mono);
+                window.extend_from_slice(&mono);
             }
         }
         let per_event = (captured.sample_rate / LEVELS_EVENT_HZ).max(1) as usize;
@@ -192,6 +193,23 @@ fn capture_loop(
     }
     emit_levels(events, side, &[]);
     Ok(captured)
+}
+
+/// Mono samples of one block into `mono` (cleared first): one channel as it is, a microphone with several
+/// channels through [`MicFold`] (an array with a channel in opposite phase or an empty channel keeps its
+/// level, as in the recording), anything else averaged.
+fn fold_block(block: &AudioBlock, side: Side, fold: &mut MicFold, mono: &mut Vec<f32>) {
+    mono.clear();
+    let channels = usize::from(block.channels);
+    let frames = block.samples.len() / channels.max(1);
+    let samples = &block.samples[..frames * channels];
+    if channels == 1 {
+        mono.extend_from_slice(samples);
+    } else if side == Side::Me {
+        fold.fold(samples, channels, block.sample_rate, mono);
+    } else {
+        mono.extend(samples.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
+    }
 }
 
 fn stop_quietly(source: &mut dyn CaptureSource) {
@@ -330,6 +348,19 @@ mod tests {
         assert_eq!(clip.len(), 44 + result.duration_ms as usize * 48 * 2);
         let level_events = events.events().iter().filter(|e| matches!(e, AppEvent::Levels(_))).count();
         assert!(level_events >= 2, "live levels feed the VU meter");
+    }
+
+    #[test]
+    fn a_microphone_array_with_an_inverted_or_empty_channel_passes_at_full_level() {
+        // D55: the self-test folds channels like the recording (D52); a plain average called the inverted pair
+        // silent and the pair with an empty channel 6 dB too quiet.
+        for gains in [[1.0, -1.0], [0.0, 1.0]] {
+            let dir = TestDir::new("self-test-array");
+            let platform = FakePlatform::with_signal(sine(440.0, 0.25, 48_000, 6.0)).with_channel_gains(gains);
+            let result = run(&platform, SelfTestKind::Microphone, None, dir.path(), &CollectingSink::default()).unwrap();
+            assert!(result.ok, "{gains:?}: {}", result.message);
+            assert!(result.peak_db > -13.0 && result.peak_db < -11.0, "{gains:?}: peak {}", result.peak_db);
+        }
     }
 
     #[test]

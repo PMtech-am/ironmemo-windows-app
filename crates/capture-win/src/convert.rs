@@ -190,8 +190,25 @@ pub fn stereo_downmix_gains(channels: u16, mask: u32) -> Vec<(f32, f32)> {
     gains
 }
 
+/// Folded samples up to this level pass unchanged; above it [`soft_limit`] bends them towards full scale.
+const SOFT_KNEE: f32 = 0.9;
+
+/// Keep a folded sample within [-1, 1] (D54): unchanged up to [`SOFT_KNEE`], above it a tanh curve with slope 1 at
+/// the knee that approaches 1.0. A sound present in several channels (a voice in FL, FC and FR) adds up past full
+/// scale, which `AudioBlock` does not allow and a decoder with integer output would clip hard. NaN passes through
+/// (the engine turns it into silence).
+fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= SOFT_KNEE || a.is_nan() {
+        return x;
+    }
+    let room = 1.0 - SOFT_KNEE;
+    (SOFT_KNEE + room * ((a - SOFT_KNEE) / room).tanh()).copysign(x)
+}
+
 /// Fold interleaved frames of `gains.len()` channels into interleaved stereo with `gains` and append the
-/// result to `out`. Trailing samples that do not form a whole frame are ignored.
+/// result to `out` (kept within [-1, 1] by [`soft_limit`]). Trailing samples that do not form a whole frame
+/// are ignored.
 pub fn downmix_to_stereo(samples: &[f32], gains: &[(f32, f32)], out: &mut Vec<f32>) {
     let channels = gains.len();
     if channels == 0 {
@@ -204,8 +221,8 @@ pub fn downmix_to_stereo(samples: &[f32], gains: &[(f32, f32)], out: &mut Vec<f3
             left += sample * gl;
             right += sample * gr;
         }
-        out.push(left);
-        out.push(right);
+        out.push(soft_limit(left));
+        out.push(soft_limit(right));
     }
 }
 
@@ -334,7 +351,33 @@ mod tests {
         assert_eq!(extra, [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.5, 0.5)]);
         // Partial trailing frames are ignored.
         let mut out = Vec::new();
-        downmix_to_stereo(&[1.0, 1.0, 1.0, 1.0, 9.0], &extra, &mut out);
-        assert_eq!(out, [2.0, 2.0]);
+        downmix_to_stereo(&[0.25, 0.25, 0.25, 0.25, 9.0], &extra, &mut out);
+        assert_eq!(out, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_fold_never_leaves_full_scale_and_keeps_normal_levels() {
+        // D54: full scale in every channel of 5.1 and 7.1 (the worst case) stays within [-1, 1] ...
+        for (channels, mask) in [(6u16, 0x3F), (8, 0x63F), (8, 0)] {
+            let gains = stereo_downmix_gains(channels, mask);
+            for v in [1.0f32, -1.0, 4.0] {
+                let mut out = Vec::new();
+                downmix_to_stereo(&vec![v; usize::from(channels)], &gains, &mut out);
+                assert!(out.iter().all(|s| s.abs() <= 1.0), "{channels} ch, {v}: {out:?}");
+                assert!(out.iter().all(|s| s.abs() > 0.95), "a loud fold stays loud: {out:?}");
+            }
+        }
+        // ... a voice in FL, FC and FR at -6 dBFS (sum 0.85) passes unchanged, the curve is continuous at the
+        // knee, keeps the sign and is monotonic.
+        let gains = stereo_downmix_gains(6, 0x3F);
+        let mut out = Vec::new();
+        downmix_to_stereo(&[0.5, 0.5, 0.5, 0.0, 0.0, 0.0], &gains, &mut out);
+        let expected = 0.5 + 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(close(out[0], expected) && close(out[1], expected), "{out:?}");
+        assert!(close(soft_limit(SOFT_KNEE + 1e-4), SOFT_KNEE + 1e-4));
+        assert!(soft_limit(-1.5) < -0.95 && soft_limit(-1.5) >= -1.0);
+        let curve: Vec<f32> = (0..400).map(|i| soft_limit(i as f32 * 0.01)).collect();
+        assert!(curve.windows(2).all(|w| w[1] >= w[0]));
+        assert!(soft_limit(f32::NAN).is_nan());
     }
 }

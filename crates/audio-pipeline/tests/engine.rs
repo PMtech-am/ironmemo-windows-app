@@ -14,7 +14,7 @@ use audio_pipeline::impls::synthetic::{Signal, SourceScript, SyntheticPlatform};
 use audio_pipeline::impls::util::samples_to_ms;
 use audio_pipeline::ipc::Phase;
 use audio_pipeline::{
-    AppEvent, NewRecording, OpusEncoder, Outbox, PipelineError, Recorder, RecordingState, SegmentMeta, SourceKind, WarningCode,
+    AppEvent, NewRecording, OpusEncoder, Outbox, PipelineError, Recorder, RecordingState, SegmentMeta, SourceKind, SourceSpec, WarningCode,
 };
 use common::*;
 
@@ -291,6 +291,64 @@ fn engine_lost_microphone_is_retried_until_it_returns() {
     assert!(tone(window(&l, 2.1, 4.9), 440.0, 48_000.0) < 0.02, "the outage is silence");
     assert!(tone(window(&l, 7.0, 8.9), 440.0, 48_000.0) > 0.3, "recorded again after the return");
     assert!(tone(window(&r, 0.5, 8.9), 1_000.0, 48_000.0) > 0.3, "the remote side never stopped");
+}
+
+#[test]
+fn engine_names_exclusive_mode_when_another_app_takes_the_microphone() {
+    // D58: a device taken exclusively during the recording showed only "the microphone disappeared" (with the
+    // privacy help); now the exclusive-mode hint comes once per outage and goes when the device is back.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).exclusive_between(secs(2.0), secs(5.0)))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "mic-exclusive");
+    rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(4.0));
+    let exclusive = rig.events.raised(WarningCode::ExclusiveMode);
+    assert_eq!(exclusive.len(), 1, "named once per outage");
+    assert!((1_900..=2_100).contains(&exclusive[0].at_ms), "raised at {} ms", exclusive[0].at_ms);
+    assert!(rig.engine.status().warnings.iter().any(|w| w.code == WarningCode::ExclusiveMode), "active while held");
+    rig.run_to(secs(6.0));
+    assert!(wait_until(Duration::from_secs(10), || rig.platform.running_sources() == 2), "the microphone came back");
+    rig.run_to(secs(9.0));
+    let status = rig.engine.status();
+    assert!(!status.warnings.iter().any(|w| w.code == WarningCode::ExclusiveMode), "cleared when it is back: {:?}", status.warnings);
+    assert_eq!(rig.events.raised(WarningCode::ExclusiveMode).len(), 1);
+    rig.engine.stop().expect("stop");
+}
+
+#[test]
+fn engine_returns_to_the_chosen_microphone_after_the_default_stood_in() {
+    // D59: the chosen headset failed at 2 s and was back at 8 s; the recording stayed on the default microphone
+    // until the end. Now it tries the headset again while the default keeps recording and moves back.
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(sine(440.0), 16_000, 1).chosen_device_gone_between(secs(2.0), secs(8.0)))
+        .app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::new(builder, "mic-return");
+    let mut req = request(SyntheticPlatform::app_spec());
+    req.microphone_id = Some("usb-headset".to_string());
+    let info = rig.engine.start(&req).expect("start");
+    rig.step_to(secs(30.0), secs(1.0));
+    let mics: Vec<Option<String>> = rig
+        .platform
+        .opens()
+        .into_iter()
+        .filter_map(|s| match s {
+            SourceSpec::Microphone { device_id, .. } => Some(device_id),
+            _ => None,
+        })
+        .collect();
+    let stand_in = mics.iter().position(Option::is_none).expect("the default microphone stood in");
+    assert!(mics[stand_in..].iter().any(|d| d.as_deref() == Some("usb-headset")), "back on the headset: {mics:?}");
+    assert!(rig.events.raised(WarningCode::DeviceChanged).len() >= 2, "both moves are reported");
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 30_000);
+    let pcm = decode_recording(&rig.outbox(), &info.id).expect("decode");
+    let l = channel(&pcm, 0);
+    assert!(tone(window(&l, 25.0, 29.0), 440.0, 48_000.0) > 0.3, "the microphone records after the return");
 }
 
 #[test]

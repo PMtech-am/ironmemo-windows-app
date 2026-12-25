@@ -22,18 +22,21 @@ const DEAD_BELOW_DB: f64 = -30.0;
 const DEAD_CLEAR_DB: f64 = -24.0;
 /// Another channel becomes the reference only when it is this much louder (energy ratio, 3 dB).
 const REFERENCE_SWITCH: f64 = 2.0;
+/// The statistics see the channels through a DC blocker with this cutoff (D56): a constant offset (common on
+/// USB microphones) would otherwise make an empty channel look alive and skew the correlation.
+const DC_CUTOFF_HZ: f64 = 20.0;
 
 /// How one channel enters the mono mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChannelUse {
+pub enum ChannelUse {
     Add,
     Subtract,
     Skip,
 }
 
-/// State of the fold for one capture stream.
+/// State of the fold for one capture stream (also used by the microphone self-test, D55).
 #[derive(Debug, Default)]
-pub(crate) struct MicFold {
+pub struct MicFold {
     channels: usize,
     /// Smoothed energy per channel.
     energy: Vec<f64>,
@@ -42,17 +45,20 @@ pub(crate) struct MicFold {
     uses: Vec<ChannelUse>,
     reference: usize,
     block: Vec<f64>,
+    /// DC blocker state per channel (last input, last output) and the current filtered frame.
+    dc_in: Vec<f64>,
+    dc_out: Vec<f64>,
+    filtered: Vec<f64>,
 }
 
 impl MicFold {
     /// Forget everything (another device, a reopened stream, a new sample rate).
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.channels = 0;
     }
 
     /// How each channel is used right now.
-    #[cfg(test)]
-    pub(crate) fn uses(&self) -> &[ChannelUse] {
+    pub fn uses(&self) -> &[ChannelUse] {
         &self.uses
     }
 
@@ -63,10 +69,13 @@ impl MicFold {
         self.uses = vec![ChannelUse::Add; channels];
         self.reference = 0;
         self.block = vec![0.0; channels * channels];
+        self.dc_in = vec![0.0; channels];
+        self.dc_out = vec![0.0; channels];
+        self.filtered = vec![0.0; channels];
     }
 
     /// Fold `interleaved` (`channels` >= 2, non-finite samples count as silence) into `out` (appended).
-    pub(crate) fn fold(&mut self, interleaved: &[f32], channels: usize, rate: u32, out: &mut Vec<f32>) {
+    pub fn fold(&mut self, interleaved: &[f32], channels: usize, rate: u32, out: &mut Vec<f32>) {
         if channels != self.channels {
             self.start(channels);
         }
@@ -75,12 +84,20 @@ impl MicFold {
             return;
         }
         let finite = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        let pole = (-2.0 * std::f64::consts::PI * DC_CUTOFF_HZ / f64::from(rate.max(1))).exp();
         self.block.iter_mut().for_each(|v| *v = 0.0);
         for frame in interleaved.chunks_exact(channels) {
+            for (j, &sample) in frame.iter().enumerate() {
+                let x = finite(sample);
+                let y = x - self.dc_in[j] + pole * self.dc_out[j];
+                self.dc_in[j] = x;
+                self.dc_out[j] = y;
+                self.filtered[j] = y;
+            }
             for j in 0..channels {
-                let xj = finite(frame[j]);
+                let xj = self.filtered[j];
                 for k in j..channels {
-                    self.block[j * channels + k] += xj * finite(frame[k]);
+                    self.block[j * channels + k] += xj * self.filtered[k];
                 }
             }
         }
@@ -240,6 +257,25 @@ mod tests {
         let (got, want) = run(&mut fold, &[v.clone(), v]);
         assert_eq!(fold.uses(), &[ChannelUse::Add, ChannelUse::Add], "a new device decides afresh");
         assert!((got / want - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_constant_offset_neither_keeps_an_empty_channel_alive_nor_hides_an_inverted_one() {
+        // D56: an empty channel at DC 0.01 (-40 dBFS) next to the voice was "alive" for plain statistics (-14 dB
+        // against the voice) and halved the level again.
+        let v = voice(RATE as usize, 0);
+        let dc_dead = vec![0.01f32; RATE as usize];
+        let mut fold = MicFold::default();
+        let (got, _) = run(&mut fold, &[dc_dead, v.clone()]);
+        assert_eq!(fold.uses(), &[ChannelUse::Skip, ChannelUse::Add]);
+        let want = (v[v.len() / 2..].iter().map(|x| x * x).sum::<f32>() / (v.len() / 2) as f32).sqrt();
+        assert!((got / want - 1.0).abs() < 0.02, "level {got} vs {want}");
+        // Both channels offset, the second one inverted: still subtracted.
+        let a: Vec<f32> = v.iter().map(|x| x + 0.02).collect();
+        let b: Vec<f32> = v.iter().map(|x| -x - 0.015).collect();
+        let mut fold = MicFold::default();
+        run(&mut fold, &[a, b]);
+        assert_eq!(fold.uses(), &[ChannelUse::Add, ChannelUse::Subtract]);
     }
 
     #[test]
