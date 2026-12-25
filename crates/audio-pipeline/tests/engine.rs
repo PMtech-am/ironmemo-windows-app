@@ -86,6 +86,36 @@ fn engine_records_stereo_segments() {
     assert!(rig.events.count(|e| matches!(e, AppEvent::RecordingsChanged)) >= 2);
 }
 
+/// Level of the 440 Hz microphone tone in the recording (left channel, 3-7 s) when the microphone delivers one channel
+/// per entry of `gains`, scaled by it (an empty list: a mono microphone).
+fn microphone_tone_level(gains: Vec<f32>, prefix: &str) -> f32 {
+    let channels = gains.len().max(1) as u16;
+    let mic = SourceScript::new(sine(440.0), 48_000, channels).channel_gains(gains);
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(mic).app(SourceScript::new(sine(1_000.0), 48_000, 2));
+    let mut rig = Rig::with_config(builder, prefix, |c| c.opus_bitrate = 64_000);
+    let id = record_for(&mut rig, secs(8.0));
+    let pcm = decode_recording(&rig.outbox(), &id).expect("decode");
+    tone(window(&channel(&pcm, 0), 3.0, 7.0), 440.0, 48_000.0)
+}
+
+#[test]
+fn engine_records_a_microphone_array_with_an_inverted_or_empty_channel_at_full_level() {
+    // D52: averaging all channels cancelled an array whose second microphone is wired in opposite phase, and halved a
+    // mono microphone exposed as stereo with one empty channel.
+    let mono = microphone_tone_level(Vec::new(), "mic-mono");
+    assert!(mono > 0.3, "mono reference level {mono}");
+    let cases = [
+        (vec![1.0, -1.0], "inverted pair"),
+        (vec![0.0, 1.0], "empty left channel"),
+        (vec![1.0, 1.0], "identical pair"),
+        (vec![1.0, -1.0, 1.0, -1.0], "four channels, two inverted"),
+    ];
+    for (gains, case) in cases {
+        let level = microphone_tone_level(gains, "mic-array");
+        assert!((level / mono - 1.0).abs() < 0.1, "{case}: level {level} vs mono {mono}");
+    }
+}
+
 #[test]
 fn engine_pause_excludes_time() {
     let mic = Signal::Sequence(vec![(secs(3.0), sine(440.0)), (secs(5.0), sine(880.0)), (secs(1.0), sine(440.0))]);

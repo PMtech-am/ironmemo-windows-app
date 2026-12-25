@@ -195,6 +195,9 @@ pub struct SourceScript {
     pub unavailable: Option<(Duration, Duration)>,
     /// `stop` blocks this long (wall time) before returning: a driver call that hangs.
     pub hang_on_stop: Option<Duration>,
+    /// Gain per channel (missing entries are 1.0): a microphone array with a channel in opposite phase (-1.0) or an
+    /// empty channel (0.0).
+    pub channel_gains: Vec<f32>,
 }
 
 impl SourceScript {
@@ -211,7 +214,14 @@ impl SourceScript {
             open_error: None,
             unavailable: None,
             hang_on_stop: None,
+            channel_gains: Vec::new(),
         }
+    }
+
+    /// Scale channel `c` by `gains[c]`.
+    pub fn channel_gains(mut self, gains: Vec<f32>) -> Self {
+        self.channel_gains = gains;
+        self
     }
 
     /// The captured process exits at `t`.
@@ -632,11 +642,12 @@ impl SyntheticSource {
             let n = self.next_frame + i;
             let t_ns = self.frame_ns(n);
             let v = if exit_ns.is_some_and(|e| t_ns >= e) { 0.0 } else { self.script.signal.value(n as f64 / rate, n) };
-            if v != 0.0 {
-                all_zero = false;
-            }
-            for _ in 0..channels {
-                samples.push(v);
+            for c in 0..channels {
+                let s = v * self.script.channel_gains.get(c).copied().unwrap_or(1.0);
+                if s != 0.0 {
+                    all_zero = false;
+                }
+                samples.push(s);
             }
         }
         AudioBlock {

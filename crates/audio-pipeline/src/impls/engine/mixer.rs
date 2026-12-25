@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use super::analysis::{AnaMsg, AnalysisHandle, AnalysisReport};
 use super::encoder::{EncMsg, EncoderHandle, EncoderReport};
+use super::fold::MicFold;
 use super::source::SourceHandle;
 use super::{recover, Command, MixerMsg, Reporter, Role, SessionShared, SharedOutbox, StopReason};
 use crate::impls::resample::RubatoResampler;
@@ -255,6 +256,8 @@ struct Feed {
     drift_n: u32,
     drift_span: f64,
     aligned: bool,
+    /// Microphone only: how its channels become mono (D52); other sources are averaged.
+    fold: Option<MicFold>,
     mono: Vec<f32>,
     out: Vec<f32>,
 }
@@ -274,6 +277,7 @@ impl Feed {
             drift_n: 0,
             drift_span: 0.0,
             aligned: false,
+            fold: None,
             mono: Vec::new(),
             out: Vec::new(),
         }
@@ -297,6 +301,11 @@ impl Feed {
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         if ch == 1 {
             self.mono.extend(block.samples[..frames].iter().copied().map(finite));
+        } else if let Some(fold) = self.fold.as_mut() {
+            if block.flags.discontinuity || block.sample_rate != self.rate {
+                fold.reset();
+            }
+            fold.fold(&block.samples[..frames * ch], ch, block.sample_rate, &mut self.mono);
         } else {
             let scale = 1.0 / ch as f32;
             self.mono.extend(block.samples.chunks_exact(ch).map(|f| f.iter().copied().map(finite).sum::<f32>() * scale));
@@ -406,11 +415,15 @@ struct Track {
 
 impl Track {
     fn new(role: Role, gen: u32, label: String, rate: u32, start: i64) -> Self {
+        let mut feed = Feed::new(start);
+        if role == Role::Mic {
+            feed.fold = Some(MicFold::default());
+        }
         Self {
             role,
             gen,
             label,
-            feed: Feed::new(start),
+            feed,
             buf: TrackBuf::new(start),
             state: TrackState::Waiting,
             last_msg: Instant::now(),
