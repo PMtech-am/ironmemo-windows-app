@@ -126,11 +126,11 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (R5 re-executes the WASAPI and E2E hardware suites: a
    1 kHz tone and synthetic speech), record the result here and in FINAL-REPORT, push main. If R5 fails on
    leaf-1.4.1:G5 again (WebView2 runtime traffic), follow open question 29 (InPrivate candidate with control runs).
-2. Founder decisions in QUESTIONS.md (open questions 1-29; 7: the local hook is done (D23), the report to the Tauri
+2. Founder decisions in QUESTIONS.md (open questions 1-30; 7: the local hook is done (D23), the report to the Tauri
    project is outward-facing and needs the founder's OK; 9: Kaspersky flagged cargo.exe; 10: microphone-settings
    button needs a frozen-contract change; 11: closed by D63; 12: both devices lost; 13: how the app signs in - QR
    login_request now or the OAuth server (A2) later, docs/10 section 4; 14: multipart upload for slow links; 15-28:
-   audio product decisions from docs/11; 22: questions for the backend engineer; 29: WebView2 runtime traffic).
+   audio product decisions from docs/11; 22: questions for the backend engineer; 29: WebView2 runtime traffic; 30: an expired sign-in reads as a changed account).
 3. Founder steps 4-8 and 10 of docs/FINAL-REPORT.md section 6: publisher name, Partner Center and code signing, the
    GitHub environment release-windows with the signing secrets, the sign-in decision with Viktor (open question 13),
    five minutes of live calls (docs/manual-test-checklist.md), muted speakers for the root run. The installers in
@@ -195,7 +195,7 @@ D69-D75, audio D76-D81).
   on GitHub (usestapel/*). ironmemo.rs and tests/upload.rs are stored with CRLF.
 
 ## Open bugs
-none known on main (workspace 266 tests green on ba943b1, clippy clean; open questions 14-29 are product, backend or
+none known on main (workspace 266 tests green on ba943b1, clippy clean; open questions 14-30 are product, backend or
 runtime decisions, not known bugs). Not changed in the audio round (open questions
 11-12): the resampler has no anti-aliasing filter for 96/192 kHz outputs; if microphone and output vanish together
 and neither returns, the timeline waits (gaps over 120 s are cut). Residual risk after D23 (open question 7): a reader of
