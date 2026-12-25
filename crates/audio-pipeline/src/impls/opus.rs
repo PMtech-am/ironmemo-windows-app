@@ -53,6 +53,12 @@ impl LibopusEncoder {
         enc.set(unsafe_ffi::OPUS_SET_BITRATE_REQUEST, bitrate as i32)?;
         enc.set(unsafe_ffi::OPUS_SET_SIGNAL_REQUEST, unsafe_ffi::OPUS_SIGNAL_VOICE)?;
         enc.set(unsafe_ffi::OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY)?;
+        // The server mixes both channels down to mono for speech recognition. In intensity-stereo bands (at 64 kbit/s
+        // CELT codes everything above 5.6 kHz that way) the encoder may flip the phase of one channel, and a mono
+        // downmix then cancels that band (RFC 8251; libopus: disabling it improves "the quality of mono downmixes").
+        // Measured with the microphone picking up the remote side from speakers: 4 % of frames lost 6-10 dB at
+        // 5.8-7.8 kHz in the downmix with inversion, none without it (decision D51).
+        enc.set(unsafe_ffi::OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST, 1)?;
         let mut lookahead: i32 = 0;
         // SAFETY: `enc.st` is a live encoder; GET_LOOKAHEAD writes one i32 through the reference.
         let rc = unsafe { unsafe_ffi::opus_encoder_ctl!(enc.st, unsafe_ffi::OPUS_GET_LOOKAHEAD_REQUEST, &mut lookahead) };
@@ -260,5 +266,80 @@ mod tests {
         assert!(LibopusEncoder::new(2, 1_000).is_err());
         assert!(enc.pre_skip() > 0, "libopus reports a non-zero lookahead");
         assert!(codec_version().contains("1.3.1"));
+    }
+
+    /// Deterministic white noise in [-a, a] (xorshift64).
+    fn noise(seed: u64, n: usize, a: f32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * a
+            })
+            .collect()
+    }
+
+    fn band_power(x: &[f32], freqs: &[f32]) -> f64 {
+        freqs.iter().map(|&f| f64::from(tone_power(x, f))).sum()
+    }
+
+    /// Encode `l`/`r` with our encoder at 64 kbit/s (phase inversion allowed again when `inversion`), decode, mix
+    /// down to mono as the server does and compare the 5.8-7.8 kHz energy of every 20 ms frame with the downmix of
+    /// the input. Returns the share of frames that lost more than 6 dB and the lowest ratio in dB.
+    fn downmix_holes(l: &[f32], r: &[f32], inversion: bool) -> (f64, f64) {
+        let mut enc = LibopusEncoder::new(2, 64_000).expect("encoder");
+        if inversion {
+            enc.set(unsafe_ffi::OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST, 0).expect("ctl");
+        }
+        let mut dec = LibopusDecoder::new(2).expect("decoder");
+        let frames = l.len() / OPUS_FRAME_SAMPLES;
+        let (mut decoded, mut packet) = (Vec::new(), Vec::new());
+        for f in 0..frames {
+            let mut pcm = Vec::with_capacity(OPUS_FRAME_SAMPLES * 2);
+            for i in f * OPUS_FRAME_SAMPLES..(f + 1) * OPUS_FRAME_SAMPLES {
+                pcm.push(l[i]);
+                pcm.push(r[i]);
+            }
+            enc.encode_frame(&pcm, &mut packet).expect("encode");
+            dec.decode(&packet, &mut decoded).expect("decode");
+        }
+        let skip = usize::from(enc.pre_skip());
+        let (dl, dr) = (channel(&decoded, 0), channel(&decoded, 1));
+        let band: Vec<f32> = (0..11).map(|k| 5_800.0 + 200.0 * k as f32).collect();
+        let (mut holes, mut worst, mut n) = (0usize, f64::MAX, 0usize);
+        for f in 10..frames - 1 {
+            let (a, b) = (f * OPUS_FRAME_SAMPLES, (f + 1) * OPUS_FRAME_SAMPLES);
+            let input: Vec<f32> = (a..b).map(|i| 0.5 * (l[i] + r[i])).collect();
+            let output: Vec<f32> = (a..b).map(|i| 0.5 * (dl[i + skip] + dr[i + skip])).collect();
+            let ratio = 10.0 * (band_power(&output, &band) / band_power(&input, &band)).log10();
+            worst = worst.min(ratio);
+            if ratio < -6.0 {
+                holes += 1;
+            }
+            n += 1;
+        }
+        (holes as f64 / n as f64, worst)
+    }
+
+    #[test]
+    fn mono_downmix_of_an_echoed_remote_side_keeps_the_high_band() {
+        // The microphone hears the remote side from the speakers 7 ms late, plus its own noise: the channels are
+        // correlated, which is where CELT intensity stereo flips the phase of one of them (D51).
+        let n = OPUS_FRAME_SAMPLES * 300;
+        let own = noise(1, n, 0.35);
+        let remote = noise(2, n, 0.35);
+        let mic: Vec<f32> = (0..n).map(|i| 0.5 * if i >= 336 { remote[i - 336] } else { 0.0 } + 0.15 * own[i]).collect();
+        let (holes, worst) = downmix_holes(&mic, &remote, false);
+        assert_eq!(holes, 0.0, "frames that lost more than 6 dB at 5.8-7.8 kHz in the mono downmix (worst {worst:.1} dB)");
+        // Control: the libopus default (phase inversion allowed) cancels part of that band in some frames.
+        let (holes_inv, worst_inv) = downmix_holes(&mic, &remote, true);
+        assert!(holes_inv > 0.0 && worst_inv < -6.0, "control: {holes_inv} of the frames, worst {worst_inv:.1} dB");
+        let enc = LibopusEncoder::new(2, 64_000).expect("encoder");
+        let mut disabled: i32 = -1;
+        // SAFETY: `enc.st` is a live encoder; the GET request writes one i32 through the reference.
+        let rc = unsafe { unsafe_ffi::opus_encoder_ctl!(enc.st, unsafe_ffi::OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST, &mut disabled) };
+        assert_eq!((rc, disabled), (unsafe_ffi::OPUS_OK, 1), "our encoder disables phase inversion");
     }
 }
