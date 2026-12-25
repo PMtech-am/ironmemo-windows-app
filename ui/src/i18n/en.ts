@@ -253,9 +253,9 @@ export const en: Dict = {
     outputLost: 'The sound output device disappeared. The microphone is still recorded; the others come back by themselves when the device returns.',
     deviceChanged: 'The audio device switched; recording continues.',
     microphoneLost: 'The microphone is unavailable. The others are still recorded; the microphone joins by itself as soon as it is back.',
-    microphoneSilent: 'The microphone has been silent for 2 minutes. Check that it is not muted and that Windows allows access to it.',
+    microphoneSilent: 'The microphone has been silent for 2 minutes. Check that it is not muted and that Windows and your antivirus allow access to it.',
     microphoneHelp:
-      'Windows Settings → Privacy & security → Microphone: turn on “Microphone access”, “Let apps access your microphone” and “Let desktop apps access your microphone”. Also check the mute button on the headset or laptop.',
+      'Windows Settings → Privacy & security → Microphone: turn on “Microphone access”, “Let apps access your microphone” and “Let desktop apps access your microphone”. Also check the mute button on the headset or laptop. If an antivirus protects the microphone, allow IronMemo in its settings.',
     lowDisk: 'Low disk space. If space runs out, the recording stops and is saved.',
     lowCredits: 'Credits may not cover processing of this recording. Recording continues; uploading will need a top-up.',
     exclusiveMode: 'A sound device is used by another app in exclusive mode — its sound cannot be recorded.',

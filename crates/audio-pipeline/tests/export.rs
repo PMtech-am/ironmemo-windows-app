@@ -246,3 +246,39 @@ fn compaction_shrinks_long_silences_and_remaps_bookmarks() {
 fn secs_f(ms: u64) -> f32 {
     ms as f32 / 1_000.0
 }
+
+#[test]
+fn compaction_keeps_the_quiet_other_side_and_cuts_only_the_pause() {
+    // D68: the other side speaks at about -60 dBFS (the fixture is -23.5 dBFS while it speaks; the gain 0.015 takes
+    // it 36.5 dB down, as with a nearly silent Windows volume) and the microphone is silent. The speech detector
+    // still marks both parts, so the upload copy cuts only the 6 s pause and never the quiet speech (measured on
+    // synthesized Russian and English speech from -20 to -60 dBFS, docs/11 section 4).
+    let clip = speech_clip();
+    let quiet = 0.015;
+    let remote = Signal::Sequence(vec![
+        (secs(3.0), Signal::Speech { clip: clip.clone(), gain: quiet }),
+        (secs(6.0), Signal::Silence),
+        (secs(3.0), Signal::Speech { clip, gain: quiet }),
+    ]);
+    let builder = SyntheticPlatform::builder()
+        .unpaced()
+        .gated()
+        .microphone(SourceScript::new(Signal::Silence, 16_000, 1))
+        .app(SourceScript::new(remote, 48_000, 2));
+    let mut rig = Rig::new(builder, "compaction-quiet");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(12.0));
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 12_000);
+    let outbox = rig.outbox();
+    let spans = outbox.speech_spans(&info.id).expect("spans");
+    assert!(spans.iter().any(|s| s.start_ms < 1_000), "the first quiet part is speech: {spans:?}");
+    assert!(spans.iter().any(|s| s.end_ms > 11_000), "the second quiet part is speech: {spans:?}");
+    let map = compaction_map(&outbox, &info.id).expect("map");
+    let removed_ms = samples_to_ms(map.removed_samples());
+    assert!(removed_ms >= 4_000, "the pause is compacted, removed {removed_ms} ms");
+    for &(start, len) in map.cuts() {
+        let (a, b) = (samples_to_ms(start), samples_to_ms(start + len));
+        assert!(a >= 3_000 && b <= 9_000, "cut {a}..{b} ms lies inside the pause (3-9 s), not in the quiet speech");
+    }
+}

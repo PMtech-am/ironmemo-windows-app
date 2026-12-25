@@ -548,7 +548,7 @@ function recordingActions(m: Model, w: Warning): BannerAction[] {
       ];
     case 'microphoneLost':
     case 'microphoneSilent':
-      return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.microphoneHelp, 12000) }, hide];
+      return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.microphoneHelp, 16000) }, hide];
     case 'exclusiveMode':
       return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.exclusiveHelp, 9000) }, hide];
     case 'lowCredits':
