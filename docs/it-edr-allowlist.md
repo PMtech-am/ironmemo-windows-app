@@ -111,6 +111,14 @@ profile and the main window open: without these switches the runtime opened `edg
 updater) and a second Microsoft address within 150 s of idle; with them, no outbound connection from the app's
 process tree in 300 s (414 socket samples; `tests-e2e/measure-network.ps1`, docs/07-test-report.md).
 
+One exception was seen, and it is not the app's own traffic: on 2026-12-24, in 9 of 13 test runs between 17:37 and
+19:04 (local time), the WebView2 browser process opened TLS connections to 52.96.0.0/14, port 443 - the range
+Microsoft publishes for Exchange Online (Microsoft 365 endpoint list, ID 1) - right after the runtime loaded its
+Microsoft account components (OneAuth, Web Account Manager). None of the 12 runs after that did. IronMemo does not turn
+on single sign-on and does not send these requests; the switches above do not cover them. If your EDR reports
+`msedgewebview2.exe` (child of `ironmemo-recorder.exe`) -> 52.96.0.0/14:443, this is that runtime behaviour; whether it
+can be switched off is still open (QUESTIONS.md, question 29).
+
 ## 5. Verify a download (SHA256 and signature)
 
 Every release has `SHA256SUMS.txt` (lines `<sha256>  <file name>`).
