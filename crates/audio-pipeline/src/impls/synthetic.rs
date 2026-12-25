@@ -711,10 +711,12 @@ impl CaptureSource for SyntheticSource {
             Pacing::Unpaced => {
                 let mut st = self.inner.lock();
                 loop {
-                    let allowed = match st.gate {
-                        Some(g) => end_ns <= g,
-                        None => st.min_cursor().is_none_or(|m| start_ns <= m + ns(LOCKSTEP)),
-                    };
+                    // Lockstep holds under a gate too. Without it a source whose thread is starved of CPU fell
+                    // seconds behind the other one after a large gate step, and the mixer (rightly) filled it
+                    // with silence: `engine_starts_without_a_microphone_and_adds_it_when_it_appears` failed in
+                    // 2 of 15 runs of the parallel engine suite. Real sources are paced by the clock instead.
+                    let in_step = st.min_cursor().is_none_or(|m| start_ns <= m + ns(LOCKSTEP));
+                    let allowed = in_step && st.gate.is_none_or(|g| end_ns <= g);
                     if allowed {
                         break;
                     }
@@ -796,6 +798,42 @@ mod tests {
         assert!(p.wait_delivered(Duration::from_millis(30), Duration::from_millis(10)));
         s.stop().expect("stop");
         assert_eq!(p.running_sources(), 0);
+    }
+
+    fn drain(s: &mut dyn CaptureSource) -> usize {
+        let mut frames = 0;
+        while let Some(b) = s.read(Duration::from_millis(5)).expect("read") {
+            frames += b.frames();
+        }
+        frames
+    }
+
+    #[test]
+    fn gated_sources_stay_in_lockstep_after_a_large_gate_step() {
+        let p = SyntheticPlatform::builder()
+            .unpaced()
+            .gated()
+            .microphone(SourceScript::new(Signal::Sine { freq_hz: 440.0, amplitude: 0.5 }, 16_000, 1))
+            .app(SourceScript::new(Signal::Sine { freq_hz: 1_000.0, amplitude: 0.5 }, 48_000, 2))
+            .build();
+        let mut mic = p.open(&SourceSpec::Microphone { device_id: None, label: "m".into() }).expect("open mic");
+        let mut app = p.open(&SyntheticPlatform::app_spec()).expect("open app");
+        mic.start().expect("start mic");
+        app.start().expect("start app");
+        p.advance_to(Duration::from_secs(3));
+        // The application thread has read nothing yet (starved): the microphone stops 500 ms ahead of it (the
+        // block that starts on that line included), not at the gate 3 s away.
+        let mut mic_frames = drain(&mut *mic);
+        assert_eq!(mic_frames, 8_160);
+        let mut app_frames = 0;
+        for _ in 0..20 {
+            app_frames += drain(&mut *app);
+            mic_frames += drain(&mut *mic);
+            let (m, a) = (mic_frames as f64 / 16_000.0, app_frames as f64 / 48_000.0);
+            assert!((m - a).abs() <= 0.52, "lockstep: microphone at {m} s, application at {a} s");
+        }
+        assert_eq!((mic_frames, app_frames), (48_000, 144_000), "both reach the gate");
+        assert!(p.wait_delivered(Duration::from_secs(3), Duration::from_millis(10)));
     }
 
     #[test]
