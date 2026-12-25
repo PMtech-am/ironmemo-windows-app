@@ -10,6 +10,11 @@
 //! products cause when their microphone protection starts) it is retried like a device, without the
 //! device-lost warning (D61).
 //!
+//! A Bluetooth headset microphone never stands in for the requested microphone unless the recording started on a
+//! Bluetooth microphone (the person saw the hands-free warning then): opening it would switch the headset to
+//! hands-free mode in the middle of the call (docs/03; D66). A microphone that follows the system default onto a
+//! Bluetooth headset is told to the mixer once ([`MixerMsg::BluetoothMic`]).
+//!
 //! A replacement stream counts as recovered only once it delivers audio: `Reopened` goes out with its
 //! first block, and a replacement that fails before delivering anything is not reopened in a tight loop
 //! but falls back to the slow retry. A microphone that could not be opened at the start begins in that
@@ -95,9 +100,10 @@ pub(crate) fn spawn(
     role: Role,
     gen: u32,
     tx: SyncSender<MixerMsg>,
+    bluetooth_ok: bool,
 ) -> Result<SourceHandle> {
     let spec = source.spec().clone();
-    start_thread(platform, spec, Some(source), role, gen, tx)
+    start_thread(platform, spec, Some(source), role, gen, tx, bluetooth_ok)
 }
 
 /// Spawn a capture thread for `spec`, which could not be opened yet: it retries every [`RETRY_EVERY`] and
@@ -108,8 +114,9 @@ pub(crate) fn spawn_waiting(
     role: Role,
     gen: u32,
     tx: SyncSender<MixerMsg>,
+    bluetooth_ok: bool,
 ) -> Result<SourceHandle> {
-    start_thread(platform, spec, None, role, gen, tx)
+    start_thread(platform, spec, None, role, gen, tx, bluetooth_ok)
 }
 
 fn start_thread(
@@ -119,6 +126,7 @@ fn start_thread(
     role: Role,
     gen: u32,
     tx: SyncSender<MixerMsg>,
+    bluetooth_ok: bool,
 ) -> Result<SourceHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
@@ -141,6 +149,7 @@ fn start_thread(
             exclusive_reported: false,
             audio_side: false,
             stand_in: false,
+            bluetooth_ok,
             return_wait: RETURN_FIRST_TRY,
             pending: None,
             trial: None,
@@ -220,6 +229,9 @@ struct Worker {
     audio_side: bool,
     /// The running stream is the default device standing in for the requested one (D59).
     stand_in: bool,
+    /// A Bluetooth microphone may be recorded without a new warning: the recording started on one (the person saw the
+    /// hands-free warning), or the mixer was told once already (D66). Until then a Bluetooth default never stands in.
+    bluetooth_ok: bool,
     /// Audio or wall time to the next try of the requested device while a stand-in runs.
     return_wait: Duration,
     /// First block of the requested device after a return, forwarded before anything else is read.
@@ -345,6 +357,9 @@ impl Worker {
                         if !self.send(MixerMsg::Reopened { role: self.role, gen: self.gen, at_ns }) {
                             return Exit::Stop;
                         }
+                        if !self.note_bluetooth(source.spec(), at_ns) {
+                            return Exit::Stop;
+                        }
                     }
                     audio_since_poll += block.duration();
                     last_data = Instant::now();
@@ -465,6 +480,9 @@ impl Worker {
     fn reopen(&mut self) -> Reopen {
         let mut last_error = String::from("device unavailable");
         for (round, candidate) in candidates(&self.spec).iter().enumerate() {
+            if round > 0 && self.bluetooth_stand_in_refused() {
+                continue;
+            }
             let delays: &[u64] = if round == 0 { &REOPEN_BACKOFF_MS } else { &REOPEN_BACKOFF_MS[..1] };
             for &delay in delays {
                 if !self.wait(Duration::from_millis(delay)) {
@@ -517,6 +535,9 @@ impl Worker {
                 return Reopen::Stopped;
             }
             for (index, candidate) in list.iter().enumerate() {
+                if index > 0 && self.bluetooth_stand_in_refused() {
+                    continue;
+                }
                 match self.open(candidate) {
                     Ok(source) => {
                         tracing::info!(role = ?self.role, stand_in = index > 0, "capture device is available again");
@@ -532,6 +553,40 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// The default microphone would stand in for the requested one, but it is a Bluetooth headset and no Bluetooth
+    /// microphone was accepted in this recording: opening it would switch the headset to hands-free mode in the middle
+    /// of the call (docs/03: a Bluetooth headset microphone is never picked automatically; D66). The requested
+    /// microphone keeps being retried and the channel stays marked lost meanwhile.
+    fn bluetooth_stand_in_refused(&self) -> bool {
+        if !matches!(self.role, Role::Mic) || self.bluetooth_ok {
+            return false;
+        }
+        let refused = self.platform.list_microphones().is_ok_and(|list| list.iter().any(|m| m.is_default && m.is_bluetooth));
+        if refused {
+            tracing::debug!("the default microphone is a Bluetooth headset; it does not stand in for the requested one");
+        }
+        refused
+    }
+
+    /// The microphone stream that just delivered its first block records a Bluetooth headset although no Bluetooth
+    /// microphone was accepted in this recording (it follows the system default and Windows moved that to a headset):
+    /// tell the mixer once, so the person sees the hands-free warning (D66). `false` when the mixer is gone.
+    fn note_bluetooth(&mut self, spec: &SourceSpec, at_ns: u64) -> bool {
+        if !matches!(self.role, Role::Mic) || self.bluetooth_ok {
+            return true;
+        }
+        let SourceSpec::Microphone { device_id, .. } = spec else { return true };
+        let bluetooth = self
+            .platform
+            .list_microphones()
+            .is_ok_and(|list| list.iter().any(|m| m.is_bluetooth && device_id.as_deref().map_or(m.is_default, |id| m.device_id == id)));
+        if !bluetooth {
+            return true;
+        }
+        self.bluetooth_ok = true;
+        self.send(MixerMsg::BluetoothMic { gen: self.gen, at_ns })
     }
 
     /// The stream just opened is the default device standing in for the requested one (`true`), or the requested

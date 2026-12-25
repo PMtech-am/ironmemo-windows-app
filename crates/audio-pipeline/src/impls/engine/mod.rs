@@ -75,6 +75,10 @@ pub(crate) enum MixerMsg {
     Retrying { role: Role, gen: u32, reason: String, at_ns: u64, warn: bool },
     /// The source has delivered nothing for a while although it is being read (silent device).
     Idle { role: Role, gen: u32 },
+    /// The microphone of generation `gen` now records a Bluetooth headset although no Bluetooth microphone was
+    /// accepted in this recording (it follows the system default, which Windows moved to a headset): raise
+    /// `bluetoothMic` (D66).
+    BluetoothMic { gen: u32, at_ns: u64 },
     /// The source thread stopped on request.
     Ended { role: Role, gen: u32 },
     /// An API command stamped with the platform clock.
@@ -448,11 +452,12 @@ impl Engine {
         let (tx, rx) = mpsc::sync_channel::<MixerMsg>(MIXER_QUEUE);
         let mut spawned: Vec<source::SourceHandle> = Vec::new();
         let threads = (|| -> Result<JoinHandle<()>> {
-            spawned.push(source::spawn(Arc::clone(&self.platform), remote, Role::Remote, 0, tx.clone())?);
+            spawned.push(source::spawn(Arc::clone(&self.platform), remote, Role::Remote, 0, tx.clone(), false)?);
+            // A Bluetooth microphone may stand in later only if the recording starts on one (D66).
             if let Some(m) = mic {
-                spawned.push(source::spawn(Arc::clone(&self.platform), m, Role::Mic, 0, tx.clone())?);
+                spawned.push(source::spawn(Arc::clone(&self.platform), m, Role::Mic, 0, tx.clone(), mic_bluetooth)?);
             } else if mic_lost {
-                spawned.push(source::spawn_waiting(Arc::clone(&self.platform), mic_spec.clone(), Role::Mic, 0, tx.clone())?);
+                spawned.push(source::spawn_waiting(Arc::clone(&self.platform), mic_spec.clone(), Role::Mic, 0, tx.clone(), mic_bluetooth)?);
             }
             let enc = encoder::spawn(encoder::EncoderSetup {
                 outbox: Arc::clone(&self.outbox),
@@ -566,7 +571,7 @@ impl Recorder for Engine {
         let rate = new.format().sample_rate;
         new.start()?;
         let gen = session.remote_gen + 1;
-        let handle = source::spawn(Arc::clone(&platform), new, Role::Remote, gen, session.tx.clone())?;
+        let handle = source::spawn(Arc::clone(&platform), new, Role::Remote, gen, session.tx.clone(), false)?;
         let at_ns = platform.now_ns();
         let cmd = Command::SwitchRemote { gen, label: source.label().to_string(), rate, handle };
         session.send(MixerMsg::Command { at_ns, cmd })?;

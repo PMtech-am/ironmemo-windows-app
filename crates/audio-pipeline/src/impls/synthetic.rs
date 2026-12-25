@@ -344,6 +344,8 @@ struct Inner {
     created: Instant,
     scripts: HashMap<SourceKind, SourceScript>,
     microphones: Vec<MicrophoneInfo>,
+    /// The listed default microphone is a Bluetooth headset from this virtual time on.
+    mic_bluetooth_from: Option<Duration>,
     apps: Vec<AppSource>,
     disk: Vec<(Duration, u64)>,
     state: Mutex<ClockState>,
@@ -375,6 +377,7 @@ pub struct SyntheticPlatformBuilder {
     gated: bool,
     scripts: HashMap<SourceKind, SourceScript>,
     disk: Vec<(Duration, u64)>,
+    mic_bluetooth_from: Option<Duration>,
 }
 
 impl SyntheticPlatformBuilder {
@@ -412,6 +415,13 @@ impl SyntheticPlatformBuilder {
     /// System output script.
     pub fn system_output(mut self, script: SourceScript) -> Self {
         self.scripts.insert(SourceKind::SystemOutput, script);
+        self
+    }
+
+    /// From virtual time `from` on, the listed default microphone is a Bluetooth headset in hands-free mode (Windows
+    /// made a headset that connected the default device; `Duration::ZERO`: from the start).
+    pub fn default_microphone_bluetooth_from(mut self, from: Duration) -> Self {
+        self.mic_bluetooth_from = Some(from);
         self
     }
 
@@ -462,6 +472,7 @@ impl SyntheticPlatformBuilder {
                 created: Instant::now(),
                 scripts: self.scripts,
                 microphones,
+                mic_bluetooth_from: self.mic_bluetooth_from,
                 apps,
                 disk: self.disk,
                 state: Mutex::new(state),
@@ -487,7 +498,13 @@ pub struct SyntheticPlatform {
 impl SyntheticPlatform {
     /// Start building (unpaced, ungated, no sources).
     pub fn builder() -> SyntheticPlatformBuilder {
-        SyntheticPlatformBuilder { pacing: Pacing::Unpaced, gated: false, scripts: HashMap::new(), disk: Vec::new() }
+        SyntheticPlatformBuilder {
+            pacing: Pacing::Unpaced,
+            gated: false,
+            scripts: HashMap::new(),
+            disk: Vec::new(),
+            mic_bluetooth_from: None,
+        }
     }
 
     /// Spec of the scripted application.
@@ -581,7 +598,19 @@ impl AudioPlatform for SyntheticPlatform {
     }
 
     fn list_microphones(&self) -> Result<Vec<MicrophoneInfo>> {
-        Ok(self.inner.microphones.clone())
+        let mut list = self.inner.microphones.clone();
+        if let Some(from) = self.inner.mic_bluetooth_from {
+            let now = self.inner.now_virtual(&self.inner.lock());
+            if now >= ns(from) {
+                for m in list.iter_mut().filter(|m| m.is_default) {
+                    m.name = "Synthetic Bluetooth Headset".to_string();
+                    m.is_builtin = false;
+                    m.is_bluetooth = true;
+                    m.is_hands_free = true;
+                }
+            }
+        }
+        Ok(list)
     }
 
     fn open(&self, spec: &SourceSpec) -> Result<Box<dyn CaptureSource>> {

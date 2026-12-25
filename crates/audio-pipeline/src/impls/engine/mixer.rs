@@ -745,6 +745,16 @@ impl Mixer {
                     track.idle = true;
                 }
             }
+            MixerMsg::BluetoothMic { gen, at_ns } => {
+                if self.is_current(Role::Mic, gen) {
+                    let at = samples_to_ms(self.recorded_at_ns(at_ns));
+                    self.reporter.raise(
+                        WarningCode::BluetoothMic,
+                        "The microphone now records a Bluetooth headset (narrowband audio): Windows made it the default microphone.",
+                        at,
+                    );
+                }
+            }
             MixerMsg::Reopened { role, gen, at_ns } => {
                 let mut was_lost = false;
                 if let Some(track) = self.track_mut(role, gen) {
