@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // Gate oracle (leaf-1.2.2:G2 and coding leaves): an OS-agnostic crate has no Windows/WASAPI/OS-audio crates or types.
 // Usage: node scripts/gates/check-os-agnostic.mjs <crate-dir>
-// Positive control: node scripts/gates/check-os-agnostic.mjs scripts/gates/fixtures/os-agnostic-leak must FAIL.
+// Positive controls (must FAIL): scripts/gates/fixtures/os-agnostic-leak (the windows crate) and
+// scripts/gates/fixtures/os-agnostic-std-ungated (std::os::windows without a cfg(windows) gate in the file).
+// Negative control (must PASS): scripts/gates/fixtures/os-agnostic-std-gated (std::os::windows behind cfg(windows)).
+// std::os::windows is part of the standard library, not an OS crate: it is allowed in a file that gates it with
+// cfg(windows) or cfg(target_os = "windows") (2026-12-26, the upload copy's share mode).
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, extname } from 'node:path';
 
@@ -21,7 +25,7 @@ for (const c of FORBIDDEN_CRATES) {
   if (inline.test(toml) || table.test(toml)) problems.push(`Cargo.toml depends on OS audio/system crate: ${c}`);
 }
 
-const CODE_PATTERNS = [/\bwindows(_sys|_core)?::/, /\bwinapi::/, /\bwasapi::/, /\bcpal::/, /\bHRESULT\b/, /\bIAudio[A-Z]\w*/, /\bIMMDevice\w*/, /\bCoInitialize\w*/, /\bAudioObjectID\b/];
+const CODE_PATTERNS = [/(?<!\bos::)\bwindows(_sys|_core)?::/, /\bwinapi::/, /\bwasapi::/, /\bcpal::/, /\bHRESULT\b/, /\bIAudio[A-Z]\w*/, /\bIMMDevice\w*/, /\bCoInitialize\w*/, /\bAudioObjectID\b/];
 const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 let files = 0;
 (function walk(d) {
@@ -35,6 +39,9 @@ let files = 0;
       for (const re of CODE_PATTERNS) {
         const m = code.match(re);
         if (m) problems.push(`${p}: forbidden OS API token "${m[0]}"`);
+      }
+      if (/\bstd::os::windows\b/.test(code) && !/cfg\(\s*(windows|target_os\s*=\s*"windows")\s*\)/.test(code)) {
+        problems.push(`${p}: std::os::windows without a cfg(windows) gate in the file`);
       }
     }
   }

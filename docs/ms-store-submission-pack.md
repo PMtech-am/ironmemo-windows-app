@@ -24,7 +24,7 @@ advantage; OV and Azure Artifact Signing are the options (docs/04 §14).
 `runFullTrust`. Если подпись уже есть (Artifact Signing или OV) — канал A проще проходит проверку и оставляет
 наш апдейтер. Можно держать оба листинга не одновременно: начать с одного, второй — запасной.
 
-## 2. Publisher identity (fork F4 — open question for the founder)
+## 2. Publisher identity (fork F4 — answered by the founder on 2026-12-26: Oxford Construction LLC)
 
 - Default under autopilot: **Oxford Construction LLC** — the party of the current Terms of Service. The same
   legal name must appear everywhere: Partner Center account (company), Authenticode certificate subject
@@ -33,9 +33,9 @@ advantage; OV and Azure Artifact Signing are the options (docs/04 §14).
 - The publisher must differ from the product name (Tauri and Store rule), so "IronMemo" alone is not allowed.
 - Changing the publisher after release is expensive: for MSIX the package family name changes (users get a new
   app, not an update); for EXE/MSI a new certificate subject restarts SmartScreen reputation.
-- **RU:** вопрос 1 в `QUESTIONS.md`: Oxford Construction LLC против ALCHEMAX LLC против нового юрлица после
-  2027-01-01. Слово «Construction» в имени издателя смущает B2B-ИТ (docs/01). Решить до создания аккаунта
-  Partner Center и до покупки подписи — потом поменять дорого.
+- **RU:** вопрос 1 в `QUESTIONS.md` решён 26.12.2026 (ответ «а»): издатель — Oxford Construction LLC. Это имя
+  идёт в аккаунт Partner Center, в сертификат подписи, в `bundle.publisher` и в `PublisherDisplayName`. Слово
+  «Construction» по-прежнему может смутить B2B-ИТ (docs/01); сменить издателя после выпуска дорого.
 
 ## 3. Policy 10.2.9 checklist (channel A, EXE/MSI listing)
 
@@ -102,8 +102,12 @@ Name="runFullTrust"/>` comes before `<DeviceCapability Name="microphone"/>` (sch
 - Digital purchases inside the app: no; credits are bought on the website. Check Store policy 10.8 at
   submission time if a "Top up credits" link opens the website from the app.
 - Expected result: the lowest age band (3+/Everyone). The final rating comes from the questionnaire.
-- **RU:** рынки Store должны совпадать с Terms («offered and supported for use in the United States»), а 52 %
-  регистраций — СНГ: либо листинг только для США, либо сначала меняются Terms (вопрос 3 в `QUESTIONS.md`).
+- **RU (ответ основателя 3Б, 26.12.2026):** открыть и другие страны. Сейчас Terms говорят «offered and supported
+  for use in the United States», а 52 % регистраций — СНГ, поэтому порядок такой: (1) юрист меняет Terms
+  (страны, применимое право, обработка данных и передача за границу, возрастные ограничения стран); (2) Privacy
+  Policy и раздел 5 сверяются с новыми Terms; (3) только потом в Partner Center → Availability → Markets
+  выбираются рынки. Пока Terms не изменены, листинг остаётся только для США. Санкционные ограничения на
+  отдельные страны проверяет тот же юрист; Store сам скрывает недоступные рынки.
 
 ## 7. Listing text (English)
 
@@ -140,7 +144,8 @@ Name="runFullTrust"/>` comes before `<DeviceCapability Name="microphone"/>` (sch
 
 ## 8. What the founder does by hand
 
-1. Decide the publisher legal entity (section 2, open question 1) and the Store markets (section 6).
+1. Publisher legal entity: decided, Oxford Construction LLC (section 2, answer 1). Markets: other countries
+   too (answer 3 Б), but only after counsel has updated the Terms; until then the US only (section 6).
 2. Create a company developer account in Partner Center under that entity; pass the identity and company
    verification (it can take days); check the current registration fee on the sign-up page.
 3. Reserve the app name "IronMemo Recorder" (Apps and games → New product → MSIX or PWA app, or EXE/MSI app).
