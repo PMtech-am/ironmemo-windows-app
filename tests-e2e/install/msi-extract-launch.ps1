@@ -13,7 +13,10 @@
   3. the payload contains exactly one ironmemo-recorder.exe whose file version matches ProductVersion;
   4. that exe starts with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER pointed into the test folder, inside its
      own Job Object, stays alive for -AliveSeconds (default 10, TEST.md section 6) and is stopped by its handle;
-     its descendants leave with the job (only processes this test started are ever terminated).
+     its descendants leave with the job (only processes this test started are ever terminated). It starts in the
+     explicit test mode: IRONMEMO_TEST_MODE=1 and the marker file <WorkDir>\data\.ironmemo-test-data, created before
+     the start. A release build takes IRONMEMO_DATA_DIR only with both (founder answer 35 A); without them the
+     extracted app would use the real profile. The three variables are restored right after the start.
   The work folder carries a marker file; an existing folder without the marker is never deleted. With -Keep the
   folder stays for inspection. Prints MSI EXTRACT LAUNCH OK ... and exits 0 only when every step passed; otherwise
   MSI EXTRACT LAUNCH FAILED with the reasons and exits 1.
@@ -41,9 +44,13 @@ Add-Type -Path (Join-Path $PSScriptRoot 'InstallTestNative.cs')
 
 $ExeName = 'ironmemo-recorder.exe'
 $Marker = '.ironmemo-msi-extract'
+# The data folder's marker: a release build takes IRONMEMO_DATA_DIR only with it and IRONMEMO_TEST_MODE=1.
+$TestDataMarker = '.ironmemo-test-data'
 $failures = New-Object System.Collections.Generic.List[string]
 $proc = $null
 $summary = ''
+# Values of the variables the launch sets, as they were before it (restored right after the start).
+$savedEnv = @{}
 $workFull = [System.IO.Path]::GetFullPath($WorkDir)
 # Tauri creates the app's default data folder %LOCALAPPDATA%\<identifier> at every start even when IRONMEMO_DATA_DIR
 # and WEBVIEW2_USER_DATA_FOLDER point elsewhere; it stays empty. Removed afterwards only if it was absent before and
@@ -93,6 +100,7 @@ try {
     $dataDir = Join-Path $workFull 'data'
     $log = Join-Path $workFull 'admin-install.log'
     New-Item -ItemType Directory -Force -Path $image, $dataDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $dataDir $TestDataMarker) -Value 'IronMemo test data folder (tests-e2e/install/msi-extract-launch.ps1): a release build uses it only with IRONMEMO_TEST_MODE=1' -Encoding ASCII
 
     # 3. Administrative image.
     $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
@@ -132,12 +140,19 @@ try {
     $signature = Get-AuthenticodeSignature -LiteralPath $exe
     Write-Step "signature   : $($signature.Status) (local builds are unsigned; CI signs when its certificate secrets are set)"
 
-    # 5. Launch from the image, data kept inside the work folder.
-    $env:IRONMEMO_DATA_DIR = $dataDir
-    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $dataDir 'webview2'
-    $proc = [IronMemoInstallTests.JobProcess]::Start($exe, '', (Split-Path -Parent $exe))
+    # 5. Launch from the image, data kept inside the work folder, in the explicit test mode (IRONMEMO_TEST_MODE=1 and
+    #    the marker written in step 2): otherwise the release build ignores IRONMEMO_DATA_DIR (founder answer 35 A).
+    $testMarker = Join-Path $dataDir $TestDataMarker
+    if (-not (Test-Path -LiteralPath $testMarker -PathType Leaf)) { throw "$testMarker is not a file: the extracted release build would ignore IRONMEMO_DATA_DIR and use the real profile" }
+    $appEnv = [ordered]@{ IRONMEMO_DATA_DIR = $dataDir; WEBVIEW2_USER_DATA_FOLDER = (Join-Path $dataDir 'webview2'); IRONMEMO_TEST_MODE = '1' }
+    foreach ($name in $appEnv.Keys) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process'); [Environment]::SetEnvironmentVariable($name, $appEnv[$name], 'Process') }
+    try {
+        $proc = [IronMemoInstallTests.JobProcess]::Start($exe, '', (Split-Path -Parent $exe))
+    } finally {
+        foreach ($name in $appEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }
+    }
     $appPid = $proc.Id
-    Write-Step "launched    : pid $appPid"
+    Write-Step "launched    : pid $appPid with IRONMEMO_DATA_DIR=$dataDir in the test mode (IRONMEMO_TEST_MODE=1, $testMarker)"
     if ($proc.WaitForExit($AliveSeconds * 1000)) {
         throw "the extracted app exited within $AliveSeconds s (exit code $($proc.ExitCode))"
     }
@@ -163,8 +178,8 @@ try {
         } catch { $failures.Add("stopping the app: $($_.Exception.Message)") }
         $proc.Dispose()
     }
-    Remove-Item Env:\IRONMEMO_DATA_DIR -ErrorAction SilentlyContinue
-    Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+    # The launch restores the variables right after the start; again here in case it failed half-way.
+    foreach ($name in @($savedEnv.Keys)) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }
     if (-not $defaultDataDirExisted -and (Test-Path -LiteralPath $defaultDataDir)) {
         $files = @(Get-ChildItem -LiteralPath $defaultDataDir -Recurse -Force -File -ErrorAction SilentlyContinue).Count
         if ($files -eq 0) {

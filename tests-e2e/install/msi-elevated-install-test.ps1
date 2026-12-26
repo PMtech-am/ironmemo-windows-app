@@ -13,6 +13,10 @@
      product's InstallLocation (fallback %ProgramFiles%\<ProductName>); file version must match ProductVersion.
   4. Launches that exe with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER inside -WorkDir, in its own Job Object;
      it must stay alive for -AliveSeconds (default 10, TEST.md section 6); stops it by its handle (then its job).
+     The launch is in the explicit test mode: IRONMEMO_TEST_MODE=1 and the marker file
+     <WorkDir>\data\.ironmemo-test-data, created before the start. A release build takes IRONMEMO_DATA_DIR only with
+     both (founder answer 35 A); without them the installed app would use the real profile of the account running
+     the test. The three variables are restored right after the start.
   5. msiexec /x <ProductCode> /quiet /norestart /l*v <log>; exit code 0/3010; the product must no longer be
      registered and the exe must be gone. The uninstall also runs when a check after the install failed.
   Prints MSI ELEVATED INSTALL OK ... and exits 0 only when every step passed; otherwise MSI ELEVATED INSTALL
@@ -54,6 +58,8 @@ $installed = $false
 $productCode = $null
 $exe = $null
 $summary = ''
+# Values of the variables the launch sets, as they were before it (restored right after the start).
+$savedEnv = @{}
 
 function Invoke-Msiexec([string]$Arguments, [string]$Label) {
     $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
@@ -117,12 +123,24 @@ try {
     Write-Step "installed   : $exe (file version $fileVersion)"
     if (-not $version.StartsWith($fileVersion)) { $failures.Add("installed exe version $fileVersion does not match ProductVersion $version") }
 
-    # 2. Launch the installed app with its data inside the work folder.
+    # 2. Launch the installed app with its data inside the work folder, in the explicit test mode: the release build
+    #    takes IRONMEMO_DATA_DIR only with IRONMEMO_TEST_MODE=1 and the marker file .ironmemo-test-data already in that
+    #    folder (founder answer 35 A).
     $dataDir = Join-Path $WorkDir 'data'
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-    $env:IRONMEMO_DATA_DIR = $dataDir
-    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $dataDir 'webview2'
-    $app = [IronMemoInstallTests.JobProcess]::Start($exe, '', $location)
+    $testMarker = Join-Path $dataDir '.ironmemo-test-data'
+    if (-not (Test-Path -LiteralPath $testMarker)) {
+        Set-Content -LiteralPath $testMarker -Value 'IronMemo test data folder (tests-e2e/install/msi-elevated-install-test.ps1): a release build uses it only with IRONMEMO_TEST_MODE=1' -Encoding ASCII
+    }
+    if (-not (Test-Path -LiteralPath $testMarker -PathType Leaf)) { throw "$testMarker is not a file: the installed release build would ignore IRONMEMO_DATA_DIR and use the real profile" }
+    $appEnv = [ordered]@{ IRONMEMO_DATA_DIR = $dataDir; WEBVIEW2_USER_DATA_FOLDER = (Join-Path $dataDir 'webview2'); IRONMEMO_TEST_MODE = '1' }
+    foreach ($name in $appEnv.Keys) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process'); [Environment]::SetEnvironmentVariable($name, $appEnv[$name], 'Process') }
+    try {
+        $app = [IronMemoInstallTests.JobProcess]::Start($exe, '', $location)
+    } finally {
+        foreach ($name in $appEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }
+    }
+    Write-Step "launched    : pid $($app.Id) with IRONMEMO_DATA_DIR=$dataDir in the test mode (IRONMEMO_TEST_MODE=1, $testMarker)"
     try {
         if ($app.WaitForExit($AliveSeconds * 1000)) { throw "the installed app exited within $AliveSeconds s (exit code $($app.ExitCode))" }
         $processes = $app.ActiveProcesses
@@ -133,13 +151,13 @@ try {
     } finally {
         if (-not $app.HasExited) { $app.Kill() }
         $app.Dispose()
-        Remove-Item Env:\IRONMEMO_DATA_DIR -ErrorAction SilentlyContinue
-        Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
     }
     $summary = "version=$version installdir=$location alive=${AliveSeconds}s processes=$processes"
 } catch {
     $failures.Add((Format-Failure $_))
 } finally {
+    # The launch restores the variables right after the start; again here in case it failed half-way.
+    foreach ($name in @($savedEnv.Keys)) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }
     # 3. Silent uninstall of what this run installed.
     if ($installed) {
         try {

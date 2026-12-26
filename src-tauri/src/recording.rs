@@ -5,6 +5,7 @@
 //! engine. Changed engine settings (folder, segment length, duration cap) apply at the next start by
 //! rebuilding the idle recorder.
 
+use std::path::Path;
 use std::sync::TryLockError;
 
 use audio_pipeline::ipc::{
@@ -122,7 +123,7 @@ pub const QUITTING: &str = "IronMemo Recorder is quitting; a new recording canno
 /// with the status pushed last (the engine emits every change). The upload warnings the shell keeps are added, so a
 /// window that opens after the uploader raised them still shows them (D91). Idle when the engine is not linked.
 pub fn status(state: &AppState) -> RecorderStatus {
-    let idle = || idle_status(state.settings.get().max_duration_minutes);
+    let idle = || idle_status(state.settings.snapshot().max_duration_minutes);
     let status = match state.services() {
         Ok(services) => match services.recorder.try_lock() {
             Ok(recorder) => recorder.status(),
@@ -140,11 +141,13 @@ pub fn status(state: &AppState) -> RecorderStatus {
 pub fn settled_status(state: &AppState) -> RecorderStatus {
     match state.services() {
         Ok(services) => lock(&services.recorder).status(),
-        Err(_) => idle_status(state.settings.get().max_duration_minutes),
+        Err(_) => idle_status(state.settings.snapshot().max_duration_minutes),
     }
 }
 
-/// Start a recording.
+/// Start a recording. The microphone role is the saved one, whatever the request says (revision 2, question 20), and
+/// a missing recordings folder is created owner-only ([`crate::folder_acl::create_private_dir_all`], question 33)
+/// before the engine writes into it.
 pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, IpcError> {
     check_consent(request)?;
     let services = state.services()?;
@@ -154,7 +157,7 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
         None | Some("") => local_default_title(&request.source),
         Some(title) => Some(clean_title(title)?),
     };
-    let settings = state.settings.get();
+    let settings = state.settings.snapshot();
     // Revision 2, question 20: without a microphone id the engine opens the Windows default the person chose.
     request.microphone_role = settings.default_microphone_role;
     let mut recorder = lock(&services.recorder);
@@ -174,7 +177,8 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
             *built_with = desired;
         }
     }
-    std::fs::create_dir_all(&settings.recordings_dir).map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
+    crate::folder_acl::create_private_dir_all(Path::new(&settings.recordings_dir))
+        .map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
     let generation = state.tokens.generation();
     let info = recorder.start(&request)?;
     let status = recorder.status();
@@ -254,7 +258,7 @@ pub fn stop(state: &AppState) -> Result<RecordingInfo, IpcError> {
 /// ask without queueing twice. A recording during which someone signed in or out is not queued (D75): it stays
 /// `savedLocal` until the person presses Upload, like the uploads a sign-in parks (D47). Returns the queued recording.
 pub fn queue_auto_upload(state: &AppState, id: &str) -> Option<RecordingInfo> {
-    let settings = state.settings.get();
+    let settings = state.settings.snapshot();
     if !settings.auto_upload_after_stop || settings.local_mode || !state.tokens.is_signed_in() {
         return None;
     }
@@ -287,8 +291,43 @@ mod tests {
     use super::*;
     use crate::auth::http::TokenGrant;
     use crate::test_support::{start_request, Harness};
-    use audio_pipeline::ipc::{Warning, WarningCode};
+    use audio_pipeline::ipc::{MicrophoneRole, Warning, WarningCode};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn start_uses_the_saved_microphone_role() {
+        // Revision 2, question 20: the window may send either role; the engine gets the saved one.
+        let harness = Harness::with_engine();
+        for saved in [MicrophoneRole::Console, MicrophoneRole::Communications] {
+            harness.state.settings.update(|s| s.default_microphone_role = saved).unwrap();
+            for sent in [MicrophoneRole::Console, MicrophoneRole::Communications] {
+                let mut request = start_request();
+                request.microphone_role = sent;
+                start(&harness.state, &request).unwrap();
+                let seen = harness.last_start_request().expect("the engine was asked to start");
+                assert_eq!(seen.microphone_role, saved, "saved {saved:?}, sent {sent:?}");
+                // The rest reaches the engine as sent (only the empty title gets its default).
+                assert_eq!(
+                    (seen.source, seen.microphone_id, seen.record_microphone, seen.consent_confirmed, seen.notice_copied),
+                    (request.source, request.microphone_id, request.record_microphone, request.consent_confirmed, request.notice_copied)
+                );
+                stop(&harness.state).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_creates_the_missing_recordings_folder_owner_only() {
+        let harness = Harness::with_engine();
+        let folder = std::path::PathBuf::from(harness.state.settings.snapshot().recordings_dir);
+        assert!(!folder.exists());
+        start(&harness.state, &start_request()).unwrap();
+        let (control, dacl) = crate::folder_acl::security_of(&folder).unwrap();
+        assert_ne!(control & crate::folder_acl::SE_DACL_PROTECTED, 0, "nothing is inherited from the parent");
+        assert_eq!(dacl.map(|entries| entries.len()), Some(3), "the user, SYSTEM and Administrators");
+        assert!(!harness.state.settings.get().recordings_dir_shared);
+    }
 
     #[test]
     fn a_start_after_quit_began_is_refused() {

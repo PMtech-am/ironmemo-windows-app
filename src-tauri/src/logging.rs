@@ -3,14 +3,20 @@
 //! PROTOCOL.md section 1: the `Authorization` header, access and refresh values, the OAuth `code` and `state`,
 //! the PKCE verifier and URLs with a query string never reach a file. The shell does not log such values in
 //! the first place; [`RedactingWriter`] is the second line of defence for anything a dependency might print.
-//! Filter: env `IRONMEMO_LOG` (tracing `EnvFilter` syntax); default: `info` for our crates, `warn` for the rest.
+//! Filter: env `IRONMEMO_LOG` (tracing `EnvFilter` syntax); default: `info` for our crates, `warn` for the rest. A
+//! release build takes `IRONMEMO_LOG` only in the explicit test mode of `paths.rs` (founder answer 35 A:
+//! `IRONMEMO_TEST_MODE=1` and the marker file in the folder `IRONMEMO_DATA_DIR` names); otherwise it keeps the default
+//! and logs one warning ([`log_filter_source`]). The log folder is created owner-only (`folder_acl.rs`).
 
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
+
+use crate::paths::{TestModeRefusal, DATA_DIR_ENV, RELEASE_BUILD};
 
 /// Log file name prefix (`ironmemo-recorder.YYYY-MM-DD.log`).
 pub const LOG_FILE_PREFIX: &str = "ironmemo-recorder";
@@ -40,11 +46,41 @@ const SENSITIVE_KEYS: &[&str] = &[
     "token",
 ];
 
-/// Install the global subscriber writing to a daily file in `logs_dir`. Returns the guard that flushes the
-/// background writer on drop, or `None` when the folder or the subscriber cannot be set up (the app then runs
-/// without a log file rather than failing to start).
+/// Where the log filter comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilterSource {
+    /// [`DEFAULT_LOG_FILTER`].
+    Default,
+    /// `IRONMEMO_LOG` (a value tracing cannot parse still falls back to the default).
+    Env,
+    /// `IRONMEMO_LOG` is set, but a release build outside the test mode ignores it: the default, and one warning.
+    Ignored(TestModeRefusal),
+}
+
+/// Decide the log filter (pure): `release` says whether this is a release build, `log_filter` is the value of
+/// `IRONMEMO_LOG` and `test_mode` the outcome of `paths::test_mode` for this run. A debug build takes the variable as
+/// before; a release build only in the test mode (an empty value counts as unset there).
+pub fn log_filter_source(release: bool, log_filter: Option<&OsStr>, test_mode: Result<(), TestModeRefusal>) -> LogFilterSource {
+    let Some(value) = log_filter else {
+        return LogFilterSource::Default;
+    };
+    if !release {
+        return LogFilterSource::Env;
+    }
+    match test_mode {
+        Ok(()) => LogFilterSource::Env,
+        Err(_) if value.is_empty() => LogFilterSource::Default,
+        Err(refusal) => LogFilterSource::Ignored(refusal),
+    }
+}
+
+/// Install the global subscriber writing to a daily file in `logs_dir` (created owner-only when missing). Returns the
+/// guard that flushes the background writer on drop, or `None` when the folder or the subscriber cannot be set up
+/// (the app then runs without a log file rather than failing to start). The first lines it logs are the warnings
+/// about environment overrides a release build ignored: `IRONMEMO_DATA_DIR` (decided before logging could run,
+/// `paths::take_ignored_data_dir`) and `IRONMEMO_LOG`.
 pub fn init(logs_dir: &Path) -> Option<WorkerGuard> {
-    std::fs::create_dir_all(logs_dir).ok()?;
+    crate::folder_acl::create_private_dir_all(logs_dir).ok()?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix(LOG_FILE_PREFIX)
@@ -53,9 +89,27 @@ pub fn init(logs_dir: &Path) -> Option<WorkerGuard> {
         .build(logs_dir)
         .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(RedactingWriter::new(appender));
-    let filter = EnvFilter::try_from_env(LOG_FILTER_ENV).unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let source = log_filter_source(RELEASE_BUILD, std::env::var_os(LOG_FILTER_ENV).as_deref(), crate::paths::test_mode_of_this_run());
+    let filter = match source {
+        LogFilterSource::Env => EnvFilter::try_from_env(LOG_FILTER_ENV).unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER)),
+        LogFilterSource::Default | LogFilterSource::Ignored(_) => EnvFilter::new(DEFAULT_LOG_FILTER),
+    };
     let subscriber = tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer).with_ansi(false).with_target(true).finish();
     tracing::subscriber::set_global_default(subscriber).ok()?;
+    if let Some(refusal) = crate::paths::take_ignored_data_dir() {
+        tracing::warn!(
+            variable = DATA_DIR_ENV,
+            reason = refusal.reason(),
+            "environment override ignored: a release build takes it only in the test mode"
+        );
+    }
+    if let LogFilterSource::Ignored(refusal) = source {
+        tracing::warn!(
+            variable = LOG_FILTER_ENV,
+            reason = refusal.reason(),
+            "environment override ignored: a release build takes it only in the test mode"
+        );
+    }
     Some(guard)
 }
 
@@ -319,6 +373,28 @@ mod tests {
         assert_eq!(redact(line), line);
         assert_eq!(redact("Ünïcödé state of mind"), "Ünïcödé state of mind");
         assert_eq!(redact(""), "");
+    }
+
+    #[test]
+    fn release_ignores_the_log_filter_without_the_test_mode() {
+        let filter = Some(OsStr::new("trace"));
+        let outside = Err(TestModeRefusal::NotRequested);
+        // Debug builds: as before.
+        assert_eq!(log_filter_source(false, filter, outside), LogFilterSource::Env);
+        assert_eq!(
+            log_filter_source(false, Some(OsStr::new("")), outside),
+            LogFilterSource::Env,
+            "an empty value goes to tracing as before"
+        );
+        assert_eq!(log_filter_source(false, None, Ok(())), LogFilterSource::Default);
+        // Release builds: the variable only in the test mode; set outside it, ignored with the reason for the warning.
+        assert_eq!(log_filter_source(true, filter, Ok(())), LogFilterSource::Env);
+        for refusal in [TestModeRefusal::NotRequested, TestModeRefusal::NoDataDir, TestModeRefusal::NoMarker] {
+            assert_eq!(log_filter_source(true, filter, Err(refusal)), LogFilterSource::Ignored(refusal));
+        }
+        assert_eq!(log_filter_source(true, None, outside), LogFilterSource::Default, "nothing to ignore");
+        assert_eq!(log_filter_source(true, Some(OsStr::new("")), outside), LogFilterSource::Default, "an empty value is no override");
+        assert_eq!(log_filter_source(true, None, Ok(())), LogFilterSource::Default);
     }
 
     #[test]
