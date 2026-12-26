@@ -116,8 +116,40 @@ One exception was seen, and it is not the app's own traffic: on 2026-12-24, in 9
 Microsoft publishes for Exchange Online (Microsoft 365 endpoint list, ID 1) - right after the runtime loaded its
 Microsoft account components (OneAuth, Web Account Manager). None of the 12 runs after that did. IronMemo does not turn
 on single sign-on and does not send these requests; the switches above do not cover them. If your EDR reports
-`msedgewebview2.exe` (child of `ironmemo-recorder.exe`) -> 52.96.0.0/14:443, this is that runtime behaviour; whether it
-can be switched off is still open (QUESTIONS.md, question 29).
+`msedgewebview2.exe` (child of `ironmemo-recorder.exe`) -> 52.96.0.0/14:443, this is that runtime behaviour.
+
+### Tolerated WebView2 runtime traffic (decision of 2026-12-26)
+
+On 2026-12-26 IronMemo's founder answered question 29 of `QUESTIONS.md` with option A ("acceptable: list these
+addresses for the clients' IT departments"): this runtime traffic is accepted and listed here instead of being switched
+off. Besides the app's own destinations, the release network test (`tests-e2e/measure-network.ps1`) tolerates exactly
+this row:
+
+| Destination | Protocol and port | Allowed only for | Where the range comes from |
+|---|---|---|---|
+| 52.96.0.0/14 | TCP 443, outgoing | the WebView2 browser process: `msedgewebview2.exe` whose parent process is `ironmemo-recorder.exe` | Measured on 2026-12-24 (9 of 13 runs between 17:37 and 19:04): 8 distinct addresses were logged (52.96.122.82, 52.96.165.50, 52.96.165.146, 52.96.173.226, 52.96.184.2, 52.96.186.162, 52.96.189.18, 52.97.109.146), and each of the 6 runs that recorded the owning process names the WebView2 browser process. The range is the block Microsoft publishes for Exchange Online (Microsoft 365 endpoint list, worldwide instance, entry ID 1, read 2026-12-25); the logged addresses are a sample of it |
+
+The test still fails, on purpose, for:
+
+- the same addresses from `ironmemo-recorder.exe` itself or from any other `msedgewebview2.exe` process of the app
+  (the runtime's renderer, GPU and utility processes, children of the browser process): the recorder's own traffic
+  goes only to the destinations listed at the start of this section;
+- any other address from WebView2, including the rest of Microsoft's Exchange Online entry (for example 40.96.0.0/13
+  and its IPv6 blocks) and the neighbouring Exchange Online block 52.100.0.0/14, none of which was seen;
+- the two Microsoft addresses the runtime contacted before the switches above were added (`edge.microsoft.com` at
+  150.171.27.11, the component updater, and 52.123.247.81): seeing them again would mean the switches stopped working;
+- the tolerated block on another port (for example TCP 80), and any incoming connection.
+
+For IT and EDR teams:
+
+- Outbound rules per process: allow `msedgewebview2.exe` (child of `ironmemo-recorder.exe`) -> 52.96.0.0/14, TCP 443.
+  Proxies that filter by name can use the host names Microsoft lists for the same entry (`outlook.office.com`,
+  `outlook.office365.com`, `outlook.cloud.microsoft`); which name the runtime looked up was not recorded, so the
+  address range is the measured part. The test PC reached these servers over IPv4 only; whether the runtime uses the
+  IPv6 blocks of the same Microsoft entry on IPv6 networks was not measured.
+- Blocking this traffic instead is your call: IronMemo does not use these connections (its window shows only files
+  bundled in the app). How the runtime behaves when they are blocked has not been tested.
+- Do not extend the rule to `ironmemo-recorder.exe` or to other Microsoft 365 ranges: IronMemo needs neither.
 
 ## 5. Verify a download (SHA256 and signature)
 
@@ -149,7 +181,9 @@ Credential Manager entry, and the NSIS uninstaller copies itself to `%TEMP%` and
 3. The path of `ironmemo-recorder.exe` (section 2). The NSIS path is user-writable, so this is the weakest rule.
 
 Also allow microphone and audio capture for the app in any device-control or privacy module, and keep its
-`msedgewebview2.exe` children allowed.
+`msedgewebview2.exe` children allowed. Outbound network rules per process: the app's destinations are listed in
+section 4; its WebView2 browser process may also reach 52.96.0.0/14 on TCP 443 (section 4, "Tolerated WebView2
+runtime traffic").
 
 **Kaspersky:** Kaspersky products restrict what untrusted or restricted applications may access, which can include
 audio recording devices, and may quarantine new unsigned executables. If recordings come out silent or the app
