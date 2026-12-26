@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use audio_pipeline::impls::engine::Engine;
+use audio_pipeline::impls::engine::{Engine, Timing};
 use audio_pipeline::impls::export::{compaction_map, decode_recording};
 use audio_pipeline::impls::oggopus::{self, OpusHead, OpusTags};
 use audio_pipeline::impls::outbox::SqliteOutbox;
@@ -17,7 +17,7 @@ use audio_pipeline::impls::util::samples_to_ms;
 use audio_pipeline::ipc::Phase;
 use audio_pipeline::{
     AppEvent, Bookmark, NewRecording, OpusEncoder, Outbox, PipelineError, Recorder, RecordingInfo, RecordingPatch, RecordingState,
-    SegmentMeta, SourceKind, SourceSpec, SpeechSpan, UploadJob, WarningCode,
+    SegmentMeta, SourceConditions, SourceKind, SourceSpec, SpeechSpan, UploadJob, WarningCode,
 };
 use common::*;
 
@@ -1034,6 +1034,198 @@ fn bookmarks_around_a_cut_long_gap_stay_inside_the_recording() {
     assert!(tone(window(&r, 12.0, 19.0), 1_000.0, 48_000.0) > 0.3, "the application right after the cut");
 }
 
+/// Output conditions a device-loopback source reports (revision 2): mute, Windows volume, the source's compensation,
+/// and where the loopback tap sits.
+fn output(muted: bool, volume_db: f32, compensation_gain_db: f32, tap_after_volume: Option<bool>) -> SourceConditions {
+    SourceConditions { output_muted: Some(muted), output_volume_db: Some(volume_db), compensation_gain_db, tap_after_volume }
+}
+
+/// Question 15: «Весь звук ПК» records the output device, and an output muted in Windows is recorded as silence.
+/// `outputMuted` is raised once the output has been reported muted for 1 s of the source's audio; it is cleared when
+/// the output is unmuted, when the remote source changes and at the end. A source that reports nothing (an
+/// application) never raises it.
+#[test]
+fn output_muted_warning_follows_the_output_mute() {
+    let script = SourceScript::new(sine(1_000.0), 48_000, 2)
+        .conditions_at(Duration::ZERO, output(false, 0.0, 0.0, None))
+        .conditions_at(secs(5.0), output(true, 0.0, 0.0, None))
+        .conditions_at(secs(12.0), output(false, 0.0, 0.0, None))
+        .conditions_at(secs(20.0), output(true, 0.0, 0.0, None));
+    let mut rig = Rig::new(default_platform().system_output(script), "output-muted");
+    rig.engine.start(&request(SyntheticPlatform::system_output_spec())).expect("start");
+    rig.run_to(secs(25.0));
+    rig.engine.switch_source(&SyntheticPlatform::app_spec()).expect("switch to the application");
+    rig.run_to(secs(30.0));
+    rig.engine.switch_source(&SyntheticPlatform::system_output_spec()).expect("switch back to the output, still muted");
+    rig.run_to(secs(35.0));
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.state, RecordingState::SavedLocal);
+    let events = rig.events.warning_events(WarningCode::OutputMuted);
+    let expected: [(bool, std::ops::RangeInclusive<u64>, &str); 6] = [
+        (true, 5_900..=7_100, "muted at 5 s, raised a second later"),
+        (false, 11_900..=13_100, "unmuted at 12 s"),
+        (true, 20_900..=22_100, "muted again at 20 s"),
+        (false, 24_900..=25_100, "cleared when the source changes; the application (no conditions) never raises it"),
+        (true, 30_900..=33_100, "the output again, still muted"),
+        (false, 34_900..=35_100, "cleared at the end"),
+    ];
+    assert_eq!(events.len(), expected.len(), "{events:?}");
+    for ((at, active), (want_active, range, what)) in events.iter().zip(expected) {
+        assert!(*active == want_active && range.contains(at), "{what}: {events:?}");
+    }
+    assert!(rig.events.raised(WarningCode::LowOutputVolume).is_empty(), "a muted output is no low volume");
+}
+
+/// Question 16 В: `lowOutputVolume` ("turn the volume up") counts the attenuation the Windows volume leaves after the
+/// source's compensation (volume + compensation; none for a tap proven to sit before the volume): raised after 3 s
+/// below -12 dB, cleared above -9 dB. A low volume that the compensation restores never warns.
+#[test]
+fn low_output_volume_warning_needs_uncompensated_attenuation() {
+    let script = SourceScript::new(sine(1_000.0), 48_000, 2)
+        // -20 dB restored in full by +20 dB of compensation: nothing to warn about.
+        .conditions_at(Duration::ZERO, output(false, -20.0, 20.0, None))
+        // -45 dB against the +30 dB cap: -15 dB left.
+        .conditions_at(secs(8.0), output(false, -45.0, 30.0, None))
+        // -10 dB left: inside the hysteresis band, the warning stays.
+        .conditions_at(secs(16.0), output(false, -40.0, 30.0, None))
+        // -6 dB left: cleared.
+        .conditions_at(secs(20.0), output(false, -36.0, 30.0, None))
+        // -30 dB without compensation, but the tap is proven to sit before the volume: nothing is attenuated.
+        .conditions_at(secs(24.0), output(false, -30.0, 0.0, Some(false)));
+    let mut rig = Rig::new(default_platform().system_output(script), "low-volume");
+    rig.engine.start(&request(SyntheticPlatform::system_output_spec())).expect("start");
+    rig.run_to(secs(32.0));
+    rig.engine.stop().expect("stop");
+    let events = rig.events.warning_events(WarningCode::LowOutputVolume);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0].1 && (10_900..=12_100).contains(&events[0].0), "raised 3 s after the volume fell at 8 s: {events:?}");
+    assert!(!events[1].1 && (19_900..=21_100).contains(&events[1].0), "cleared once -6 dB are left at 20 s: {events:?}");
+    assert!(rig.events.raised(WarningCode::OutputMuted).is_empty());
+}
+
+/// A silent channel with a loud marker at 1.0-1.3 s (so the map of sound to keep is never empty) and word-length bursts
+/// at 5, 11 and 17 s of `level` RMS (white noise: peak = RMS x sqrt 3).
+fn quiet_bursts(level: f32) -> Signal {
+    let noise = |rms: f32, seed: u64| Signal::Noise { amplitude: rms * 3f32.sqrt(), seed };
+    Signal::Sequence(vec![
+        (secs(1.0), Signal::Silence),
+        (secs(0.3), noise(0.0316, 3)),
+        (secs(3.7), Signal::Silence),
+        (secs(1.0), noise(level, 5)),
+        (secs(5.0), Signal::Silence),
+        (secs(1.0), noise(level, 7)),
+        (secs(5.0), Signal::Silence),
+        (secs(1.0), noise(level, 9)),
+        (secs(1.0), Signal::Silence),
+    ])
+}
+
+/// Record 22 s of `builder` (gated) and return the cuts the pause compaction would make.
+fn compaction_cuts(
+    builder: audio_pipeline::impls::synthetic::SyntheticPlatformBuilder,
+    prefix: &str,
+    source: SourceSpec,
+) -> Vec<(u64, u64)> {
+    let mut rig = Rig::new(builder, prefix);
+    let info = rig.engine.start(&request(source)).expect("start");
+    rig.run_to(secs(22.0));
+    rig.engine.stop().expect("stop");
+    compaction_map(&rig.outbox(), &info.id).expect("map").cuts().to_vec()
+}
+
+/// Whether a cut of the pause compaction touches `[from_s, to_s)`.
+fn cut_touches(cuts: &[(u64, u64)], from_s: f32, to_s: f32) -> bool {
+    let (from, to) = ((from_s * 48_000.0) as u64, (to_s * 48_000.0) as u64);
+    cuts.iter().any(|&(start, len)| start < to && start + len > from)
+}
+
+/// Question 16 А: the other side of a call recorded through «Весь звук ПК» at a Windows volume of -20 dB that nothing
+/// compensates reaches the recording 20 dB quieter: its words (bursts at -80 dBFS) are below the -70 dBFS minimum of
+/// the pause compaction. For a device-loopback channel the minimum is lowered by that remaining attenuation (here to
+/// -90 dBFS), so the words are kept; the same bursts on the microphone channel are still cut (the microphone keeps
+/// -70 dBFS).
+#[test]
+fn quiet_device_loopback_speech_survives_compaction() {
+    let turned_down = output(false, -20.0, 0.0, None);
+    let loopback = compaction_cuts(
+        SyntheticPlatform::builder()
+            .unpaced()
+            .gated()
+            .microphone(SourceScript::new(Signal::Silence, 48_000, 1))
+            .system_output(SourceScript::new(quiet_bursts(1e-4), 48_000, 2).conditions_at(Duration::ZERO, turned_down)),
+        "quiet-loopback",
+        SyntheticPlatform::system_output_spec(),
+    );
+    assert!(!loopback.is_empty(), "the pauses between the words are still cut");
+    for at in [5.0, 11.0, 17.0] {
+        assert!(!cut_touches(&loopback, at, at + 1.0), "the quiet word at {at} s is kept: {loopback:?}");
+    }
+    let microphone = compaction_cuts(
+        SyntheticPlatform::builder()
+            .unpaced()
+            .gated()
+            .microphone(SourceScript::new(quiet_bursts(1e-4), 48_000, 1))
+            .system_output(SourceScript::new(Signal::Silence, 48_000, 2).conditions_at(Duration::ZERO, turned_down)),
+        "quiet-microphone",
+        SyntheticPlatform::system_output_spec(),
+    );
+    for at in [5.0, 11.0, 17.0] {
+        assert!(cut_touches(&microphone, at + 0.2, at + 0.8), "the microphone keeps -70 dBFS: the burst at {at} s is cut: {microphone:?}");
+    }
+}
+
+/// Question 21 А: `microphoneClipping` ("lower the microphone level") when the microphone delivers clipped audio again
+/// and again (runs of 3+ samples at full scale, at least 3 a second, in 3 of the last 10 seconds); cleared after 10 s
+/// without clipping. Clipping while the microphone is muted in the app is not recorded and never raises it.
+#[test]
+fn microphone_clipping_warning_needs_sustained_clipping() {
+    let clean = Signal::Sine { freq_hz: 440.0, amplitude: 0.5 };
+    let overdriven = Signal::Overdrive { gain: 4.0, signal: Box::new(clean.clone()) };
+    let mic = Signal::Sequence(vec![
+        (secs(5.0), clean.clone()),
+        (secs(7.0), overdriven.clone()),
+        (secs(18.0), clean.clone()),
+        (secs(8.0), overdriven),
+        (secs(1.0), clean),
+    ]);
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(mic, 48_000, 1)).app(SourceScript::new(
+        sine(1_000.0),
+        48_000,
+        2,
+    ));
+    let mut rig = Rig::new(builder, "mic-clipping");
+    rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(28.0));
+    // Muted in the app from 28 s; the microphone clips again at 30-38 s.
+    rig.engine.set_mic_muted(true).expect("mute");
+    rig.run_to(secs(40.0));
+    rig.engine.stop().expect("stop");
+    let events = rig.events.warning_events(WarningCode::MicrophoneClipping);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0].1 && (7_900..=9_100).contains(&events[0].0), "clipping from 5 s, raised after 3 clipping seconds: {events:?}");
+    assert!(!events[1].1 && (21_900..=23_100).contains(&events[1].0), "clean from 12 s, cleared after 10 s: {events:?}");
+}
+
+/// Question 21 А: a click, a plosive or one overdriven moment never raises `microphoneClipping`: full-scale clicks of
+/// 2 ms every 700 ms (one clipped run each, never 3 in a second) and one overdriven second in the middle.
+#[test]
+fn isolated_clicks_do_not_raise_clipping() {
+    let clicks = Signal::Clicks { every: Duration::from_millis(700), length: Duration::from_millis(2), amplitude: 1.0 };
+    let overdriven = Signal::Overdrive { gain: 4.0, signal: Box::new(Signal::Sine { freq_hz: 440.0, amplitude: 0.5 }) };
+    let mic = Signal::Sequence(vec![(secs(20.0), clicks.clone()), (secs(1.0), overdriven), (secs(1.0), clicks)]);
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(mic, 48_000, 1)).app(SourceScript::new(
+        sine(1_000.0),
+        48_000,
+        2,
+    ));
+    let mut rig = Rig::new(builder, "mic-clicks");
+    rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(32.0));
+    let done = rig.engine.stop().expect("stop");
+    assert_eq!(done.duration_ms, 32_000);
+    assert_eq!(rig.events.warning_events(WarningCode::MicrophoneClipping), vec![], "never raised");
+}
+
 /// A recordings drive that stops answering (LA1, D118): while the gate is closed, `seal_segment` waits, and the encoder
 /// holds the engine's outbox lock meanwhile, like a SQLite commit on a stalled disk.
 #[derive(Default)]
@@ -1049,6 +1241,8 @@ struct GateState {
     held: u32,
     /// The outbox was dropped: every engine thread let go of it.
     outbox_dropped: bool,
+    /// The drive comes back with a write error: the next call through the gate fails (once).
+    fail_once: bool,
 }
 
 impl DiskGate {
@@ -1056,14 +1250,15 @@ impl DiskGate {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Wait while the gate is closed (called by the stalled outbox).
-    fn pass(&self) {
+    /// Wait while the gate is closed (called by the stalled outbox); `true` when the call must fail.
+    fn pass(&self) -> bool {
         let mut st = self.state();
         st.held += 1;
         self.changed.notify_all();
         while !st.open {
             st = self.changed.wait(st).unwrap_or_else(|p| p.into_inner());
         }
+        std::mem::take(&mut st.fail_once)
     }
 
     fn open(&self) {
@@ -1088,8 +1283,9 @@ impl DiskGate {
     }
 }
 
-/// The outbox on a scripted drive: `seal_segment` passes the gate first, and with `panic_on_save` the final update of a
-/// stopped recording panics (inside the mixer thread, while it closes the recording).
+/// The outbox on a scripted drive: `seal_segment` passes the gate first (and fails when the drive came back with a write
+/// error), and with `panic_on_save` the final update of a stopped recording panics (inside the thread that closes the
+/// recording).
 struct ScriptedOutbox {
     inner: SqliteOutbox,
     gate: Arc<DiskGate>,
@@ -1139,7 +1335,9 @@ impl Outbox for ScriptedOutbox {
         bytes: u64,
         sha256_hex: &str,
     ) -> audio_pipeline::Result<()> {
-        self.gate.pass();
+        if self.gate.pass() {
+            return Err(PipelineError::Storage("scripted: the drive came back with a write error".into()));
+        }
         self.inner.seal_segment(recording_id, index, duration_samples, bytes, sha256_hex)
     }
 
@@ -1181,28 +1379,37 @@ impl Outbox for ScriptedOutbox {
 }
 
 /// An engine recording onto a drive that stops answering at the first segment switch (10 s of audio). 60 s are let
-/// through on the gate: the encoder waits inside the stalled commit, the mixer behind the full encoder queue (10 s) and
-/// the capture threads behind the full mixer queue. A watchdog opens the drive after 60 s at the latest, so a
-/// regression (a call that waits for the disk) fails its timing assertion instead of hanging the suite.
+/// through on the gate: the encoder waits inside the stalled commit with its queue (10 s) full, and once it has taken
+/// nothing for its deadline the mixer drops what it cannot hand over (question 32) and takes the whole minute. A watchdog
+/// opens the drive after 60 s at the latest, so a regression (a call that waits for the disk) fails its timing assertion
+/// instead of hanging the suite.
 struct StalledDisk {
     gate: Arc<DiskGate>,
     engine: Option<Engine>,
     platform: Arc<SyntheticPlatform>,
+    events: Arc<Collector>,
     id: String,
     db: PathBuf,
     watchdog: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl StalledDisk {
+    /// With the app's deadlines.
     fn new(prefix: &str) -> Self {
+        Self::with_timing(prefix, Timing::default())
+    }
+
+    fn with_timing(prefix: &str, timing: Timing) -> Self {
         let dir = temp_dir(prefix);
         let platform = Arc::new(default_platform().build());
         let cfg = config(dir.path());
         let db = cfg.database_path.clone();
         let gate = Arc::new(DiskGate::default());
+        let events = Arc::new(Collector::default());
         let outbox = ScriptedOutbox { inner: SqliteOutbox::open(&db).expect("outbox"), gate: Arc::clone(&gate), panic_on_save: false };
-        let mut engine = Engine::new(platform.clone(), Box::new(outbox), Arc::new(Collector::default()), cfg).expect("engine");
+        let mut engine = Engine::new(platform.clone(), Box::new(outbox), events.clone(), cfg).expect("engine");
+        engine.set_timing(timing);
         let id = engine.start(&request(SyntheticPlatform::app_spec())).expect("start").id;
         let (release, wake) = std::sync::mpsc::channel::<()>();
         let opener = Arc::clone(&gate);
@@ -1213,11 +1420,17 @@ impl StalledDisk {
         });
         platform.advance_to(secs(60.0));
         assert!(gate.wait(Duration::from_secs(30), |st| st.held > 0), "the encoder reached the first segment switch");
-        Self { gate, engine: Some(engine), platform, id, db, watchdog: Some((release, watchdog)), _dir: dir }
+        Self { gate, engine: Some(engine), platform, events, id, db, watchdog: Some((release, watchdog)), dir }
     }
 
     fn engine(&mut self) -> &mut Engine {
         self.engine.as_mut().expect("engine")
+    }
+
+    /// Wait until the mixer has taken the whole minute on the gate (it never waits for the drive).
+    fn wait_minute(&self) {
+        let engine = self.engine.as_ref().expect("engine");
+        assert!(wait_until(Duration::from_secs(30), || engine.status().elapsed_ms + 50 >= 60_000), "the mixer took the whole minute");
     }
 
     /// The drive answers again.
@@ -1248,11 +1461,11 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
     (value, started.elapsed())
 }
 
-/// D118 (LA1): the recordings drive stops answering at the first segment switch. A bookmark (it needs the outbox), mute
-/// and pause (they need room in the mixer queue) are refused within 5 s, a refused pause is not half applied, and stop
-/// returns within its deadline (20 s) + 2 s while the engine keeps the session. Once the drive answers, the recording
-/// closes by itself where Stop was pressed (the stop flag reaches the mixer behind the full queue and cuts like the Stop
-/// command), every segment is sealed, and the next stop reaps the outcome.
+/// D118 (LA1) and question 32: the recordings drive stops answering at the first segment switch. A bookmark (it needs
+/// the outbox) is refused within 5 s; mute and pause are taken within 5 s each, because the mixer never waits for the
+/// drive (it drops the audio the encoder cannot take); stop returns within its deadline (20 s) + 2 s while the engine
+/// keeps the session. Once the drive answers, the recording closes by itself where Stop was pressed, every segment is
+/// sealed, and the next stop reaps the outcome.
 #[test]
 fn a_stalled_disk_never_blocks_the_api_and_the_held_stop_closes_the_recording() {
     let mut disk = StalledDisk::new("stalled-disk");
@@ -1261,24 +1474,21 @@ fn a_stalled_disk_never_blocks_the_api_and_the_held_stop_closes_the_recording() 
     assert!(took < Duration::from_secs(5), "add_bookmark took {took:?}");
     assert!(matches!(&bookmark, Err(PipelineError::Storage(m)) if m.contains("not responding")), "{bookmark:?}");
     assert_eq!(disk.engine().status().bookmark_count, 0);
-    // Commands queue up for the mixer, which waits for the encoder; once the queue is full they are refused.
-    let started = Instant::now();
-    let refused = loop {
-        let (muted, took) = timed(|| disk.engine().set_mic_muted(true));
+    // The mixer keeps taking capture and commands while nothing can be written.
+    disk.wait_minute();
+    for muted in [true, false] {
+        let (result, took) = timed(|| disk.engine().set_mic_muted(muted));
         assert!(took < Duration::from_secs(5), "set_mic_muted took {took:?}");
-        match muted {
-            Err(e) => break e,
-            Ok(()) => {
-                assert!(started.elapsed() < Duration::from_secs(30), "the mixer queue never filled up");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    };
-    assert!(matches!(&refused, PipelineError::Storage(m) if m.contains("not responding")), "{refused:?}");
+        result.expect("mute is taken while the drive does not answer");
+    }
+    // Pause and resume at the same position: taken, the journal entry is only logged as late (the outbox is held).
     let (paused, took) = timed(|| disk.engine().pause());
     assert!(took < Duration::from_secs(5), "pause took {took:?}");
-    assert!(matches!(paused, Err(PipelineError::Storage(_))), "{paused:?}");
-    assert_eq!(disk.engine().status().phase, Phase::Recording, "a refused pause is not half applied");
+    paused.expect("pause is taken while the drive does not answer");
+    assert_eq!(disk.engine().status().phase, Phase::Paused);
+    let (resumed, took) = timed(|| disk.engine().resume());
+    assert!(took < Duration::from_secs(5), "resume took {took:?}");
+    resumed.expect("resume");
     // Stop stops waiting after its deadline; the session stays, stopping.
     let (held, took) = timed(|| disk.engine().stop());
     assert!(took < Duration::from_secs(22), "stop took {took:?}");
@@ -1340,9 +1550,9 @@ fn dropping_the_engine_on_a_stalled_disk_returns_in_time() {
     assert_eq!((row.state, row.duration_ms), (RecordingState::SavedLocal, 60_000));
 }
 
-/// D118: a mixer thread that panics while it closes the recording never publishes an outcome. The bounded stop still
-/// sees the thread end: it reports the failure at once (instead of waiting out its deadline and keeping the session
-/// forever) and leaves the status idle, so the next start is not refused.
+/// D118: a thread that panics while it closes the recording (the closer the mixer hands the end to, question 32) never
+/// publishes an outcome. The bounded stop still sees the threads end: it reports the failure at once (instead of waiting
+/// out its deadline and keeping the session forever) and leaves the status idle, so the next start is not refused.
 #[test]
 fn a_mixer_that_panics_while_closing_does_not_hold_the_engine() {
     let dir = temp_dir("panic-close");
@@ -1361,4 +1571,126 @@ fn a_mixer_that_panics_while_closing_does_not_hold_the_engine() {
     assert!(matches!(&stopped, Err(PipelineError::Storage(m)) if m.contains("stopped unexpectedly")), "{:?}", stopped.as_ref().err());
     assert_eq!(engine.status().phase, Phase::Idle, "not left at stopping");
     assert!(matches!(engine.stop(), Err(PipelineError::InvalidState(_))), "nothing left to reap");
+}
+
+/// Deadlines of the stalled-disk tests (question 32): a writer counts as not answering after 2 s (a thread merely
+/// starved of CPU on a loaded machine is never that late), the warning is cleared 2 s after writes flow again, a stop
+/// waits 3 s and the mixer watches the last writes for 2 s.
+fn short_deadlines() -> Timing {
+    Timing {
+        stop_wait: Duration::from_secs(3),
+        finish_wait: Duration::from_secs(2),
+        disk_stall_after: Duration::from_secs(2),
+        disk_clear_after: Duration::from_secs(2),
+        ..Timing::default()
+    }
+}
+
+/// Question 32 Б: the encoder waits inside the stalled commit and its queue (10 s) fills up. `diskNotResponding` is
+/// raised once it has not answered for its deadline (2 s here); the mixer stops waiting for it and drops the audio it
+/// cannot take, counted: once the drive answers the stretch is written as silence, so the recording keeps its length;
+/// capture never waits (the whole minute on the gate is taken). Once the drive answers, the queued audio, the dropped
+/// stretch and what follows are written, and the warning is cleared 2 s after writes flow again.
+#[test]
+fn stalled_disk_raises_disk_not_responding() {
+    // The stop at the end waits as long as the app's: the encoder may still be writing the dropped stretch then.
+    let mut disk = StalledDisk::with_timing("stalled-warning", Timing { stop_wait: Duration::from_secs(20), ..short_deadlines() });
+    let raised = wait_until(Duration::from_secs(10), || !disk.events.raised(WarningCode::DiskNotResponding).is_empty());
+    assert!(raised, "diskNotResponding raised while the encoder does not answer");
+    assert!(disk.platform.wait_delivered(secs(60.0), Duration::from_secs(30)), "capture never waits for the drive");
+    disk.wait_minute();
+    let status = disk.engine().status();
+    assert_eq!(status.phase, Phase::Recording);
+    assert!(status.warnings.iter().any(|w| w.code == WarningCode::DiskNotResponding), "shown while the drive does not answer");
+    assert!(disk.events.cleared(WarningCode::DiskNotResponding).is_empty());
+    // The drive answers; the dropped stretch goes to the encoder with the next frame.
+    disk.open();
+    disk.platform.advance_to(secs(70.0));
+    assert!(disk.platform.wait_delivered(secs(70.0), Duration::from_secs(30)), "the sources reached 70 s");
+    assert!(wait_until(Duration::from_secs(30), || disk.engine().status().elapsed_ms + 50 >= 70_000), "recording on");
+    let cleared = wait_until(Duration::from_secs(10), || !disk.events.cleared(WarningCode::DiskNotResponding).is_empty());
+    assert!(cleared, "cleared once writes flow again");
+    assert_eq!(disk.events.raised(WarningCode::DiskNotResponding).len(), 1, "one outage, one warning");
+    let done = disk.engine().stop().expect("stop");
+    assert_eq!((done.state, done.duration_ms), (RecordingState::SavedLocal, 70_000), "the dropped stretch keeps its place");
+    let segs = disk.outbox().segments(&disk.id).expect("segments");
+    assert!(segs.iter().all(|s| s.sealed), "every segment sealed");
+    assert_eq!(samples_to_ms(segs.iter().map(|s| s.duration_samples).sum::<u64>()), 70_000);
+    let pcm = decode_recording(&disk.outbox(), &disk.id).expect("decode");
+    let r = channel(&pcm, 1);
+    assert!(tone(window(&r, 1.0, 9.0), 1_000.0, 48_000.0) > 0.3, "written before the drive stopped answering");
+    assert!(tone(window(&r, 11.0, 19.5), 1_000.0, 48_000.0) > 0.3, "the 10 s in the encoder queue survive");
+    assert!(rms(window(&r, 21.0, 59.5)) < 1e-3, "the dropped stretch is silence");
+    assert!(tone(window(&r, 61.0, 69.0), 1_000.0, 48_000.0) > 0.3, "written after the drive answered");
+}
+
+/// Question 32 Б (D118 left the end unbounded): a stop on a stalled drive returns within its deadline (3 s here) and
+/// keeps the session ("stopping"), and the end does not wait for the drive: the capture devices and keep-awake are
+/// released at once (the mixer still watches the last writes when the stop returns: 10 s here), only a stop is taken, a
+/// start is refused. Once the drive answers, the closer completes the recording where Stop was pressed and the next stop
+/// reaps it.
+#[test]
+fn stop_returns_within_its_deadline_while_the_disk_is_stalled() {
+    let mut disk = StalledDisk::with_timing("stalled-stop", Timing { finish_wait: Duration::from_secs(10), ..short_deadlines() });
+    disk.wait_minute();
+    assert!(disk.platform.keep_awake_active());
+    let (held, took) = timed(|| disk.engine().stop());
+    assert!(took < Duration::from_secs(5), "stop took {took:?}");
+    assert!(matches!(&held, Err(PipelineError::Storage(m)) if m.contains("not answering")), "{:?}", held.as_ref().err());
+    assert_eq!(disk.engine().status().phase, Phase::Stopping);
+    assert_eq!(disk.platform.running_sources(), 0, "the capture devices are released without waiting for the drive");
+    assert!(!disk.platform.keep_awake_active(), "keep-awake is released without waiting for the drive");
+    assert!(matches!(disk.engine().set_mic_muted(true), Err(PipelineError::InvalidState(_))), "only a stop while it closes");
+    let refused = disk.engine().start(&request(SyntheticPlatform::app_spec()));
+    assert!(matches!(&refused, Err(PipelineError::InvalidState(m)) if m.contains("still being closed")), "{:?}", refused.as_ref().err());
+    let (again, took) = timed(|| disk.engine().stop());
+    assert!(took < Duration::from_secs(5) && matches!(again, Err(PipelineError::Storage(_))), "a second stop waits again: {took:?}");
+    disk.open();
+    assert!(wait_until(Duration::from_secs(30), || disk.engine().status().phase == Phase::Idle), "closed once the drive answered");
+    let done = disk.engine().stop().expect("the outcome of the held stop");
+    assert_eq!((done.id.as_str(), done.state, done.duration_ms), (disk.id.as_str(), RecordingState::SavedLocal, 60_000));
+    let segs = disk.outbox().segments(&disk.id).expect("segments");
+    assert_eq!(segs.len(), 6);
+    assert!(segs.iter().all(|s| s.sealed), "every segment sealed");
+    assert_eq!(samples_to_ms(segs.iter().map(|s| s.duration_samples).sum::<u64>()), 60_000, "the dropped stretch is kept as silence");
+}
+
+/// Question 32 Б: a recording stopped on a stalled drive is closed by its own closer once the drive answers, and by
+/// nothing else meanwhile: not by this engine (it repairs nothing while a recording is open) and not by another engine on
+/// the same journal (its repair skips a recording whose writers still run), so a segment never has two writers. When the
+/// drive comes back with a write error, the closer repairs the recording instead: interrupted, every segment sealed.
+#[test]
+fn recording_stopped_on_a_stalled_disk_is_recovered_when_the_disk_returns() {
+    let mut disk = StalledDisk::with_timing("stalled-recover", short_deadlines());
+    disk.wait_minute();
+    assert!(matches!(disk.engine().stop(), Err(PipelineError::Storage(_))), "the stop waits for the drive");
+    assert!(matches!(disk.engine().recover(), Err(PipelineError::InvalidState(_))), "no repair by this engine while it closes");
+    let other_platform = Arc::new(default_platform().build());
+    let mut other =
+        Engine::new(other_platform, Box::new(disk.outbox()), Arc::new(Collector::default()), config(disk.dir.path())).expect("engine");
+    assert_eq!(other.recover().expect("recover"), vec![], "another engine skips a recording whose writers still run");
+    let row = disk.outbox().get_recording(&disk.id).expect("row").expect("exists");
+    assert_eq!(row.state, RecordingState::Recording, "left to its closer");
+    disk.open();
+    assert!(wait_until(Duration::from_secs(30), || disk.engine().status().phase == Phase::Idle), "closed once the drive answered");
+    let done = disk.engine().stop().expect("the outcome");
+    assert_eq!((done.state, done.duration_ms), (RecordingState::SavedLocal, 60_000));
+    assert!(disk.outbox().segments(&disk.id).expect("segments").iter().all(|s| s.sealed), "every segment sealed");
+    assert_eq!(other.recover().expect("recover"), vec![], "nothing left to repair");
+    drop(other);
+    drop(disk);
+
+    // The drive comes back with a write error: the encoder fails, and the closer repairs what was written.
+    let mut disk = StalledDisk::with_timing("stalled-repair", short_deadlines());
+    disk.wait_minute();
+    assert!(matches!(disk.engine().stop(), Err(PipelineError::Storage(_))), "the stop waits for the drive");
+    disk.gate.state().fail_once = true;
+    disk.open();
+    assert!(wait_until(Duration::from_secs(30), || disk.engine().status().phase == Phase::Idle), "closed once the drive answered");
+    let done = disk.engine().stop().expect("the outcome");
+    assert_eq!(done.state, RecordingState::Interrupted);
+    assert!(done.last_error.as_deref().is_some_and(|e| e.contains("could not write the recording")), "{:?}", done.last_error);
+    let segs = disk.outbox().segments(&disk.id).expect("segments");
+    assert!(!segs.is_empty() && segs.iter().all(|s| s.sealed), "sealed by the repair");
+    assert_eq!(samples_to_ms(segs.iter().map(|s| s.duration_samples).sum::<u64>()), done.duration_ms);
 }

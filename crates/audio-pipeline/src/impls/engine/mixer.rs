@@ -21,6 +21,13 @@
 //! `sourceExited` for the remote side) stays active until it delivers again ([`MixerMsg::Reopened`]).
 //! Blocks stamped far in the future of the platform clock (a broken device clock) are placed where the
 //! source's previous block ended instead, so one bad timestamp cannot push a channel out of the timeline.
+//!
+//! Watchers (revision 2): the output conditions of the remote source ([`ConditionWatch`]: `outputMuted`,
+//! `lowOutputVolume`, and the keep-sound minimum of a device-loopback channel sent to the analysis), clipping of the
+//! microphone as the device delivers it ([`ClipWatch`]: `microphoneClipping`), and the disk ([`DiskWatch`]:
+//! `diskNotResponding`). The mixer never waits for the disk (question 32): frames go to the encoder and the analysis
+//! through [`super::disk::Handoff`], the free space is queried on a thread of its own ([`SpaceProbe`]), and at the end
+//! the capture devices are released at once and the last writes are left to the closer ([`super::close`]).
 
 use std::collections::{HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -30,17 +37,20 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::analysis::{AnaMsg, AnalysisHandle, AnalysisReport};
-use super::encoder::{EncMsg, EncoderHandle, EncoderReport};
+use super::analysis::{remote_minimum_rms, AnaMsg, AnalysisHandle};
+use super::clipping::ClipWatch;
+use super::close::{self, Completion};
+use super::conditions::{keep_sound_lowering_db, ConditionWatch};
+use super::disk::{DiskWatch, Offer, Progress, SpaceProbe};
+use super::encoder::{EncMsg, EncoderHandle};
 use super::fold::MicFold;
 use super::source::SourceHandle;
-use super::{cut_before, recover, Command, MixerMsg, Reporter, Role, SessionShared, SharedOutbox, StopReason};
+use super::{cut_before, Change, Command, MixerMsg, Reporter, Role, SessionShared, SharedOutbox, StopReason, Timing, WritingGuard};
 use crate::impls::resample::RubatoResampler;
 use crate::impls::util::{lock, position_of, samples_to_ms};
 use crate::{
-    AppEvent, AudioBlock, AudioPlatform, EngineConfig, Levels, PipelineError, RecordingInfo, RecordingPatch, RecordingState, Resampler,
-    Result, SourceHealth, WarningCode, DURATION_WARNING_LEAD_SECS, LEVELS_EVENT_HZ, LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES,
-    OPUS_FRAME_SAMPLES, PIPELINE_SAMPLE_RATE,
+    AppEvent, AudioBlock, AudioPlatform, EngineConfig, Levels, Resampler, Result, SourceConditions, SourceHealth, SourceKind, WarningCode,
+    DURATION_WARNING_LEAD_SECS, LEVELS_EVENT_HZ, LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES, OPUS_FRAME_SAMPLES, PIPELINE_SAMPLE_RATE,
 };
 
 const RATE: i64 = PIPELINE_SAMPLE_RATE as i64;
@@ -82,11 +92,19 @@ const END_WAIT: Duration = Duration::from_secs(3);
 /// A block whose timestamp lies more than this ahead of the platform clock has a broken timestamp. Real
 /// blocks are stamped in the past; unpaced synthetic sources run at most 0.5 s ahead of the slowest one.
 const FUTURE_SLACK: i64 = 2 * RATE;
+/// How long the once-a-second free-space check waits for the answer once the query runs (a query thread still waiting
+/// for the CPU is given longer, [`SpaceProbe::query`]). A drive that answers takes microseconds; one that does not is
+/// not asked again until it has answered (the query thread is seen stuck meanwhile, a late answer is used next time).
+const SPACE_WAIT: Duration = Duration::from_millis(250);
+/// Step of the mixer's watch over the closer at the end.
+const CLOSE_STEP: Duration = Duration::from_millis(10);
 
 /// Initial parameters of one track.
 pub(crate) struct TrackInit {
     pub gen: u32,
     pub label: String,
+    /// What the source captures (the keep-sound minimum follows the conditions of a device loopback only).
+    pub kind: SourceKind,
     pub rate: u32,
     /// The device could not be opened; its thread keeps trying ([`super::source::spawn_waiting`]).
     pub lost: bool,
@@ -100,6 +118,7 @@ pub(crate) struct Setup {
     pub shared: Arc<SessionShared>,
     pub rx: Receiver<MixerMsg>,
     pub config: EngineConfig,
+    pub timing: Timing,
     pub recording_id: String,
     pub dir: PathBuf,
     pub start_ns: u64,
@@ -108,12 +127,14 @@ pub(crate) struct Setup {
     pub remote: TrackInit,
     pub encoder: EncoderHandle,
     pub analysis: AnalysisHandle,
+    /// Busy while the analysis's spans wait for the outbox.
+    pub outbox_progress: Arc<Progress>,
+    pub writing: WritingGuard,
 }
 
-/// Thread body: mix until stopped, then finish and publish the outcome.
+/// Thread body: mix until stopped, then release the capture devices and hand the end to the closer, which publishes the
+/// outcome.
 pub(crate) fn run(setup: Setup) {
-    let shared = Arc::clone(&setup.shared);
-    let reporter = Arc::clone(&setup.reporter);
     let mut mixer = Mixer::new(setup);
     let reason = match std::panic::catch_unwind(AssertUnwindSafe(|| mixer.mix_loop())) {
         Ok(reason) => reason,
@@ -122,16 +143,7 @@ pub(crate) fn run(setup: Setup) {
             StopReason::Failed("internal error while mixing".into())
         }
     };
-    let outcome = mixer.finish(reason);
-    if let Err(e) = &outcome {
-        tracing::error!(error = %e, "recording finished with an error");
-    }
-    *lock(&shared.outcome) = Some(outcome);
-    shared.finished.store(true, Ordering::SeqCst);
-    // Idle only once the outcome can be reaped: whoever sees the idle status (a start, a stop that stopped waiting for
-    // the disk, D118) finds the session finished.
-    reporter.reset_idle();
-    reporter.emit(AppEvent::RecordingsChanged);
+    mixer.finish(reason);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -404,6 +416,7 @@ struct Track {
     role: Role,
     gen: u32,
     label: String,
+    kind: SourceKind,
     feed: Feed,
     buf: TrackBuf,
     state: TrackState,
@@ -421,7 +434,7 @@ struct Track {
 }
 
 impl Track {
-    fn new(role: Role, gen: u32, label: String, rate: u32, start: i64) -> Self {
+    fn new(role: Role, gen: u32, label: String, kind: SourceKind, rate: u32, start: i64) -> Self {
         let mut feed = Feed::new(start);
         if role == Role::Mic {
             feed.fold = Some(MicFold::default());
@@ -430,6 +443,7 @@ impl Track {
             role,
             gen,
             label,
+            kind,
             feed,
             buf: TrackBuf::new(start),
             state: TrackState::Waiting,
@@ -444,7 +458,7 @@ impl Track {
     }
 
     fn from_init(role: Role, init: TrackInit, start: i64) -> Self {
-        let mut track = Self::new(role, init.gen, init.label, init.rate, start);
+        let mut track = Self::new(role, init.gen, init.label, init.kind, init.rate, start);
         if init.lost {
             track.lost = true;
             track.state = TrackState::Stalled;
@@ -575,6 +589,7 @@ struct Mixer {
     shared: Arc<SessionShared>,
     rx: Receiver<MixerMsg>,
     config: EngineConfig,
+    timing: Timing,
     recording_id: String,
     dir: PathBuf,
     start_ns: u64,
@@ -608,6 +623,30 @@ struct Mixer {
     soon_raised: bool,
     device_changed_until: Option<u64>,
     exclusive_role: Option<Role>,
+    /// Pause and mute as the API set them (the recording keeps no microphone audio meanwhile: no clipping hint).
+    cmd_paused: bool,
+    cmd_muted: bool,
+    /// `outputMuted` and `lowOutputVolume` of the current remote source.
+    conditions: ConditionWatch,
+    /// Last output conditions of the current remote source.
+    remote_conditions: Option<SourceConditions>,
+    /// Keep-sound minimum (RMS) of the remote channel the analysis should use, and whether it still has to get it.
+    remote_minimum: f64,
+    remote_minimum_due: bool,
+    clipping: ClipWatch,
+    disk: DiskWatch,
+    /// What the encoder thread does (busy inside a write that does not return).
+    encoder_progress: Arc<Progress>,
+    /// Busy while the analysis's spans wait for the outbox.
+    outbox_progress: Arc<Progress>,
+    /// The free-space query thread (`None` when it could not be started: the query runs here).
+    space: Option<SpaceProbe>,
+    /// Device rates of the last frame (for the gap the closer hands to the encoder).
+    last_rates: (u32, u32),
+    /// Changes of the watchers, applied right away.
+    changes: Vec<Change>,
+    /// Keeps the repair away from this recording; handed to the closer.
+    writing: Option<WritingGuard>,
 }
 
 fn role_key(role: Role) -> u8 {
@@ -628,15 +667,32 @@ fn lost_warning(role: Role) -> WarningCode {
 impl Mixer {
     fn new(s: Setup) -> Self {
         let max_samples = u64::from(s.config.max_duration_minutes) * 60 * RATE_U;
+        let space = {
+            let platform = Arc::clone(&s.platform);
+            let dir = s.dir.clone();
+            match SpaceProbe::spawn(move || platform.free_disk_bytes(&dir)) {
+                Ok(probe) => Some(probe),
+                Err(e) => {
+                    tracing::warn!(error = %e, "the free-space thread could not be started; the mixer asks the drive itself");
+                    None
+                }
+            }
+        };
         Self {
             mic: s.mic.map(|m| Track::from_init(Role::Mic, m, 0)),
             remote: Track::from_init(Role::Remote, s.remote, 0),
+            encoder_progress: Arc::clone(&s.encoder.progress),
+            outbox_progress: s.outbox_progress,
+            space,
+            disk: DiskWatch::new(s.timing.disk_stall_after, s.timing.disk_clear_after),
+            writing: Some(s.writing),
             platform: s.platform,
             outbox: s.outbox,
             reporter: s.reporter,
             shared: s.shared,
             rx: s.rx,
             config: s.config,
+            timing: s.timing,
             recording_id: s.recording_id,
             dir: s.dir,
             start_ns: s.start_ns,
@@ -666,6 +722,15 @@ impl Mixer {
             soon_raised: false,
             device_changed_until: None,
             exclusive_role: None,
+            cmd_paused: false,
+            cmd_muted: false,
+            conditions: ConditionWatch::default(),
+            remote_conditions: None,
+            remote_minimum: remote_minimum_rms(0.0),
+            remote_minimum_due: false,
+            clipping: ClipWatch::default(),
+            last_rates: (0, 0),
+            changes: Vec::new(),
         }
     }
 
@@ -696,6 +761,7 @@ impl Mixer {
             if self.encoder.as_ref().is_some_and(|e| e.failed.load(Ordering::SeqCst)) {
                 return StopReason::Failed("could not write the recording to disk".into());
             }
+            self.watch_disk();
             self.update_stalls();
             if self.stop_at.is_some() && !self.flushed && self.stop_ready() {
                 self.flush_all();
@@ -735,10 +801,33 @@ impl Mixer {
     fn handle(&mut self, msg: MixerMsg) {
         match msg {
             MixerMsg::Block { role, gen, block } => {
+                if role == Role::Mic && self.is_current(Role::Mic, gen) {
+                    // Clipping happens before the app (microphone gain, converter): the samples as the device delivered them.
+                    let kept = !self.cmd_paused && !self.cmd_muted;
+                    self.clipping.block(&block.samples, usize::from(block.channels), block.sample_rate, kept, &mut self.changes);
+                    if !self.changes.is_empty() {
+                        let at = samples_to_ms(self.recorded_at_ns(block.timestamp_ns));
+                        self.apply_changes(at);
+                    }
+                }
                 let (start_ns, emitted) = (self.start_ns, self.f);
                 let clock = position_of(self.platform.now_ns(), start_ns);
                 if let Some(track) = self.track_mut(role, gen) {
                     track.on_block(&block, start_ns, emitted, clock);
+                }
+            }
+            MixerMsg::Conditions { gen, conditions, at_ns } => {
+                if self.is_current(Role::Remote, gen) {
+                    if let Some(track) = self.track_mut(Role::Remote, gen) {
+                        track.last_msg = Instant::now();
+                    }
+                    self.conditions.update(&conditions, at_ns, &mut self.changes);
+                    if !self.changes.is_empty() {
+                        let at = samples_to_ms(self.recorded_at_ns(at_ns));
+                        self.apply_changes(at);
+                    }
+                    self.remote_conditions = Some(conditions);
+                    self.update_remote_minimum();
                 }
             }
             MixerMsg::Health { role, gen, health, at_ns } => {
@@ -790,6 +879,9 @@ impl Mixer {
                     track.mark_lost(emitted);
                 }
                 tracing::warn!(role = ?role, reason = %reason, "capture device lost; retrying until it is back");
+                if role == Role::Remote && self.is_current(role, gen) {
+                    self.forget_conditions(samples_to_ms(self.recorded_at_ns(at_ns)));
+                }
                 if warn && self.is_current(role, gen) {
                     let at = samples_to_ms(self.recorded_at_ns(at_ns));
                     let message = match role {
@@ -809,6 +901,9 @@ impl Mixer {
                 tracing::warn!(role = ?role, reason = %reason, "capture source lost");
                 if current {
                     let at = samples_to_ms(self.recorded_at_ns(at_ns));
+                    if role == Role::Remote {
+                        self.forget_conditions(at);
+                    }
                     match role {
                         Role::Mic => {
                             self.reporter.raise(
@@ -880,18 +975,52 @@ impl Mixer {
         let pos = position_of(at_ns, self.start_ns).max(0).max(self.f);
         match cmd {
             Command::Stop => self.request_stop(pos),
-            Command::SwitchRemote { gen, label, rate, handle } => self.switch(pos, gen, label, rate, handle),
+            Command::SwitchRemote { gen, label, kind, rate, handle } => self.switch(pos, gen, label, kind, rate, handle),
             Command::Pause => {
+                self.cmd_paused = true;
                 self.cuts.push((pos, None));
                 self.insert_pending(pos, Positional::Pause);
             }
             Command::Resume => {
+                self.cmd_paused = false;
                 if let Some(last) = self.cuts.iter_mut().rev().find(|c| c.1.is_none()) {
                     last.1 = Some(pos.max(last.0));
                 }
                 self.insert_pending(pos, Positional::Resume);
             }
-            Command::Mute(muted) => self.insert_pending(pos, Positional::Mute(muted)),
+            Command::Mute(muted) => {
+                self.cmd_muted = muted;
+                self.insert_pending(pos, Positional::Mute(muted));
+            }
+        }
+    }
+
+    /// Apply the watchers' changes at `at_ms`.
+    fn apply_changes(&mut self, at_ms: u64) {
+        for change in self.changes.drain(..) {
+            self.reporter.apply(change, at_ms);
+        }
+    }
+
+    /// The current remote source changed or is gone: its condition warnings are cleared and its keep-sound minimum is
+    /// back to -70 dBFS until it reports again.
+    fn forget_conditions(&mut self, at_ms: u64) {
+        self.conditions.reset(&mut self.changes);
+        self.apply_changes(at_ms);
+        self.remote_conditions = None;
+        self.update_remote_minimum();
+    }
+
+    /// The keep-sound minimum the remote channel needs now (question 16 A): lowered by the remaining attenuation of a
+    /// device-loopback source; sent to the analysis in front of the next frame.
+    fn update_remote_minimum(&mut self) {
+        let device_loopback = self.remote.kind == SourceKind::SystemOutput;
+        let lowering = keep_sound_lowering_db(device_loopback, self.remote_conditions.as_ref());
+        let minimum = remote_minimum_rms(lowering);
+        if (minimum - self.remote_minimum).abs() > minimum * 1e-6 {
+            tracing::info!(lowering_db = lowering, "keep-sound minimum of the remote channel changed");
+            self.remote_minimum = minimum;
+            self.remote_minimum_due = true;
         }
     }
 
@@ -916,9 +1045,9 @@ impl Mixer {
         }
     }
 
-    fn switch(&mut self, pos: i64, gen: u32, label: String, rate: u32, handle: SourceHandle) {
+    fn switch(&mut self, pos: i64, gen: u32, label: String, kind: SourceKind, rate: u32, handle: SourceHandle) {
         tracing::info!(source = %label, "switching the remote source");
-        let mut old = std::mem::replace(&mut self.remote, Track::new(Role::Remote, gen, label, rate, pos));
+        let mut old = std::mem::replace(&mut self.remote, Track::new(Role::Remote, gen, label, kind, rate, pos));
         for h in &self.sources {
             if h.role == Role::Remote && h.gen == old.gen {
                 h.request_stop();
@@ -931,6 +1060,7 @@ impl Mixer {
         for code in [WarningCode::SourceExited, WarningCode::SourceSilentWhilePlaying, WarningCode::SilenceFromSource] {
             self.reporter.clear(code, at);
         }
+        self.forget_conditions(at);
     }
 
     /// Recorded position of capture position `pos` (known pauses and skipped gaps excluded; a pause pressed inside a
@@ -1146,20 +1276,29 @@ impl Mixer {
         Ok(())
     }
 
+    /// Hand the frame to the encoder and the analysis. Neither hand-off waits for a writer that stopped answering
+    /// (question 32): the frame is dropped and counted, and reaches the writer as part of a gap once it answers.
     fn send_frame(&mut self, samples: u32) -> std::result::Result<(), StopReason> {
         let pcm = Arc::new(std::mem::replace(&mut self.frame, Vec::with_capacity(FRAME_LEN)));
         let mic_rate = self.mic.as_ref().map_or(0, |m| m.os_rate);
         let remote_rate = self.remote.os_rate;
+        self.last_rates = (mic_rate, remote_rate);
         // A lost microphone already has its own warning; "microphone silent" would only repeat it.
         let mic_live = self.mic.as_ref().is_some_and(|m| m.state != TrackState::Ended && !m.lost) && !self.muted;
-        if let Some(enc) = &self.encoder {
-            enc.tx
-                .send(EncMsg::Frame { pcm: Arc::clone(&pcm), samples, mic_rate, remote_rate })
-                .map_err(|_| StopReason::Failed("the encoder stopped unexpectedly".into()))?;
+        if let Some(enc) = self.encoder.as_mut() {
+            let frame = EncMsg::Frame { pcm: Arc::clone(&pcm), samples, mic_rate, remote_rate };
+            let gap = |samples: u64| EncMsg::Gap { samples, mic_rate, remote_rate };
+            if enc.queue.offer(frame, u64::from(samples), gap) == Offer::Gone {
+                return Err(StopReason::Failed("the encoder stopped unexpectedly".into()));
+            }
         }
-        if let Some(ana) = &self.analysis {
+        if let Some(ana) = self.analysis.as_mut() {
             // The analysis thread only produces warnings and the speech map; losing it never stops a recording.
-            let _ = ana.tx.send(AnaMsg::Frame { pcm, samples, mic_live });
+            let gap = |samples: u64| AnaMsg::Gap { samples };
+            if self.remote_minimum_due && ana.queue.offer(AnaMsg::RemoteMinimum { rms: self.remote_minimum }, 0, gap) != Offer::Dropped {
+                self.remote_minimum_due = false;
+            }
+            let _ = ana.queue.offer(AnaMsg::Frame { pcm, samples, mic_live }, u64::from(samples), gap);
         }
         Ok(())
     }
@@ -1194,7 +1333,15 @@ impl Mixer {
     }
 
     fn check_disk(&mut self, at: u64) -> std::result::Result<(), StopReason> {
-        match self.platform.free_disk_bytes(&self.dir) {
+        let answer = match &self.space {
+            Some(space) => match space.query(SPACE_WAIT) {
+                Some(answer) => answer,
+                // The drive has not answered yet (`diskNotResponding` follows that query); asked again once it has.
+                None => return Ok(()),
+            },
+            None => self.platform.free_disk_bytes(&self.dir),
+        };
+        match answer {
             Ok(free) if free < LOW_DISK_STOP_BYTES => {
                 self.reporter.clear(WarningCode::LowDisk, at);
                 self.reporter.raise(WarningCode::LowDisk, "Free disk space is critically low; the recording was stopped and saved.", at);
@@ -1215,11 +1362,38 @@ impl Mixer {
         }
     }
 
+    /// `diskNotResponding` (question 32) follows the writer that has not answered longest: the encoder inside a write,
+    /// the analysis's spans waiting for the outbox, the free-space query, or a full queue that has taken nothing.
+    fn watch_disk(&mut self) {
+        let now = Instant::now();
+        let mut stuck = self.encoder_progress.stuck_for(now).max(self.outbox_progress.stuck_for(now));
+        if let Some(space) = &self.space {
+            stuck = stuck.max(space.stuck_for(now));
+        }
+        if let Some(enc) = self.encoder.as_mut() {
+            stuck = stuck.max(enc.queue.stalled_for(now));
+        }
+        if let Some(ana) = self.analysis.as_mut() {
+            stuck = stuck.max(ana.queue.stalled_for(now));
+        }
+        self.disk.update(stuck, now, &mut self.changes);
+        if !self.changes.is_empty() {
+            let at = samples_to_ms(self.recorded);
+            self.apply_changes(at);
+        }
+    }
+
     // ----- finish --------------------------------------------------------------------------------
 
-    fn finish(&mut self, reason: StopReason) -> Result<RecordingInfo> {
+    /// The end (question 32): the last frame is handed over (or joins the gap), the capture devices and keep-awake are
+    /// released at once, and the last writes and the final state go to the closer ([`close`]), which publishes the
+    /// outcome. The mixer watches the closer at most [`Timing::finish_wait`], keeping `diskNotResponding` up to date
+    /// meanwhile; a closer that still waits for the disk then closes the recording alone once the disk answers.
+    fn finish(&mut self, reason: StopReason) {
         tracing::info!(reason = ?reason, samples = self.recorded, "finishing the recording");
         self.reporter.update(|s| s.phase = crate::ipc::Phase::Stopping);
+        // The output warnings of the remote source end with the recording (question 15).
+        self.forget_conditions(samples_to_ms(self.recorded));
         if !self.frame.is_empty() {
             let samples = (self.frame.len() / 2) as u32;
             self.frame.resize(FRAME_LEN, 0.0);
@@ -1227,26 +1401,45 @@ impl Mixer {
                 tracing::warn!("the last frame could not be encoded");
             }
         }
-        if let Some(enc) = &self.encoder {
-            let _ = enc.tx.send(EncMsg::Finish);
-        }
-        if let Some(ana) = &self.analysis {
-            let _ = ana.tx.send(AnaMsg::Finish);
-        }
         self.stop_sources();
-        let analysis: AnalysisReport = match self.analysis.take().and_then(|mut a| a.join.take()) {
-            Some(join) => join.join().unwrap_or_default(),
-            None => AnalysisReport::default(),
-        };
-        let encoder: Result<EncoderReport> = match self.encoder.take().and_then(|mut e| e.join.take()) {
-            Some(join) => join.join().unwrap_or_else(|_| Err(PipelineError::Codec("encoder thread panicked".into()))),
-            None => Err(PipelineError::Codec("encoder missing".into())),
-        };
         if let Err(e) = self.platform.set_keep_awake(false) {
             tracing::warn!(error = %e, "could not release keep-awake");
         }
-        // The status goes back to idle in `run`, once the outcome is published.
-        self.finalize(&reason, &analysis, encoder)
+        // The free-space thread ends once its request channel is gone (a query stuck on the drive, once it returns).
+        self.space = None;
+        let completion = Completion {
+            outbox: Arc::clone(&self.outbox),
+            reporter: Arc::clone(&self.reporter),
+            shared: Arc::clone(&self.shared),
+            recording_id: self.recording_id.clone(),
+            reason,
+            recorded: self.recorded,
+            rates: self.last_rates,
+            min_keep_seconds: self.config.min_keep_seconds,
+            vad_enabled: self.config.vad_enabled,
+            encoder: self.encoder.take(),
+            analysis: self.analysis.take(),
+            _writing: self.writing.take().unwrap_or_else(|| WritingGuard::new(&self.recording_id)),
+        };
+        let Some(closer) = close::start(completion) else {
+            // Closed on this thread already.
+            return;
+        };
+        // Stored before the mixer can end, so the session counts as closed only once the closer has ended too.
+        *lock(&self.shared.closer) = Some(closer);
+        let deadline = Instant::now() + self.timing.finish_wait;
+        while !self.shared.closer_done() {
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    recording = %self.recording_id,
+                    waited_ms = self.timing.finish_wait.as_millis() as u64,
+                    "the disk is not answering; the recording is closed as soon as it answers"
+                );
+                return;
+            }
+            self.watch_disk();
+            std::thread::sleep(CLOSE_STEP);
+        }
     }
 
     /// Stop every capture thread and wait until they ended (draining their messages meanwhile). A thread
@@ -1286,44 +1479,6 @@ impl Mixer {
                 h.detach();
             }
         }
-    }
-
-    fn finalize(&mut self, reason: &StopReason, analysis: &AnalysisReport, encoder: Result<EncoderReport>) -> Result<RecordingInfo> {
-        let id = self.recording_id.clone();
-        let failure = match (reason, &encoder) {
-            (StopReason::Failed(message), _) => Some(message.clone()),
-            (_, Err(e)) => Some(format!("could not write the recording: {e}")),
-            _ => None,
-        };
-        if let Some(message) = failure {
-            return recover::finalize_interrupted(&self.outbox, &id, &message, false)?
-                .ok_or_else(|| PipelineError::NotFound(format!("recording {id}")));
-        }
-        let duration_ms = samples_to_ms(self.recorded);
-        let min_keep = u64::from(self.config.min_keep_seconds) * RATE_U;
-        if self.recorded < min_keep {
-            let mut outbox = lock(&self.outbox);
-            let mut info = outbox.get_recording(&id)?.ok_or_else(|| PipelineError::NotFound(format!("recording {id}")))?;
-            outbox.delete_recording(&id)?;
-            info.duration_ms = duration_ms;
-            info.state = RecordingState::SavedLocal;
-            info.segment_count = 0;
-            info.bytes = 0;
-            info.last_error = Some(format!("Discarded: shorter than {} s.", self.config.min_keep_seconds));
-            tracing::info!(recording = %id, duration_ms, "short recording discarded");
-            return Ok(info);
-        }
-        let patch = RecordingPatch {
-            state: Some(RecordingState::SavedLocal),
-            duration_ms: Some(duration_ms),
-            speech_ms: self.config.vad_enabled.then_some(analysis.speech_ms),
-            last_error: analysis.empty.then(|| "The recording is silent on both channels.".to_string()),
-            ..Default::default()
-        };
-        let mut outbox = lock(&self.outbox);
-        outbox.update_recording(&id, &patch)?;
-        tracing::info!(recording = %id, duration_ms, "recording saved");
-        outbox.get_recording(&id)?.ok_or_else(|| PipelineError::NotFound(format!("recording {id}")))
     }
 }
 
@@ -1383,7 +1538,7 @@ mod tests {
     #[test]
     fn a_block_stamped_far_in_the_future_continues_after_the_previous_one() {
         const START: u64 = 1_000_000_000;
-        let mut track = Track::new(Role::Mic, 0, "mic".into(), 48_000, 0);
+        let mut track = Track::new(Role::Mic, 0, "mic".into(), SourceKind::Microphone, 48_000, 0);
         track.on_block(&mono_block(START, 0.5), START, 0, 480);
         assert_eq!(track.buf.end, 480);
         // One hour ahead of the clock: a broken device timestamp, not a real gap.
@@ -1398,7 +1553,7 @@ mod tests {
     #[test]
     fn empty_blocks_do_not_wake_a_track_and_non_finite_samples_become_silence() {
         const START: u64 = 1_000_000_000;
-        let mut track = Track::new(Role::Remote, 0, "app".into(), 48_000, 0);
+        let mut track = Track::new(Role::Remote, 0, "app".into(), SourceKind::ProcessTree, 48_000, 0);
         let empty = AudioBlock { samples: Vec::new(), channels: 2, sample_rate: 48_000, timestamp_ns: START, flags: Default::default() };
         track.on_block(&empty, START, 0, 0);
         assert_eq!(track.state, TrackState::Waiting, "no audio, no proof of life");
@@ -1416,7 +1571,7 @@ mod tests {
     #[test]
     fn a_lost_track_stops_holding_the_frontier_until_it_delivers() {
         const START: u64 = 1_000_000_000;
-        let init = TrackInit { gen: 0, label: "mic".into(), rate: 0, lost: true };
+        let init = TrackInit { gen: 0, label: "mic".into(), kind: SourceKind::Microphone, rate: 0, lost: true };
         let mut track = Track::from_init(Role::Mic, init, 0);
         assert!(!track.blocking(), "a missing microphone does not hold the timeline");
         assert!(track.lost);

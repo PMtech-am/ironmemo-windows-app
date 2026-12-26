@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use audio_pipeline::impls::engine::Engine;
+use audio_pipeline::impls::engine::{Engine, Timing};
 use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::impls::synthetic::{Signal, SourceScript, SpeechClip, SyntheticPlatform, SyntheticPlatformBuilder};
 use audio_pipeline::ipc::Phase;
@@ -40,6 +40,28 @@ impl Collector {
             .into_iter()
             .filter_map(|e| match e {
                 AppEvent::Warning(w) if w.code == code && w.active => Some(w),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every clear (inactive warning event) of `code`.
+    pub fn cleared(&self, code: WarningCode) -> Vec<Warning> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                AppEvent::Warning(w) if w.code == code && !w.active => Some(w),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(at_ms, active)` of every event of warning `code`, in order.
+    pub fn warning_events(&self, code: WarningCode) -> Vec<(u64, bool)> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                AppEvent::Warning(w) if w.code == code => Some((w.at_ms, w.active)),
                 _ => None,
             })
             .collect()
@@ -121,7 +143,11 @@ impl Rig {
         tweak(&mut cfg);
         let db = cfg.database_path.clone();
         let outbox = SqliteOutbox::open(&db).expect("outbox");
-        let engine = Engine::new(platform.clone(), Box::new(outbox), events.clone(), cfg).expect("engine");
+        let mut engine = Engine::new(platform.clone(), Box::new(outbox), events.clone(), cfg).expect("engine");
+        // Unpaced sources keep the queues to the encoder and the analysis full, and on a loaded machine a slow SQLite
+        // commit is no stalled disk: the rig's writers count as not answering only after 30 s (question 32). The tests
+        // of a stalled disk set their own deadlines.
+        engine.set_timing(Timing { disk_stall_after: Duration::from_secs(30), ..Timing::default() });
         Self { platform, engine, events, dir, db, gate: Duration::ZERO, paused_since: None, paused_total: Duration::ZERO }
     }
 

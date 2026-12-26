@@ -427,6 +427,14 @@ impl Worker {
                         if !self.send(MixerMsg::Health { role: self.role, gen: self.gen, health: other, at_ns }) {
                             return Exit::Stop;
                         }
+                        // Output mute, volume and compensation of the remote source, polled with its health (revision 2,
+                        // questions 15 and 16).
+                        if self.role == Role::Remote {
+                            let conditions = source.conditions();
+                            if !self.send(MixerMsg::Conditions { gen: self.gen, conditions, at_ns }) {
+                                return Exit::Stop;
+                            }
+                        }
                     }
                 }
             }
