@@ -261,10 +261,10 @@ def walk_main(page: Page, base: str) -> None:
 def walk_onboarding(page: Page, base: str) -> None:
     print("main window: onboarding")
     page.goto(f"{base}/index.html?scenario=first-run")
-    page.wait_for_selector("#onb #onbLogin", timeout=15000)
+    page.wait_for_selector('#onb [data-method="browser"]', timeout=15000)
     page.wait_for_timeout(300)
     shot(page, "onboarding-1-sign-in")
-    page.click("#onbLogin")
+    page.click('#onb [data-method="browser"]')
     page.wait_for_selector("#onbMic", timeout=6000)
     page.click("#onbMic")
     page.wait_for_timeout(2000)

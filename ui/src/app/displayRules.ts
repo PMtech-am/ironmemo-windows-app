@@ -1,6 +1,6 @@
-// The words for a recording's state and for command errors (WP2a2). Plain TypeScript with type-only imports, so
-// `node --test ui/tests/displayRules.test.ts` runs it without a build.
-import type { IpcError, RecordingInfo } from '../contract/ipc';
+// The words for a recording's state, for upload and command errors (WP2a2, founder answers 30, 33, 17). Plain
+// TypeScript with type-only imports, so `node --test ui/tests/displayRules.test.ts` runs it without a build.
+import type { IpcError, PlatformCapabilities, RecordingInfo, Settings } from '../contract/ipc';
 import type { Dict } from '../i18n';
 
 // The `lastError` texts of the start-up repair of recordings a crash left open (recover.rs): repaired, or not.
@@ -87,4 +87,46 @@ export function commandErrorText(t: Dict, e: IpcError): string {
     if (known) return t.refusals[known[1]];
   }
   return t.errors[e.code] ?? e.message;
+}
+
+/**
+ * `lastError` of an upload parked because the sign-in expired (founder answer 30 А): the exact text of the upload
+ * engine's `SESSION_EXPIRED_MESSAGE` (crates/audio-pipeline/src/impls/uploader.rs, added in this round).
+ */
+export const SESSION_EXPIRED_UPLOAD = 'Your session has expired. Sign in and press Upload to send this recording.';
+
+// The texts an upload parked by a sign-in change carries in `lastError` (D122 pattern: matched exactly): the expired
+// session above, the account-changed text (uploader.rs ACCOUNT_CHANGED_MESSAGE) and the sign-out and sign-in texts
+// (src-tauri/src/services.rs SIGNED_OUT_MESSAGE, SIGNED_IN_MESSAGE). Each gets the window's words.
+const UPLOAD_TEXTS: ReadonlyArray<readonly [string, keyof Dict['uploadErrors']]> = [
+  [SESSION_EXPIRED_UPLOAD, 'sessionExpired'],
+  ['The sign-in changed during the upload. Check which account is signed in and press Upload to send this recording.', 'accountChanged'],
+  ['Signed out. Sign in and press Upload to send this recording.', 'signedOut'],
+  ['You signed in. Press Upload to send this recording to the account that is signed in now.', 'signedIn'],
+];
+
+/**
+ * The error of a failed upload (`lastError`) in the window's words: the precise text of a sign-in change above, any
+ * other text as the engine wrote it (English, D47); null when there is none.
+ */
+export function uploadErrorText(t: Dict, lastError: string | null): string | null {
+  if (!lastError || !lastError.trim()) return null;
+  const known = UPLOAD_TEXTS.find(([message]) => message === lastError);
+  return known ? t.uploadErrors[known[1]] : lastError;
+}
+
+/**
+ * The warning next to the recordings folder when other users of this PC can read it (founder answer 33): the shell
+ * computes `recordingsDirShared` from the folder's access list on every read.
+ */
+export function sharedFolderWarning(t: Dict, settings: Pick<Settings, 'recordingsDirShared'> | null): string | null {
+  return settings?.recordingsDirShared === true ? t.settings.folderShared : null;
+}
+
+/**
+ * The hint near the microphone choice in a remote desktop session (founder answer 17 Б): the microphone may not be
+ * passed through, so the connection's microphone redirection is worth checking.
+ */
+export function remoteSessionHint(t: Dict, caps: Pick<PlatformCapabilities, 'remoteSession'> | null): string | null {
+  return caps?.remoteSession === true ? t.mic.remoteHint : null;
 }

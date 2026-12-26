@@ -2,9 +2,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SelfTestKind } from '../contract/ipc';
 import { VuMeters } from './components';
+import { remoteSessionHint } from './displayRules';
 import { call } from './ipc';
+import { openMicrophonePrivacy } from './microphones';
 import { useModel } from './model';
 import { initialMic } from './RecordTab';
+import { SignInFlow } from './SignIn';
+import { canSignIn } from './signInRules';
 
 type TestState = { phase: 'idle' } | { phase: 'running'; left: number } | { phase: 'ok' } | { phase: 'fail'; text: string };
 
@@ -22,23 +26,15 @@ function Steps({ step }: { step: number }) {
 function StepLogin({ next }: { next: () => void }) {
   const m = useModel();
   const { t, account } = m;
-  const [waiting, setWaiting] = useState(false);
   const signedIn = account?.signedIn === true;
+  // A sign-in made in this step moves on by itself; one from before (the sound check re-run from Settings) waits for
+  // "Next".
+  const signedInBefore = useRef(signedIn).current;
   useEffect(() => {
-    if (waiting && signedIn) {
-      const id = setTimeout(next, 700);
-      return () => clearTimeout(id);
-    }
-    return undefined;
-  }, [waiting, signedIn, next]);
-  const login = async () => {
-    try {
-      await call('login');
-      setWaiting(true);
-    } catch (err) {
-      m.fail(err);
-    }
-  };
+    if (!signedIn || signedInBefore) return undefined;
+    const id = setTimeout(next, 700);
+    return () => clearTimeout(id);
+  }, [signedIn, signedInBefore, next]);
   const local = async () => {
     if (await m.updateSettings({ localMode: true })) next();
   };
@@ -47,16 +43,14 @@ function StepLogin({ next }: { next: () => void }) {
       <h2>{t.onboarding.step1Title}</h2>
       <p className="muted">{t.onboarding.step1Text}</p>
       {signedIn ? (
-        <p className="check">✓ {t.onboarding.signedIn}</p>
-      ) : waiting ? (
-        <p className="muted" role="status">
-          {t.onboarding.waitingLogin}
+        <p className="check" id="onbSignedIn" role="status">
+          ✓ {account?.email ? t.signIn.signedInAs(account.email) : t.onboarding.signedIn}
         </p>
+      ) : canSignIn(account) ? (
+        <SignInFlow />
+      ) : account ? (
+        <p className="muted">{t.onboarding.loginUnavailable}</p>
       ) : null}
-      <button type="button" className="btn primary" id="onbLogin" disabled={!account?.loginAvailable || signedIn} onClick={() => void login()}>
-        {t.onboarding.login}
-      </button>
-      {account && !account.loginAvailable && <p className="muted">{t.onboarding.loginUnavailable}</p>}
       {signedIn ? (
         <button type="button" className="btn" id="onbNext1" onClick={next}>
           {t.common.next}
@@ -95,6 +89,7 @@ function StepSound({ next }: { next: () => void }) {
   };
   // Below build 19041 there is no single-app capture: the clip checks "All PC audio" and says so.
   const pcOnly = m.caps?.processCapture === 'unavailable';
+  const remote = remoteSessionHint(t, m.caps);
   const runClip = async () => {
     setClip({ phase: 'running', left: 0 });
     const kind: SelfTestKind = pcOnly ? 'systemLoopback' : 'processLoopback';
@@ -130,6 +125,19 @@ function StepSound({ next }: { next: () => void }) {
       <p id="onbStatus" className={mic.phase === 'ok' ? 'check' : mic.phase === 'fail' ? 'err-text' : 'muted'} role="status">
         {micLine}
       </p>
+      {mic.phase === 'fail' && (
+        <>
+          {remote && (
+            <p className="muted" id="onbRemoteHint">
+              {remote}
+            </p>
+          )}
+          {/* Windows may keep the microphone from desktop apps (founder answer 10): its privacy page, nothing else. */}
+          <button type="button" className="btn" id="onbMicPrivacy" onClick={() => void openMicrophonePrivacy(call).catch(m.fail)}>
+            {t.mic.privacySettings}
+          </button>
+        </>
+      )}
       <p id="onbStatus2" className={clip.phase === 'ok' ? 'check' : clip.phase === 'fail' ? 'err-text' : 'muted'} role="status">
         {clipLine}
       </p>

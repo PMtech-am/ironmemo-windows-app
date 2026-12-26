@@ -7,6 +7,7 @@ import { ModelProvider, useModel, type Tab } from './model';
 import { Onboarding } from './Onboarding';
 import { RecordTab } from './RecordTab';
 import { SettingsTab } from './SettingsTab';
+import { SignInSheet } from './SignIn';
 
 function creditsPill(t: Dict, account: Account | null): { text: string; gray: boolean } {
   if (!account || !account.signedIn) return { text: t.header.local, gray: true };
@@ -83,6 +84,7 @@ function Shell() {
         </div>
       )}
       {m.ready && m.onboarding && <Onboarding />}
+      {m.ready && m.signInOpen && !m.onboarding && <SignInSheet />}
     </div>
   );
 }

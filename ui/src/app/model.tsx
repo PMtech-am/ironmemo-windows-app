@@ -7,6 +7,7 @@ import type {
   AppSource,
   IpcError,
   Levels,
+  LoginState,
   MicrophoneInfo,
   Phase,
   PlatformCapabilities,
@@ -17,13 +18,12 @@ import type {
   UploadProgress,
   View,
   Warning,
-  WarningCode,
 } from '../contract/ipc';
 import { dictionary, I18nContext, resolveLang, type Dict, type Lang } from '../i18n';
 import { commandErrorText } from './displayRules';
 import { endOfRecordingNotice } from './endOfRecording';
 import { call, initialView, isEngineMissing, onAppEvent, toIpcError } from './ipc';
-import { mergeStatusWarnings } from './warnings';
+import { mergeStatusWarnings, warningRank } from './warnings';
 
 export type Tab = 'record' | 'history' | 'settings';
 
@@ -41,26 +41,6 @@ const IDLE: RecorderStatus = {
   bookmarkCount: 0,
   warnings: [],
 };
-
-/** Most important first (docs/05 3.2: one banner at a time, the most important on top). */
-const WARNING_ORDER: WarningCode[] = [
-  'sourceExited',
-  'silenceFromSource',
-  'sourceSilentWhilePlaying',
-  'exclusiveMode',
-  'microphoneLost',
-  'durationLimitReached',
-  'lowDisk',
-  'durationLimitSoon',
-  'lowCredits',
-  'deviceChanged',
-  'microphoneSilent',
-  'speakerEcho',
-  'bluetoothMic',
-  'offline',
-  'uploadFailed',
-  'processCaptureUnavailable',
-];
 
 export function isActive(phase: Phase): boolean {
   return phase !== 'idle';
@@ -113,6 +93,10 @@ export interface Model {
   caps: PlatformCapabilities | null;
   settings: Settings | null;
   account: Account | null;
+  /** The latest sign-in progress from AppEvent::Login (the sign-in flow follows the states that arrive after it opens). */
+  login: LoginState | null;
+  /** The sign-in sheet is open (Settings, the saved card, the session-expired banner open it). */
+  signInOpen: boolean;
   status: RecorderStatus;
   /** performance.now() when `status` arrived (timer interpolation). */
   statusAt: number;
@@ -157,6 +141,8 @@ export interface Model {
   markNoticeCopied(): void;
   showOnboarding(): void;
   finishOnboarding(): void;
+  openSignIn(): void;
+  closeSignIn(): void;
 }
 
 const ModelContext = createContext<Model | null>(null);
@@ -178,6 +164,8 @@ export function ModelProvider({ children }: { children: ReactNode }) {
   const [caps, setCaps] = useState<PlatformCapabilities | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
+  const [login, setLogin] = useState<LoginState | null>(null);
+  const [signInOpen, setSignInOpen] = useState(false);
   const [status, setStatus] = useState<RecorderStatus>(IDLE);
   const [statusAt, setStatusAt] = useState(() => performance.now());
   const [sources, setSources] = useState<AppSource[]>([]);
@@ -386,8 +374,13 @@ export function ModelProvider({ children }: { children: ReactNode }) {
     [announceEnd, setSaved],
   );
 
+  const openSignIn = useCallback(() => setSignInOpen(true), []);
+  const closeSignIn = useCallback(() => setSignInOpen(false), []);
+
   const navigate = useCallback((view: View) => {
     if (view === 'onboarding') {
+      // The first-run dialog has its own sign-in step: one sign-in flow at a time.
+      setSignInOpen(false);
       setOnboarding(true);
       return;
     }
@@ -437,6 +430,9 @@ export function ModelProvider({ children }: { children: ReactNode }) {
           break;
         case 'account':
           setAccount(event.data);
+          break;
+        case 'login':
+          setLogin(event.data);
           break;
         case 'navigate':
           navigate(event.data);
@@ -517,7 +513,7 @@ export function ModelProvider({ children }: { children: ReactNode }) {
     () =>
       Object.values(warningMap)
         .filter((w) => w.active && !hidden.has(warningKey(w)))
-        .sort((x, y) => WARNING_ORDER.indexOf(x.code) - WARNING_ORDER.indexOf(y.code)),
+        .sort((x, y) => warningRank(x.code) - warningRank(y.code)),
     [warningMap, hidden],
   );
 
@@ -530,6 +526,8 @@ export function ModelProvider({ children }: { children: ReactNode }) {
     caps,
     settings,
     account,
+    login,
+    signInOpen,
     status,
     statusAt,
     sources,
@@ -567,11 +565,16 @@ export function ModelProvider({ children }: { children: ReactNode }) {
     dismissWarning: (w) => setHidden((h) => new Set(h).add(warningKey(w))),
     setConsent,
     markNoticeCopied: () => setNoticeCopied(true),
-    showOnboarding: () => setOnboarding(true),
+    showOnboarding: () => {
+      setSignInOpen(false);
+      setOnboarding(true);
+    },
     finishOnboarding: () => {
       setOnboarding(false);
       setTab('record');
     },
+    openSignIn,
+    closeSignIn,
   };
 
   return (

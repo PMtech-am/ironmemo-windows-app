@@ -3,8 +3,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import type { IpcError, RecordingInfo } from '../src/contract/ipc.ts';
-import { commandErrorText, interruptedText, stoppedByError } from '../src/app/displayRules.ts';
+import type { IpcError, PlatformCapabilities, RecordingInfo, Settings } from '../src/contract/ipc.ts';
+import {
+  commandErrorText,
+  interruptedText,
+  remoteSessionHint,
+  SESSION_EXPIRED_UPLOAD,
+  sharedFolderWarning,
+  stoppedByError,
+  uploadErrorText,
+} from '../src/app/displayRules.ts';
 import { en } from '../src/i18n/en.ts';
 import { ru } from '../src/i18n/ru.ts';
 
@@ -203,4 +211,86 @@ test('start with Windows and self-test refusals get their own words', () => {
   }
   assert.ok(ru.refusals.elevatedAutostart.startsWith('Автозапуск нельзя включить'));
   assert.equal(commandErrorText(ru, error('invalidState', 'a recording is already in progress')), ru.errors.invalidState);
+});
+
+// Founder answer 30 А: an upload parked because the sign-in expired. The upload engine's text is a Rust constant the
+// upload leaf adds in this round (uploader.rs SESSION_EXPIRED_MESSAGE); once it is there, the window's copy must match it.
+const UPLOADER_RS = 'crates/audio-pipeline/src/impls/uploader.rs';
+const SESSION_EXPIRED_TEXT = 'Your session has expired. Sign in and press Upload to send this recording.';
+
+test("the session-expired upload text is shown in the window's words", () => {
+  assert.equal(SESSION_EXPIRED_UPLOAD, SESSION_EXPIRED_TEXT);
+  if (rustSource(UPLOADER_RS).includes('SESSION_EXPIRED_MESSAGE')) {
+    assert.equal(rustText(UPLOADER_RS, 'SESSION_EXPIRED_MESSAGE'), SESSION_EXPIRED_UPLOAD);
+  }
+  assert.equal(uploadErrorText(ru, SESSION_EXPIRED_TEXT), 'Сессия истекла. Войдите и нажмите «Отправить в IronMemo», чтобы отправить эту запись.');
+  assert.equal(
+    uploadErrorText(en, SESSION_EXPIRED_TEXT),
+    'Your session has expired. Sign in and press “Upload to IronMemo” to send this recording.',
+  );
+  // The text names the button the saved card shows.
+  assert.ok(uploadErrorText(ru, SESSION_EXPIRED_TEXT)?.includes(`«${ru.saved.upload}»`));
+  assert.ok(uploadErrorText(en, SESSION_EXPIRED_TEXT)?.includes(`“${en.saved.upload}”`));
+  // Matched exactly (D122): a changed text stays as the engine wrote it.
+  assert.equal(uploadErrorText(ru, `${SESSION_EXPIRED_TEXT} `), `${SESSION_EXPIRED_TEXT} `);
+  assert.equal(uploadErrorText(ru, SESSION_EXPIRED_TEXT.toLowerCase()), SESSION_EXPIRED_TEXT.toLowerCase());
+});
+
+test("the other sign-in upload texts are shown in the window's words", () => {
+  const cases: Array<[string, keyof typeof ru.uploadErrors]> = [
+    [rustText(UPLOADER_RS, 'ACCOUNT_CHANGED_MESSAGE'), 'accountChanged'],
+    [rustText('src-tauri/src/services.rs', 'SIGNED_OUT_MESSAGE'), 'signedOut'],
+    [rustText('src-tauri/src/services.rs', 'SIGNED_IN_MESSAGE'), 'signedIn'],
+  ];
+  for (const [message, key] of cases) {
+    assert.equal(uploadErrorText(ru, message), ru.uploadErrors[key], message);
+    assert.equal(uploadErrorText(en, message), en.uploadErrors[key], message);
+    assert.match(ru.uploadErrors[key], /«Отправить в IronMemo»/, key);
+  }
+});
+
+test('an upload error without a known text stays as the engine wrote it', () => {
+  assert.equal(uploadErrorText(ru, 'network error: connection reset'), 'network error: connection reset');
+  assert.equal(uploadErrorText(ru, null), null);
+  assert.equal(uploadErrorText(en, ''), null);
+  assert.equal(uploadErrorText(en, '   '), null);
+});
+
+function settings(extra: Partial<Settings>): Pick<Settings, 'recordingsDirShared'> {
+  return { recordingsDirShared: false, ...extra };
+}
+
+test('the shared-folder warning shows only for a shared recordings folder', () => {
+  assert.equal(
+    sharedFolderWarning(ru, settings({ recordingsDirShared: true })),
+    'Записи в этой папке могут читать другие пользователи этого ПК. Лучше выбрать личную папку, например в «Документах».',
+  );
+  assert.equal(sharedFolderWarning(en, settings({ recordingsDirShared: true })), en.settings.folderShared);
+  assert.match(en.settings.folderShared, /other users of this PC/i);
+  assert.match(en.settings.folderShared, /private folder/);
+  assert.equal(sharedFolderWarning(ru, settings({ recordingsDirShared: false })), null);
+  assert.equal(sharedFolderWarning(ru, null), null, 'before the settings arrive');
+});
+
+function caps(remoteSession: boolean): PlatformCapabilities {
+  return { osBuild: 26100, processCapture: 'official', systemOutputCapture: true, remoteSession };
+}
+
+test('the remote-session hint shows only in a remote session', () => {
+  assert.equal(
+    remoteSessionHint(ru, caps(true)),
+    'Это сеанс удалённого рабочего стола: микрофон в нём может не передаваться. Проверьте перенаправление микрофона в настройках подключения.',
+  );
+  assert.equal(remoteSessionHint(en, caps(true)), en.mic.remoteHint);
+  assert.match(en.mic.remoteHint, /remote desktop session/);
+  assert.match(en.mic.remoteHint, /microphone redirection/);
+  assert.equal(remoteSessionHint(ru, caps(false)), null);
+  assert.equal(remoteSessionHint(en, null), null, 'before the capabilities arrive');
+});
+
+test('the ducking help names the Windows setting that turns it off', () => {
+  assert.match(ru.settings.duckingText, /Панель управления → Звук → вкладка «Связь» → «Действие не требуется»/);
+  assert.match(en.settings.duckingText, /Control Panel → Sound → Communications tab → “Do nothing”/);
+  assert.match(ru.settings.duckingText, /приглушает/);
+  assert.match(en.settings.duckingText, /lowering them for calls/);
 });
