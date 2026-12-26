@@ -129,7 +129,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-insta
 DisplayName в HKCU/HKLM, ключ `HKCU\Software\Oxford Construction LLC\IronMemo Recorder`, ключ схемы
 `ironmemo`, ярлыки, значение автозапуска, которое удалятор стирает по имени). Дальше: `setup.exe /S` в Job
 Object → ожидание по дескриптору → запуск установленного exe с `IRONMEMO_DATA_DIR` (по умолчанию
-`D:\CLAUDE PROJECT\Temp\ironmemo-win\silent-install-data`) и `WEBVIEW2_USER_DATA_FOLDER` внутри неё →
+`D:\CLAUDE PROJECT\Temp\ironmemo-win\silent-install-data`) и `WEBVIEW2_USER_DATA_FOLDER` внутри неё, с
+`IRONMEMO_TEST_MODE=1` и файлом-меткой `.ironmemo-test-data` в этой папке (без них выпускная сборка папку не
+берёт, D130) →
 PID жив все 10 с (`-AliveSeconds`, как в TEST.md §6) → контроль пробы Restart Manager (пока приложение работает,
 она обязана показать его PID) → остановка `TerminateProcess` по сохранённому дескриптору (никогда по имени образа) →
 тест закрывает свои дескрипторы и ждёт, пока Restart Manager 10 проверок подряд (5 с) не видит ни одного процесса,
