@@ -6,7 +6,12 @@
 //! * Each attempt assembles the upload copy ([`assemble_upload_copy`]; silence compaction is on by default
 //!   like the `vadCompaction` setting, see [`UploaderHandle::set_vad_compaction`]), calls
 //!   `upload(request, progress)` and emits throttled `uploadProgress` events. The staging copy is removed
-//!   after every attempt (it is rebuilt byte-identically on the next one).
+//!   after every attempt (it is rebuilt byte-identically on the next one): the compaction flag is pinned at a job's
+//!   first attempt and kept in the journal across restarts ([`UploadJournal::pinned_compaction`]; decision D42, and a
+//!   resumed upload in parts would mix parts of two copies otherwise).
+//! * From assembly until the backend returns, the staging copy is held open without write or delete sharing (founder,
+//!   question 33 В): no other program can change, replace or delete it between its hash and the last byte sent. The
+//!   hold re-reads the copy once and checks its size and SHA-256 against the request.
 //! * `Uploaded` → job removed, recording `uploaded` with its `remote_id`.
 //! * `RetryLater` (and transient errors: network, file system) → exponential
 //!   backoff with the backend's resume state stored: 500 ms doubling up to 30 s for the first 6 attempts like
@@ -35,6 +40,10 @@
 //!   worker notes the account generation when a server attempt starts; once it changes, [`account_changed`] tells the
 //!   backend (on the worker thread) to send nothing more for that attempt, and the retry it reports is parked
 //!   instead, so an upload started under one sign-in never continues with another sign-in's credential.
+//! * Founder, question 30: when the backend notes that its attempt stopped because the stored sign-in expired
+//!   ([`note_session_expired`]; the IronMemo backend asks [`crate::TokenProvider::session_expired`]), the job is parked
+//!   with [`SESSION_EXPIRED_MESSAGE`] instead of [`ACCOUNT_CHANGED_MESSAGE`], and while the session stays expired a
+//!   later job without a credential is parked with the same text instead of "Sign in to upload this recording.".
 //! * [`UploaderHandle::shutdown`] stops and joins; the attempt in flight is told to stop (D90) and its job goes back
 //!   to `queued` with the resume state the backend reported, without counting an attempt. Dropping the handle only
 //!   signals the stop and lets the thread end on its own.
@@ -44,12 +53,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use crate::impls::export::{assemble_upload_copy, is_integrity_error, LOCAL_BACKEND_ID};
 use crate::impls::util::{lock, unix_ms};
@@ -85,6 +97,11 @@ pub(crate) const PARKED: i64 = i64::MAX;
 /// given (an expired sign-in was removed, for example).
 pub const ACCOUNT_CHANGED_MESSAGE: &str =
     "The sign-in changed during the upload. Check which account is signed in and press Upload to send this recording.";
+/// `lastError` of an upload parked because the stored sign-in expired (founder, question 30): during the attempt, or
+/// for a later job while the session stays expired.
+pub const SESSION_EXPIRED_MESSAGE: &str = "Your session has expired. Sign in and press Upload to send this recording.";
+/// `lastError` given to the transient retry when the staging copy no longer matches its hash before it is sent.
+const COPY_CHANGED_MESSAGE: &str = "The upload copy changed before it was sent; it is assembled again.";
 /// `lastError` of an upload whose recording has no complete audio: no segment, or one that was never sealed (D87).
 pub const NO_COMPLETE_AUDIO_MESSAGE: &str = "This recording has no complete audio; export what is left or delete it.";
 /// `lastError` given at start to a recording whose parked job holds no message of its own (D89).
@@ -127,6 +144,12 @@ pub trait UploadJournal: Outbox {
 
     /// Number of recordings in state `failed` (the `uploadFailed` warning, D91).
     fn failed_recordings(&self) -> Result<usize>;
+
+    /// The compaction flag the job of `recording_id` uploads with: the one stored at its first attempt, or `current`,
+    /// which is stored now (decision D42: every attempt of a job sends the same bytes, also after a restart; a resumed
+    /// upload in parts would mix parts of two copies otherwise). Kept while the job lives with the same backend; a park
+    /// of the server jobs (D70) and a new backend forget it. Without a job, `current`.
+    fn pinned_compaction(&mut self, recording_id: &str, current: bool) -> Result<bool>;
 }
 
 /// The generation a server attempt started under and the source to compare it with.
@@ -140,6 +163,9 @@ thread_local! {
     /// `Some(true)` once a backend noted a transport failure during the attempt on this thread, `None` outside one
     /// (D91).
     static ATTEMPT_TRANSPORT: Cell<Option<bool>> = const { Cell::new(None) };
+    /// `Some(true)` once a backend noted that the attempt on this thread stopped because the stored sign-in expired,
+    /// `None` outside one (founder, question 30).
+    static ATTEMPT_EXPIRED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether the uploader stopped the attempt running on this thread: shutdown, or a cancel of its recording (D90).
@@ -158,6 +184,15 @@ pub fn note_transport_failure() {
     }
 }
 
+/// A backend reports that the attempt on this thread stopped because the stored sign-in expired
+/// ([`crate::TokenProvider::session_expired`]): the uploader parks the job with [`SESSION_EXPIRED_MESSAGE`] instead of
+/// the account-changed or sign-in text (founder, question 30). Outside an attempt it does nothing.
+pub fn note_session_expired() {
+    if ATTEMPT_EXPIRED.get().is_some() {
+        ATTEMPT_EXPIRED.set(Some(true));
+    }
+}
+
 /// Whether the sign-in changed since the upload attempt running on this thread started. Backends ask before every
 /// request with the credential and while the file goes out; outside an attempt, for local exports and for an
 /// uploader started without a generation source it is always `false`.
@@ -166,11 +201,13 @@ pub fn account_changed() -> bool {
 }
 
 /// Sets the attempt account of this thread for its lifetime and restores the previous one on drop (also after a
-/// panic that `catch_unwind` stopped); likewise the attempt's stop flag (D90) and its transport-failure note (D91).
+/// panic that `catch_unwind` stopped); likewise the attempt's stop flag (D90), its transport-failure note (D91) and its
+/// expired-session note (question 30).
 pub(crate) struct AttemptAccount {
     account: AttemptSlot,
     abort: Option<Arc<AtomicBool>>,
     transport: Option<bool>,
+    expired: Option<bool>,
 }
 
 impl AttemptAccount {
@@ -186,12 +223,18 @@ impl AttemptAccount {
             account: ATTEMPT_ACCOUNT.replace(slot),
             abort: ATTEMPT_ABORT.replace(abort),
             transport: ATTEMPT_TRANSPORT.replace(Some(false)),
+            expired: ATTEMPT_EXPIRED.replace(Some(false)),
         }
     }
 
     /// Whether a backend noted a transport failure since this guard was entered (D91).
     pub(crate) fn transport_failed(&self) -> bool {
         ATTEMPT_TRANSPORT.get() == Some(true)
+    }
+
+    /// Whether a backend noted since this guard was entered that the stored sign-in expired (question 30).
+    pub(crate) fn session_expired(&self) -> bool {
+        ATTEMPT_EXPIRED.get() == Some(true)
     }
 }
 
@@ -200,7 +243,56 @@ impl Drop for AttemptAccount {
         ATTEMPT_ACCOUNT.set(self.account.take());
         ATTEMPT_ABORT.set(self.abort.take());
         ATTEMPT_TRANSPORT.set(self.transport.take());
+        ATTEMPT_EXPIRED.set(self.expired.take());
     }
+}
+
+/// The staging copy held open from assembly until the backend returns (founder, question 33 В). On Windows the handle
+/// shares only reading: no other program can open the copy for writing, rename it or delete it while it is held,
+/// and this process keeps reading it (the backends open it again for reading). Elsewhere it is a plain read handle;
+/// std has no mandatory lock there.
+struct StagingHold {
+    file: fs::File,
+}
+
+impl StagingHold {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        open_held(path).map(|file| Self { file })
+    }
+
+    /// Whether the held copy has `size` bytes with SHA-256 `sha256_hex`, read through the held handle: the bytes hashed
+    /// when the copy was assembled are the bytes that go out.
+    fn matches(&mut self, size: u64, sha256_hex: &str) -> std::io::Result<bool> {
+        if self.file.metadata()?.len() != size {
+            return Ok(false);
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = self.file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(sha256_hex))
+    }
+}
+
+/// Opens the staging copy for reading and shares it only for reading (Windows `FILE_SHARE_READ`).
+#[cfg(windows)]
+fn open_held(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_SHARE_READ` (winnt.h): other handles may read; opening for writing and deleting are refused.
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// Opens the staging copy for reading.
+#[cfg(not(windows))]
+fn open_held(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 /// Upload queue worker (see the module documentation).
@@ -305,7 +397,8 @@ impl UploaderHandle {
         AccountChange { shared: Arc::clone(&self.shared), message: message.to_string(), finished: false }
     }
 
-    /// Follow the `vadCompaction` setting for the next attempts (default on).
+    /// Follow the `vadCompaction` setting (default on) for jobs that have not made their first attempt yet: a job keeps
+    /// the flag of its first attempt ([`UploadJournal::pinned_compaction`], D42).
     pub fn set_vad_compaction(&self, enabled: bool) {
         self.shared.compaction.store(enabled, Ordering::SeqCst);
     }
@@ -683,7 +776,11 @@ impl Worker {
         self.events.emit(AppEvent::RecordingsChanged);
         tracing::info!(recording = %id, backend = backend.id(), attempt = job.attempts.saturating_add(1), "upload attempt");
 
-        let compaction = self.shared.compaction.load(Ordering::SeqCst);
+        // D42: every attempt of a job sends the same bytes, so the flag of its first attempt stays, also after a restart.
+        let compaction = match self.outbox.pinned_compaction(id, self.shared.compaction.load(Ordering::SeqCst)) {
+            Ok(compaction) => compaction,
+            Err(e) => return (classify(e), Reach::Unknown),
+        };
         let mut request = match assemble_upload_copy(self.outbox.as_ref(), id, compaction) {
             Ok(request) => request,
             // D87: no segment, or one that was never sealed (the start-up repair seals the segments of a crashed
@@ -691,6 +788,29 @@ impl Worker {
             Err(PipelineError::InvalidState(_)) => return (Step::Fail { message: NO_COMPLETE_AUDIO_MESSAGE.into() }, Reach::Unknown),
             Err(e) => return (classify(e), Reach::Unknown),
         };
+        // Question 33 В: from here until the backend returns no other program may change or delete the copy, and what
+        // goes out is what was hashed.
+        let mut hold = match StagingHold::open(&request.file) {
+            Ok(hold) => hold,
+            Err(e) => {
+                remove_staging(&request.file);
+                return (classify(PipelineError::Io(e)), Reach::Unknown);
+            }
+        };
+        match hold.matches(request.file_size, &request.sha256_hex) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(hold);
+                remove_staging(&request.file);
+                tracing::warn!(recording = %id, "the upload copy changed between its hash and the upload; it is assembled again");
+                return (Step::Retry { after_ms: 0, reason: COPY_CHANGED_MESSAGE.into(), resume: None }, Reach::Unknown);
+            }
+            Err(e) => {
+                drop(hold);
+                remove_staging(&request.file);
+                return (classify(PipelineError::Io(e)), Reach::Unknown);
+            }
+        }
         request.resume = job.resume.clone();
         // Noted before the park check: sign-out and sign-in store their park request before the token store moves
         // the generation, so an attempt either sees the request here or started under the old generation and is
@@ -699,6 +819,7 @@ impl Worker {
         let account = if local { None } else { self.account.as_ref().map(|generation| (generation(), Arc::clone(generation))) };
         let started = account.as_ref().map(|(generation, _)| *generation);
         if self.stop_requested() || self.cancel_requested(id) || (!local && self.park_requested()) {
+            drop(hold);
             remove_staging(&request.file);
             return (Step::Interrupted { resume: None }, Reach::Unknown);
         }
@@ -722,12 +843,14 @@ impl Worker {
                 }));
             }
         };
-        let (result, transport_failed) = {
+        let (result, transport_failed, expired) = {
             let attempt = AttemptAccount::enter_abortable(account, Some(Arc::clone(&abort)));
             let result = catch_unwind(AssertUnwindSafe(|| backend.upload(&request, &report)));
-            (result, attempt.transport_failed())
+            (result, attempt.transport_failed(), attempt.session_expired())
         };
         drop(registration);
+        // The last PUT has ended: the copy is released, then removed.
+        drop(hold);
         remove_staging(&request.file);
         let aborted = abort.load(Ordering::SeqCst);
         // D91: whether the server answered. A local export and a stopped attempt say nothing about the network.
@@ -742,6 +865,9 @@ impl Worker {
             Ok(Ok(UploadOutcome::Uploaded(receipt))) => Step::Done(receipt),
             Ok(Ok(UploadOutcome::RetryLater { after_ms, reason, resume })) => Step::Retry { after_ms, reason, resume: Some(resume) },
             Ok(Ok(UploadOutcome::Rejected { code, message })) => Step::Fail { message: rejected_message(&code, &message) },
+            // Question 30: no credential because the stored sign-in expired. The job waits for a new sign-in with the
+            // text that says so (parked like every job that needs a sign-in, its resume state kept).
+            Ok(Err(PipelineError::AuthRequired)) if expired => Step::Fail { message: SESSION_EXPIRED_MESSAGE.into() },
             Ok(Err(e)) => classify(e),
             Err(_) => {
                 tracing::error!(recording = %id, backend = backend.id(), "upload backend panicked");
@@ -750,10 +876,12 @@ impl Worker {
         };
         let step = match step {
             // The backend stopped sending because the sign-in changed (or a retry came back after it changed): the
-            // job waits for the user instead of continuing under the new sign-in.
+            // job waits for the user instead of continuing under the new sign-in. The text of a sign-out or sign-in
+            // comes first; else the backend's note that the stored sign-in expired (question 30); else the change.
             Step::Retry { .. } if self.account_moved(started) => {
-                let message = lock(&self.shared.control).park.clone().unwrap_or_else(|| ACCOUNT_CHANGED_MESSAGE.to_string());
-                tracing::info!(recording = %id, "the sign-in changed during the upload; the job is parked");
+                let fallback = if expired { SESSION_EXPIRED_MESSAGE } else { ACCOUNT_CHANGED_MESSAGE };
+                let message = lock(&self.shared.control).park.clone().unwrap_or_else(|| fallback.to_string());
+                tracing::info!(recording = %id, expired, "the sign-in changed during the upload; the job is parked");
                 Step::Park { message }
             }
             // D90: stopped by the shutdown: back to `queued` with the resume state the backend reported, no attempt
@@ -1087,5 +1215,52 @@ mod tests {
             assert!(account_changed(), "the outer attempt is restored");
         }
         assert!(!account_changed(), "cleared after the attempt");
+    }
+
+    #[test]
+    fn the_expired_session_note_lives_only_inside_an_attempt() {
+        // Question 30: the note of one attempt never reaches the next one, and none is kept outside an attempt.
+        note_session_expired();
+        {
+            let attempt = AttemptAccount::enter(None);
+            assert!(!attempt.session_expired(), "the note outside an attempt does not leak in");
+            note_session_expired();
+            assert!(attempt.session_expired());
+            {
+                let inner = AttemptAccount::enter(None);
+                assert!(!inner.session_expired(), "a nested attempt starts clean");
+            }
+            assert!(attempt.session_expired(), "the outer note is restored");
+        }
+        let attempt = AttemptAccount::enter(None);
+        assert!(!attempt.session_expired(), "every attempt starts clean");
+    }
+
+    #[test]
+    fn the_staging_hold_checks_what_was_hashed() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        fs::create_dir_all(&target).expect("target tmp");
+        let dir = tempfile::Builder::new().prefix("staging-hold").tempdir_in(&target).expect("temp dir");
+        let path = dir.path().join("rec-upload.opus");
+        fs::write(&path, b"OggS staged bytes").expect("write");
+        let sha = hex::encode(Sha256::digest(b"OggS staged bytes"));
+        let mut hold = StagingHold::open(&path).expect("hold");
+        assert!(hold.matches(17, &sha).expect("read"));
+        assert!(hold.matches(17, &sha.to_ascii_uppercase()).expect("read"), "the hash case does not matter");
+        assert!(!hold.matches(18, &sha).expect("read"), "another size");
+        assert!(!hold.matches(17, &"00".repeat(32)).expect("read"), "another hash");
+        // This process still reads the held copy (the backends open it again).
+        assert_eq!(fs::read(&path).expect("read while held"), b"OggS staged bytes");
+        #[cfg(windows)]
+        {
+            // ERROR_SHARING_VIOLATION: neither writing nor deleting while it is held.
+            let write = fs::OpenOptions::new().write(true).open(&path).expect_err("no writer while held");
+            assert_eq!(write.raw_os_error(), Some(32), "{write}");
+            let delete = fs::remove_file(&path).expect_err("no delete while held");
+            assert_eq!(delete.raw_os_error(), Some(32), "{delete}");
+        }
+        drop(hold);
+        fs::OpenOptions::new().write(true).open(&path).expect("writable once released");
+        fs::remove_file(&path).expect("removable once released");
     }
 }

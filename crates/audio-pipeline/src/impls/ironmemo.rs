@@ -16,7 +16,8 @@
 //!   try made (HTTP 200 instead of 201) instead of leaving an empty one behind, which the server would later mail
 //!   the user about as an unfinished upload. A returned recording that already has its file counts as uploaded; a
 //!   failed one is replaced by a create under a derived key (`<key>-r`), so a lost answer there leaves no orphan
-//!   either; should that replacement have failed as well, one create without a key follows. A failed recording that
+//!   either; should that replacement have failed as well, the next derived keys follow (`-r2`, `-r3`), and there is no
+//!   create without a key (D73). A failed recording that
 //!   holds this very file is refused by the server as a duplicate and linked to: running the same file again would
 //!   be charged again (`allow_duplicate`), which only the person decides, on the web.
 //! * `fingerprint` is fingerprint v1 (stapel_recordings.chunked, 10 MiB parts). A file the owner already holds is
@@ -30,7 +31,25 @@
 //!   (D88); 402/413/415/422 and the other 4xx → [`UploadOutcome::Rejected`] with the server's
 //!   error code; 408/429/5xx and transport errors → [`UploadOutcome::RetryLater`] (honouring `Retry-After`).
 //!   `error.409.recording_needs_reupload` (today sent only by the transcribe-retry and unlock endpoints, which the
-//!   uploader does not call) → retry with a fresh session.
+//!   uploader does not call) → retry with a fresh session. `error.409.recording_invalid_state` when a session is asked
+//!   for (a finalize of an earlier attempt whose answer was lost can complete in between, founder answers, question 22
+//!   e) → the recording is looked up: one that holds the file counts as uploaded, a gone one is created again, and only
+//!   for one that still waits does the refusal stand.
+//! * Session race (question 22 e): a recording the server shows as `uploading` but with a `file_size_bytes` holds its
+//!   file (only finalize writes that size; a session request of a racing retry put the status back): it counts as
+//!   stored, and the regression is logged with the server recording id, as is a finalize that answers `uploading`.
+//! * Multipart fallback (founder, question 14): every recording goes up with one PUT first. Only when that PUT broke
+//!   after body bytes went out (a transport break mid-body, 408, 5xx, S3 `RequestTimeout`/`IncompleteBody`, or 403
+//!   after the whole body once the address had expired) and the file is larger than one part (10 MiB) does the
+//!   recording switch to the server's verified multipart upload for its next attempts, and it stays there until it is
+//!   uploaded. The mode lives in [`UploadResume::upload_id`] (`"mp:"`, then `"mp:<session>#<fingerprint>"`) and the
+//!   parts the store holds in `completed_parts`. An attempt continues the session it noted, finds a lost one by the
+//!   fingerprint, or starts one; the store's own part list decides which parts are sent (again); each part gets an
+//!   address bound to its SHA-256 and goes up with exactly the headers the server named; complete names every part
+//!   with its ETag and SHA-256. The abort endpoint is never called: on this server it deletes the recording.
+//! * The account change of an upload that stopped because the stored sign-in expired
+//!   ([`TokenProvider::session_expired`]) is noted for the uploader, which then says that the session expired
+//!   (founder, question 30).
 //! * Resume: the server recording id, the upload session and the stored file (as part 1 with its SHA-256) are
 //!   reported in [`UploadResume`], so a retry never creates a second server recording and never re-sends a
 //!   file that storage already accepted (it repeats `finalize` only). A resumed recording without a stored file is
@@ -56,11 +75,12 @@
 //!   sent, finalize is never called, and a retry with the resume state is reported. A transport failure (no answer
 //!   at all) is noted for the uploader's `offline` warning ([`note_transport_failure`], D91).
 
+use std::cell::Cell;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -68,7 +88,7 @@ use ureq::config::RedirectAuthHeaders;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 
-use crate::impls::uploader::{account_changed, attempt_aborted, note_transport_failure};
+use crate::impls::uploader::{account_changed, attempt_aborted, note_session_expired, note_transport_failure};
 use crate::{
     AccountApi, AccountProfile, CompletedPart, Entitlement, PipelineError, Result, TokenProvider, UploadBackend, UploadOutcome,
     UploadReceipt, UploadRequest, UploadResume,
@@ -123,6 +143,46 @@ const REPLACEMENTS_FAILED_MESSAGE: &str = "The server reported every recording c
 /// Text of the refusal when finalize reports another file than the one sent (D74).
 const OTHER_FILE_MESSAGE: &str =
     "The server stored a different file than the one sent. Check the recording on the website before uploading it again.";
+/// Server code: the recording is in a state that takes no file now (for example it already holds one).
+const INVALID_STATE: &str = "error.409.recording_invalid_state";
+/// Server code: complete was asked before every part was stored at its expected size.
+const PARTS_MISSING: &str = "error.409.recording_upload_parts_missing";
+/// Server code: a stored part (`params.part_number`), or with 0 the whole file, does not match the declared digests.
+const PART_MISMATCH: &str = "error.409.recording_upload_part_mismatch";
+/// Mark of the multipart mode in [`UploadResume::upload_id`] (founder, question 14): `"mp:"` alone = send in parts, no
+/// session yet; `"mp:<session>#<fingerprint>"` = the multipart session `<session>`, started for the file with that
+/// fingerprint v1. Any other value is the session of the single PUT.
+const PARTS_MARK: &str = "mp:";
+/// Largest part size taken from the server (S3 allows 5 GiB per part).
+const MAX_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+/// Most parts one upload may have (stapel-recordings `MAX_MULTIPART_PARTS`).
+const MAX_PARTS: u64 = 10_000;
+/// Tries of one part within an attempt before the uploader's backoff takes over.
+const PART_TRIES: u32 = 3;
+/// Waits before the second and the third try of a part.
+const PART_WAITS_MS: [u64; 2] = [1_000, 3_000];
+/// Longest `Retry-After` waited out between two tries of a part; a longer one ends the attempt.
+const MAX_PART_WAIT_MS: u64 = 30_000;
+/// Slices a wait within an attempt is cut into, so a stop or a changed sign-in ends it at once (D90, D47).
+const WAIT_SLICE: Duration = Duration::from_millis(100);
+/// Lifetime of a single-PUT session when its answer does not tell (stapel `UPLOAD_SESSION_TTL_SECONDS`).
+const SESSION_TTL: Duration = Duration::from_secs(900);
+/// Longest session lifetime believed from an answer.
+const MAX_SESSION_LIFETIME: u64 = 86_400;
+/// Headers of a minted part address that are never copied onto the storage request: framing, host, credentials.
+const NOT_COPIED_HEADERS: [&str; 7] = ["host", "content-length", "transfer-encoding", "connection", "authorization", "cookie", "expect"];
+/// Retry reason added when a broken single PUT moves the recording to parts.
+const TO_PARTS_NOTE: &str = "The next attempt sends the recording in 10 MB parts.";
+/// Retry reason added when a refusal in parts mode sends the recording back to one piece.
+const TO_SINGLE_NOTE: &str = "The next attempt sends the recording in one piece.";
+/// Server code: the multipart session's deadline passed (24 hours after the last part address was handed out).
+const UPLOAD_EXPIRED: &str = "error.409.recording_upload_expired";
+/// Text of the refusal when the server hands out a plain-HTTP storage address for an HTTPS API (D92).
+const INSECURE_UPLOAD_MESSAGE: &str = "The server asked for an unencrypted upload; the recording was not sent.";
+/// Longest header value copied from a minted part address.
+const MAX_HEADER_VALUE: usize = 1_024;
+/// Month names of an HTTP date.
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// The only place an HTTP agent is built (docs/04 §10.3): our ureq has `native-tls` without the default
 /// rustls provider, so the TLS provider and the root store must be chosen explicitly (Windows schannel and
@@ -183,6 +243,11 @@ fn storage_allowed(base: &Url, url: &Url) -> bool {
 /// and then the raw SHA-256 of every `part`-byte part. There is always at least one part, so an empty file
 /// hashes one empty part. The upload uses [`FINGERPRINT_PART_SIZE`].
 pub fn fingerprint_v1(path: &Path, size: u64, part: u64) -> std::io::Result<String> {
+    hash_parts(path, size, part, |_| {})
+}
+
+/// Fingerprint v1 (see [`fingerprint_v1`]), handing the raw SHA-256 of every part to `each` in order.
+fn hash_parts(path: &Path, size: u64, part: u64, mut each: impl FnMut(&[u8])) -> std::io::Result<String> {
     if part == 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the fingerprint part size must be positive"));
     }
@@ -206,9 +271,96 @@ pub fn fingerprint_v1(path: &Path, size: u64, part: u64) -> std::io::Result<Stri
             part_left -= n as u64;
         }
         left -= this_part;
-        outer.update(inner.finalize());
+        let digest = inner.finalize();
+        each(&digest);
+        outer.update(digest);
     }
     Ok(hex::encode(outer.finalize()))
+}
+
+/// SHA-256 (lowercase hex) of `len` bytes of `path` from `offset`: one part read again from disk.
+fn hash_range(path: &Path, offset: u64, len: u64) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut part = file.take(len);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut read = 0u64;
+    loop {
+        let n = part.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read += n as u64;
+    }
+    if read != len {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file is shorter than its recorded size"));
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The upload copy cut into the server's parts: fingerprint v1 together with every part's SHA-256 (one pass over the
+/// file), which is what a verified multipart upload binds each part address to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartPlan {
+    size: u64,
+    part_size: u64,
+    /// SHA-256 of every part in order, lowercase hex.
+    digests: Vec<String>,
+    fingerprint: String,
+}
+
+impl PartPlan {
+    /// Plan of the first `size` bytes of `path` in parts of `part_size` bytes (at most [`MAX_PARTS`] parts).
+    fn hash(path: &Path, size: u64, part_size: u64) -> std::io::Result<Self> {
+        if !part_size_fits(part_size, size) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the part size does not fit the file"));
+        }
+        let mut digests = Vec::with_capacity(usize::try_from(size.div_ceil(part_size).max(1)).unwrap_or(1));
+        let fingerprint = hash_parts(path, size, part_size, |digest| digests.push(hex::encode(digest)))?;
+        Ok(Self { size, part_size, digests, fingerprint })
+    }
+
+    /// Number of parts (at least one).
+    fn total(&self) -> u32 {
+        u32::try_from(self.digests.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Offset and length of the 1-based part `n`.
+    fn range(&self, n: u32) -> (u64, u64) {
+        let offset = u64::from(n.saturating_sub(1)).saturating_mul(self.part_size);
+        (offset, self.part_size.min(self.size.saturating_sub(offset)))
+    }
+
+    /// SHA-256 of the 1-based part `n` (empty outside the plan).
+    fn digest(&self, n: u32) -> &str {
+        usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|i| self.digests.get(i)).map_or("", String::as_str)
+    }
+
+    /// Bytes of the parts in `parts` (each counted once).
+    fn bytes_of(&self, parts: &[CompletedPart]) -> u64 {
+        let mut numbers: Vec<u32> = parts.iter().map(|p| p.part_number).filter(|n| (1..=self.total()).contains(n)).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers.iter().map(|&n| self.range(n).1).sum()
+    }
+
+    /// The server's session cuts this copy the same way: the same part size and the same number of parts.
+    fn fits(&self, manifest: &Manifest) -> bool {
+        manifest.part_size == self.part_size && manifest.total_parts == u64::from(self.total())
+    }
+}
+
+/// A part size the multipart path can work with for a `size`-byte file: positive, at most [`MAX_PART_SIZE`], and at
+/// most [`MAX_PARTS`] parts.
+fn part_size_fits(part_size: u64, size: u64) -> bool {
+    part_size > 0 && part_size <= MAX_PART_SIZE && size.div_ceil(part_size) <= MAX_PARTS
+}
+
+/// 64 lowercase hex digits (a SHA-256 or a fingerprint v1).
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// [`UploadBackend`] (id `"ironmemo"`) and [`AccountApi`] against the IronMemo API.
@@ -218,6 +370,8 @@ pub struct IronMemoBackend {
     tokens: Arc<dyn TokenProvider>,
     /// Workspace new recordings are created in, once looked up.
     workspace: Mutex<Option<String>>,
+    /// Part size the multipart path assumes until the server names its own ([`FINGERPRINT_PART_SIZE`]).
+    part_size: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -232,14 +386,113 @@ struct Reply {
     body: String,
     retry_after_ms: Option<u64>,
     etag: Option<String>,
+    /// The `Date` header (the server's clock).
+    date: Option<String>,
 }
 
 /// Which part of the resume state a retry must drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Forget {
     Nothing,
+    /// The upload session and the parts: the next attempt sends the file in one piece.
     Session,
+    /// The server recording (and the session); a recording in parts mode stays in it.
     Recording,
+    /// The session and the parts; the next attempt sends the file in parts, in a new multipart session (question 14).
+    ToParts,
+}
+
+/// How a recording is sent (founder, question 14), read from its resume state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mode {
+    /// One PUT of the whole file (a plain session id, or none yet).
+    Single,
+    /// The server's verified multipart upload, with the session an earlier attempt noted, if any.
+    Parts(Option<PartsSession>),
+}
+
+/// A multipart session in the resume state, with the fingerprint of the file it was started for: a file that changed
+/// since (a renamed recording, an app update) never continues another file's session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartsSession {
+    upload_id: String,
+    fingerprint: String,
+}
+
+/// The mode the resume state is in (see [`PARTS_MARK`]).
+fn mode_of(resume: &UploadResume) -> Mode {
+    let Some(rest) = resume.upload_id.as_deref().and_then(|id| id.strip_prefix(PARTS_MARK)) else {
+        return Mode::Single;
+    };
+    let session = rest
+        .rsplit_once('#')
+        .filter(|(id, fingerprint)| !id.is_empty() && is_sha256_hex(fingerprint))
+        .map(|(id, fingerprint)| PartsSession { upload_id: id.to_string(), fingerprint: fingerprint.to_string() });
+    Mode::Parts(session)
+}
+
+/// [`UploadResume::upload_id`] of parts mode with `session` (see [`PARTS_MARK`]).
+fn parts_id(session: Option<&PartsSession>) -> String {
+    match session {
+        Some(s) => format!("{PARTS_MARK}{}#{}", s.upload_id, s.fingerprint),
+        None => PARTS_MARK.to_string(),
+    }
+}
+
+/// What the server says about a multipart session (its part list, a lookup, or the start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Manifest {
+    upload_id: String,
+    part_size: u64,
+    total_parts: u64,
+    /// Parts the store holds at their expected size (the server lists no other).
+    stored: Vec<StoredPart>,
+}
+
+/// One part the store holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredPart {
+    part_number: u32,
+    /// The store's ETag, without quotes.
+    etag: String,
+    /// The store's own SHA-256 of the part, when it reports one.
+    sha256: Option<String>,
+}
+
+/// An address minted for one part, with the headers its PUT must carry exactly.
+struct PartUrl {
+    url: Url,
+    headers: Vec<(String, String)>,
+}
+
+/// A multipart session the attempt asked about.
+enum SessionState {
+    Live(Manifest),
+    /// Superseded, deleted, finalized or expired, or out of this account's reach.
+    Gone,
+}
+
+/// Why one part did not go up.
+enum PartFailure {
+    /// Worth another try of the same part: a transport break, 408, 429, 5xx, S3 `RequestTimeout` or `SlowDown`.
+    Transient { after_ms: u64, reason: String },
+    /// Storage refused the address (403): minted again once.
+    UrlRefused { reason: String },
+    /// Storage refused the bytes for their digest: the part is read from disk again once.
+    DigestRefused { reason: String },
+    /// Ends the attempt as it is (a stop, a changed sign-in, a refusal).
+    Stop(Stop),
+}
+
+/// How a complete ended.
+enum Completed {
+    Done,
+    /// Not every part is stored at its expected size.
+    Missing,
+    /// A stored part (or, with 0, the whole file) does not match the declared digests.
+    Mismatch(u32),
+    /// The session can no longer be completed.
+    Gone,
 }
 
 /// Why an attempt stopped before the receipt.
@@ -276,6 +529,9 @@ impl From<std::io::Error> for Stop {
 struct Session {
     storage_url: String,
     upload_id: String,
+    /// When its presigned address runs out, on this PC's monotonic clock (`expires_at` minus the answer's `Date`, both the
+    /// server's clock, counted from the moment the answer arrived; else stapel's 15 minutes).
+    valid_until: Instant,
 }
 
 /// What one create request produced.
@@ -318,7 +574,16 @@ impl IronMemoBackend {
         }
         base.set_query(None);
         base.set_fragment(None);
-        Ok(Self { agent: build_agent(), base, tokens, workspace: Mutex::new(None) })
+        Ok(Self { agent: build_agent(), base, tokens, workspace: Mutex::new(None), part_size: FINGERPRINT_PART_SIZE })
+    }
+
+    /// The part size the multipart path assumes until the server names its own in `part_size_bytes` (stapel's
+    /// `MULTIPART_PART_SIZE`, 10 MiB, which IronMemo does not override). A recording moves to parts only when it is
+    /// larger than one part. Tests use small parts to send small files in several; the server's size always wins.
+    #[doc(hidden)]
+    pub fn with_part_size(mut self, bytes: u64) -> Self {
+        self.part_size = bytes.clamp(1, MAX_PART_SIZE);
+        self
     }
 
     /// The API base in use (no query, no credentials).
@@ -423,6 +688,11 @@ impl IronMemoBackend {
                 request.file_size
             ))));
         }
+        // Question 14: a recording whose single PUT broke during the body goes up in parts until it is uploaded. It
+        // never gets a single-PUT session again, which would supersede the multipart upload on the server.
+        if let Mode::Parts(noted) = mode_of(resume) {
+            return self.run_parts(request, resume, noted, progress);
+        }
         let stored = resume.upload_id.is_some()
             && matches!(resume.completed_parts.as_slice(), [part] if part.part_number == 1 && part.sha256_hex == request.sha256_hex);
         // The fingerprint goes with the create and the session; a retry that only repeats finalize needs neither.
@@ -457,7 +727,7 @@ impl IronMemoBackend {
             resume.completed_parts.clear();
             let session = self.create_session(&remote_id, request, &fingerprint, created_now)?;
             resume.upload_id = Some(session.upload_id.clone());
-            let etag = self.put_file(&session.storage_url, request, progress)?;
+            let etag = self.put_file(&session, request, progress)?;
             resume.completed_parts = vec![CompletedPart { part_number: 1, etag, sha256_hex: request.sha256_hex.clone() }];
         }
         let upload_id = resume.upload_id.clone().unwrap_or_default();
@@ -509,21 +779,42 @@ impl IronMemoBackend {
 
     /// What became of the server recording `remote_id` (`GET /recordings/api/recordings/<id>`).
     fn remote_state(&self, remote_id: &str) -> std::result::Result<Remote, Stop> {
+        self.recording(remote_id).map(|(state, _)| state)
+    }
+
+    /// [`Self::remote_state`] with the workspace the recording lives in (its `workspace_id`, which the multipart lookup
+    /// needs).
+    fn recording(&self, remote_id: &str) -> std::result::Result<(Remote, Option<String>), Stop> {
         let url = self.url(&["recordings", "api", "recordings", remote_id])?;
         let reply = self.api(Method::Get, &url, None, None)?;
         if is_success(reply.status) {
             let v = parse_json(&reply.body).ok_or_else(|| unexpected("the recording is not JSON"))?;
-            return Ok(remote_from(&v));
+            return Ok((remote_from(&v), find_text(&v, &["workspace_id"]).filter(|id| is_plain_id(id))));
         }
         if matches!(reply.status, 404 | 410) {
-            return Ok(Remote::Gone);
+            return Ok((Remote::Gone, None));
         }
         if reply.status == 403 && api_error(&reply.body, reply.status).0 == FORBIDDEN_WORKSPACE {
             // Another account signed in, or this one left the workspace: create it where this account may write.
             self.forget_workspace();
-            return Ok(Remote::Gone);
+            return Ok((Remote::Gone, None));
         }
         Err(classify(&reply))
+    }
+
+    /// A session request the server refused with `recording_invalid_state` (question 22 e): a finalize of an earlier
+    /// attempt whose answer was lost can complete in between, so the recording is asked what it holds. One that has its
+    /// file counts as uploaded, a gone one is created again, and only for one that still waits does the refusal stand.
+    fn refused_for_state(&self, remote_id: &str, reply: &Reply) -> Stop {
+        match self.remote_state(remote_id) {
+            Ok(Remote::Stored) => {
+                tracing::info!(remote_recording = %remote_id, "the server already holds the file of this recording; no new session");
+                Stop::AlreadyStored { remote_id: remote_id.to_string() }
+            }
+            Ok(Remote::Gone) => recording_gone(),
+            Ok(Remote::Open) => classify(reply),
+            Err(stop) => stop,
+        }
     }
 
     fn create_recording(&self, request: &UploadRequest, fingerprint: &str) -> std::result::Result<String, Stop> {
@@ -611,6 +902,7 @@ impl IronMemoBackend {
             "content_type": request.content_type,
         });
         let reply = self.api(Method::Post, &url, Some(&body), None)?;
+        let answered = Instant::now();
         if !is_success(reply.status) {
             if let Some(id) = duplicate_of(&reply) {
                 return Err(Stop::AlreadyStored { remote_id: id });
@@ -618,23 +910,29 @@ impl IronMemoBackend {
             if matches!(reply.status, 404 | 410) && !created_now {
                 return Err(recording_gone());
             }
+            if reply.status == 409 && api_error(&reply.body, reply.status).0 == INVALID_STATE {
+                return Err(self.refused_for_state(remote_id, &reply));
+            }
             return Err(classify(&reply));
         }
         let v = parse_json(&reply.body).ok_or_else(|| unexpected("the upload session is not JSON"))?;
         let storage_url =
             find_text(&v, &["presigned_url", "url", "upload_url"]).ok_or_else(|| unexpected("the upload session has no address"))?;
         let upload_id = find_text(&v, &["upload_id", "id"]).ok_or_else(|| unexpected("the upload session has no id"))?;
-        Ok(Session { storage_url, upload_id })
+        // A plain session id never starts with the parts mark (it would read as parts mode on the next attempt).
+        if upload_id.starts_with(PARTS_MARK) {
+            return Err(unexpected("the upload session id is not a plain id"));
+        }
+        Ok(Session { storage_url, upload_id, valid_until: answered + session_lifetime(&reply, &v) })
     }
 
-    /// PUT the file to storage (no API credential, exact `Content-Length`); returns the storage ETag.
-    fn put_file(&self, storage_url: &str, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> std::result::Result<String, Stop> {
-        let url = Url::parse(storage_url).map_err(|_| unexpected("the upload address is not a URL"))?;
+    /// PUT the file to storage (no API credential, exact `Content-Length`); returns the storage ETag. A failure that
+    /// broke the body of a file larger than one part moves the recording to parts for its next attempts
+    /// ([`switch_to_parts`], founder question 14).
+    fn put_file(&self, session: &Session, request: &UploadRequest, progress: &dyn Fn(u64, u64)) -> std::result::Result<String, Stop> {
+        let url = Url::parse(&session.storage_url).map_err(|_| unexpected("the upload address is not a URL"))?;
         if !storage_allowed(&self.base, &url) {
-            return Err(Stop::Reject {
-                code: "client.insecure_upload_url".into(),
-                message: "The server asked for an unencrypted upload; the recording was not sent.".into(),
-            });
+            return Err(Stop::Reject { code: "client.insecure_upload_url".into(), message: INSECURE_UPLOAD_MESSAGE.into() });
         }
         // The session was asked for under this sign-in; once it changed nothing goes out (D72). Bytes the transport
         // has already taken still reach the presigned address of that session, never with another credential.
@@ -642,7 +940,14 @@ impl IronMemoBackend {
         not_aborted()?;
         tracing::info!(storage = %redact_url(&url), bytes = request.file_size, "sending the recording to storage");
         let file = File::open(&request.file)?;
-        let mut reader = ProgressReader { inner: file.take(request.file_size), sent: 0, total: request.file_size, progress };
+        let mut reader = ProgressReader {
+            inner: file.take(request.file_size),
+            sent: 0,
+            total: request.file_size,
+            base: 0,
+            len: request.file_size,
+            progress,
+        };
         progress(0, request.file_size);
         let result = self
             .agent
@@ -655,6 +960,8 @@ impl IronMemoBackend {
             .timeout_per_write(Some(IO_TIMEOUT))
             .build()
             .send(ureq::SendBody::from_reader(&mut reader));
+        // Body bytes the transport took from the file before the PUT ended (research C.2: P3).
+        let sent = reader.sent;
         let reply = match result {
             Ok(response) => read_reply(response)?,
             Err(e) => {
@@ -662,7 +969,18 @@ impl IronMemoBackend {
                 // not a network error.
                 same_account()?;
                 not_aborted()?;
-                return Err(transport_stop(&e));
+                let stop = transport_stop(&e);
+                return Err(match stop {
+                    Stop::Retry { after_ms, reason, .. } if switch_to_parts(request.file_size, self.part_size, sent, None, None, false) => {
+                        tracing::info!(
+                            sent,
+                            bytes = request.file_size,
+                            "the link broke during the body; the recording goes up in parts from now on"
+                        );
+                        Stop::Retry { after_ms, reason: format!("{reason} {TO_PARTS_NOTE}"), forget: Forget::ToParts }
+                    }
+                    stop => stop,
+                });
             }
         };
         if is_success(reply.status) {
@@ -670,17 +988,33 @@ impl IronMemoBackend {
             return Ok(reply.etag.unwrap_or_default());
         }
         let busy = matches!(reply.status, 408 | 429 | 500..=599);
+        let (s3_code, s3_message) = s3_error(&reply.body);
+        // Measured on this PC's monotonic clock from the session answer (research C.2: T4), or said by storage itself.
+        let url_expired =
+            Instant::now() >= session.valid_until || s3_message.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("expired"));
+        let what = match &s3_code {
+            Some(code) => format!("HTTP {} {code}", reply.status),
+            None => format!("HTTP {}", reply.status),
+        };
+        if switch_to_parts(request.file_size, self.part_size, sent, Some(reply.status), s3_code.as_deref(), url_expired) {
+            tracing::info!(
+                status = reply.status,
+                sent,
+                bytes = request.file_size,
+                "storage broke the upload during the body; the recording goes up in parts from now on"
+            );
+            return Err(Stop::Retry {
+                after_ms: if busy { reply.retry_after_ms.unwrap_or(0) } else { 0 },
+                reason: format!("Storage did not accept the upload ({what}). {TO_PARTS_NOTE}"),
+                forget: Forget::ToParts,
+            });
+        }
         Err(match reply.status {
             // D93: storage named another address; the file was not stored here and is not sent there.
-            s @ 300..=399 => Stop::Reject {
-                code: "client.storage_redirect_refused".into(),
-                message: format!(
-                    "Storage answered with a redirect (HTTP {s}), which the app does not follow; the recording was not stored."
-                ),
-            },
+            s @ 300..=399 => storage_redirect(s),
             s if busy || matches!(s, 400 | 401 | 403 | 404) => Stop::Retry {
                 after_ms: if busy { reply.retry_after_ms.unwrap_or(0) } else { 0 },
-                reason: format!("Storage did not accept the upload (HTTP {s}); a new upload address will be requested."),
+                reason: format!("Storage did not accept the upload ({what}); a new upload address will be requested."),
                 forget: Forget::Session,
             },
             s => Stop::Reject { code: format!("storage.{s}"), message: default_message(s) },
@@ -697,19 +1031,7 @@ impl IronMemoBackend {
         let url = self.url(&["recordings", "api", "recordings", remote_id, "upload-sessions", upload_id, "finalize"])?;
         let reply = self.api(Method::Post, &url, Some(&json!({ "file_size_bytes": request.file_size })), None)?;
         if is_success(reply.status) {
-            // Today's server echoes no hash. Should one appear and differ, the recording is finalized with another
-            // file: it cannot take this one any more, and a retry would only find it "stored" and count it as sent
-            // (D74).
-            let v = parse_json(&reply.body);
-            let other_sha = v
-                .as_ref()
-                .and_then(|v| find_text(v, &["sha256", "sha256_hex"]))
-                .is_some_and(|hash| !hash.eq_ignore_ascii_case(&request.sha256_hex));
-            let other_fingerprint = !fingerprint.is_empty()
-                && v.as_ref().and_then(|v| find_text(v, &["fingerprint"])).is_some_and(|f| !f.eq_ignore_ascii_case(fingerprint));
-            if other_sha || other_fingerprint {
-                return Err(Stop::Reject { code: "client.finalize_mismatch".into(), message: OTHER_FILE_MESSAGE.into() });
-            }
+            check_finished(parse_json(&reply.body).as_ref(), remote_id, request, fingerprint)?;
             return Ok(Finalized::Done);
         }
         if let Some(id) = duplicate_of(&reply) {
@@ -731,6 +1053,474 @@ impl IronMemoBackend {
             });
         }
         Err(classify(&reply))
+    }
+
+    /// The recording in the server's verified multipart upload (founder, question 14; research E.3). The session an
+    /// earlier attempt noted continues while it lives and was started for this very copy (same fingerprint, same
+    /// parts); one an attempt lost is found by the fingerprint; otherwise one is started (which supersedes any other).
+    /// The store's own part list decides which parts go up (again); complete names every part with its ETag and
+    /// SHA-256. Never a single-PUT session and never the abort endpoint: the first would supersede the parts, the second
+    /// deletes the recording.
+    fn run_parts(
+        &self,
+        request: &UploadRequest,
+        resume: &mut UploadResume,
+        noted: Option<PartsSession>,
+        progress: &dyn Fn(u64, u64),
+    ) -> std::result::Result<UploadReceipt, Stop> {
+        // A part sent again never moves the bar back (research E.5).
+        let reached = Cell::new(0u64);
+        let forward = |sent: u64, total: u64| {
+            if sent >= reached.get() {
+                reached.set(sent);
+                progress(sent, total);
+            }
+        };
+        // The noted session as the server sees it now. The recording is not looked up first: one the sweep marked as
+        // abandoned after six silent hours stays resumable while its session lives (research A.3).
+        let mut live = None;
+        if let (Some(remote_id), Some(session)) = (resume.remote_recording_id.as_deref(), noted.as_ref()) {
+            if let SessionState::Live(manifest) = self.manifest(remote_id, &session.upload_id)? {
+                live = Some(manifest);
+            }
+        }
+        let part_size =
+            live.as_ref().map(|m| m.part_size).filter(|&size| part_size_fits(size, request.file_size)).unwrap_or(self.part_size);
+        let mut plan = PartPlan::hash(&request.file, request.file_size, part_size)?;
+        let mut current = live
+            .zip(noted.as_ref())
+            .filter(|(manifest, session)| session.fingerprint == plan.fingerprint && plan.fits(manifest))
+            .map(|(manifest, session)| (manifest, session.upload_id.clone()));
+        let (remote_id, created_now) = match resume.remote_recording_id.clone() {
+            Some(id) => (id, false),
+            None => {
+                // The create's duplicate check uses fingerprint v1 at 10 MiB, as every client sends it.
+                let fingerprint = if plan.part_size == FINGERPRINT_PART_SIZE {
+                    plan.fingerprint.clone()
+                } else {
+                    fingerprint_v1(&request.file, request.file_size, FINGERPRINT_PART_SIZE)?
+                };
+                let id = self.create_recording(request, &fingerprint)?;
+                resume.remote_recording_id = Some(id.clone());
+                (id, true)
+            }
+        };
+        if current.is_none() && !created_now {
+            // A new session marks the recording as uploading again: never for one that already holds its file.
+            let (state, workspace) = self.recording(&remote_id)?;
+            match state {
+                Remote::Open => {}
+                Remote::Stored => return Err(Stop::AlreadyStored { remote_id }),
+                Remote::Gone => return Err(recording_gone()),
+            }
+            // Parts mode without a session: the attempt that started one may have ended before its answer, or its
+            // resume, was stored. The server finds that session by the fingerprint of this copy.
+            if noted.is_none() {
+                if let Some(workspace) = workspace.as_deref() {
+                    if let Some(upload_id) = self.lookup_parts(workspace, &plan.fingerprint, &remote_id)? {
+                        if let SessionState::Live(manifest) = self.manifest(&remote_id, &upload_id)? {
+                            if plan.fits(&manifest) {
+                                current = Some((manifest, upload_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (manifest, upload_id) = match current {
+            Some(found) => found,
+            None => {
+                let mut started = self.start_parts(&remote_id, request, &plan, created_now)?;
+                if started.part_size != plan.part_size {
+                    // The server cuts at another size and froze the fingerprint it was given: hash again at its size
+                    // and start once more (the new session supersedes the first).
+                    if !part_size_fits(started.part_size, request.file_size) {
+                        return Err(unexpected("the part size of the upload in parts does not fit the recording"));
+                    }
+                    plan = PartPlan::hash(&request.file, request.file_size, started.part_size)?;
+                    started = self.start_parts(&remote_id, request, &plan, created_now)?;
+                }
+                if !plan.fits(&started) {
+                    return Err(Stop::Retry {
+                        after_ms: 0,
+                        reason: "The server cut the recording into parts differently than announced; the upload in parts starts \
+                                 again."
+                            .into(),
+                        forget: Forget::ToParts,
+                    });
+                }
+                let upload_id = started.upload_id.clone();
+                (started, upload_id)
+            }
+        };
+        // Parts noted for another session say nothing about this one.
+        if noted.as_ref().is_none_or(|s| s.upload_id != upload_id) {
+            resume.completed_parts.clear();
+        }
+        resume.upload_id = Some(parts_id(Some(&PartsSession { upload_id: upload_id.clone(), fingerprint: plan.fingerprint.clone() })));
+        resume.completed_parts = trusted_parts(&plan, &manifest, &resume.completed_parts);
+        forward(plan.bytes_of(&resume.completed_parts), request.file_size);
+        self.send_parts(&remote_id, &upload_id, request, &plan, &mut resume.completed_parts, &forward)?;
+        let (mut missing_round, mut mismatch_round) = (false, false);
+        loop {
+            match self.complete_parts(&remote_id, &upload_id, request, &plan, &resume.completed_parts)? {
+                Completed::Done => {
+                    forward(request.file_size, request.file_size);
+                    tracing::info!(remote_recording = %remote_id, parts = plan.total(), "upload in parts completed");
+                    return Ok(receipt(remote_id, request));
+                }
+                Completed::Missing if !missing_round => {
+                    // The store's list is the authority (research A.4): read it again and send what it lacks.
+                    missing_round = true;
+                    let SessionState::Live(manifest) = self.manifest(&remote_id, &upload_id)? else {
+                        return Err(self.parts_session_ended(&remote_id));
+                    };
+                    resume.completed_parts = trusted_parts(&plan, &manifest, &resume.completed_parts);
+                    self.send_parts(&remote_id, &upload_id, request, &plan, &mut resume.completed_parts, &forward)?;
+                }
+                Completed::Missing => {
+                    // The list and complete keep disagreeing after the parts went up again: one piece ends the loop.
+                    return Err(Stop::Retry {
+                        after_ms: 0,
+                        reason: format!("The server still misses parts that were sent again. {TO_SINGLE_NOTE}"),
+                        forget: Forget::Session,
+                    });
+                }
+                Completed::Mismatch(n) if (1..=plan.total()).contains(&n) && !mismatch_round => {
+                    mismatch_round = true;
+                    resume.completed_parts.retain(|p| p.part_number != n);
+                    self.send_parts(&remote_id, &upload_id, request, &plan, &mut resume.completed_parts, &forward)?;
+                }
+                Completed::Mismatch(_) => {
+                    return Err(Stop::Retry {
+                        after_ms: 0,
+                        reason: "The stored parts do not make up this recording; the next attempt starts a new upload in parts.".into(),
+                        forget: Forget::ToParts,
+                    });
+                }
+                Completed::Gone => return Err(self.parts_session_ended(&remote_id)),
+            }
+        }
+    }
+
+    /// Every part of `plan` not in `parts`, in order. Each part that went up is added to `parts` at once, so a retry
+    /// keeps it (the uploader stores the resume of every attempt).
+    fn send_parts(
+        &self,
+        remote_id: &str,
+        upload_id: &str,
+        request: &UploadRequest,
+        plan: &PartPlan,
+        parts: &mut Vec<CompletedPart>,
+        progress: &dyn Fn(u64, u64),
+    ) -> std::result::Result<(), Stop> {
+        for n in 1..=plan.total() {
+            if parts.iter().any(|p| p.part_number == n) {
+                continue;
+            }
+            let part = self.send_part(remote_id, upload_id, request, plan, n, plan.bytes_of(parts), progress)?;
+            parts.push(part);
+            parts.sort_by_key(|p| p.part_number);
+        }
+        Ok(())
+    }
+
+    /// Part `n` to storage within this attempt (research E.4): an address bound to its SHA-256, then up to
+    /// [`PART_TRIES`] PUTs for a transient failure, one fresh address after a refused one, and one read from disk again
+    /// after a refused digest. What is still failing after that goes to the uploader's backoff.
+    #[allow(clippy::too_many_arguments)]
+    fn send_part(
+        &self,
+        remote_id: &str,
+        upload_id: &str,
+        request: &UploadRequest,
+        plan: &PartPlan,
+        n: u32,
+        base: u64,
+        progress: &dyn Fn(u64, u64),
+    ) -> std::result::Result<CompletedPart, Stop> {
+        let digest = plan.digest(n).to_string();
+        let Some(mut address) = self.mint(remote_id, upload_id, n, &digest)? else {
+            return Err(self.parts_session_ended(remote_id));
+        };
+        let (mut tries, mut reminted, mut reread) = (0u32, false, false);
+        loop {
+            tries += 1;
+            let failure = match self.put_part(&address, request, plan, n, base, progress) {
+                Ok(etag) => return Ok(CompletedPart { part_number: n, etag, sha256_hex: digest }),
+                Err(failure) => failure,
+            };
+            match failure {
+                PartFailure::Stop(stop) => return Err(stop),
+                PartFailure::Transient { after_ms, reason } => {
+                    let index = usize::try_from(tries.saturating_sub(1)).unwrap_or(0).min(PART_WAITS_MS.len() - 1);
+                    let wait = if after_ms > 0 { after_ms } else { PART_WAITS_MS[index] };
+                    if tries >= PART_TRIES || wait > MAX_PART_WAIT_MS {
+                        return Err(Stop::Retry { after_ms, reason, forget: Forget::Nothing });
+                    }
+                    tracing::info!(part = n, attempt = tries, wait_ms = wait, reason = %reason, "a part did not go up; it is sent again");
+                    pause(wait)?;
+                }
+                PartFailure::UrlRefused { reason } => {
+                    if reminted {
+                        // Refused twice: a signing problem on the server is no reason to keep the recording in parts.
+                        return Err(Stop::Retry { after_ms: 0, reason: format!("{reason} {TO_SINGLE_NOTE}"), forget: Forget::Session });
+                    }
+                    reminted = true;
+                    address = match self.mint(remote_id, upload_id, n, &digest)? {
+                        Some(fresh) => fresh,
+                        None => return Err(self.parts_session_ended(remote_id)),
+                    };
+                }
+                PartFailure::DigestRefused { reason } => {
+                    let (offset, len) = plan.range(n);
+                    if hash_range(&request.file, offset, len)? != digest {
+                        return Err(Stop::Retry {
+                            after_ms: 0,
+                            reason: "The upload copy changed while it was sent; it is assembled and sent again.".into(),
+                            forget: Forget::ToParts,
+                        });
+                    }
+                    if reread {
+                        return Err(Stop::Retry { after_ms: 0, reason: format!("{reason} {TO_SINGLE_NOTE}"), forget: Forget::Session });
+                    }
+                    reread = true;
+                }
+            }
+        }
+    }
+
+    /// An address for part `n`, bound to its SHA-256 (`POST …/multipart/<session>/parts`); `None` when the session can
+    /// no longer take parts. Every such request moves the session's deadline to 24 hours from now and is the
+    /// heartbeat the server's abandoned-upload sweep looks for (research A.3).
+    fn mint(&self, remote_id: &str, upload_id: &str, n: u32, sha256_hex: &str) -> std::result::Result<Option<PartUrl>, Stop> {
+        let url = self.url(&["recordings", "api", "recordings", remote_id, "multipart", upload_id, "parts"])?;
+        let body = json!({ "parts": [{ "part_number": n, "sha256": sha256_hex }] });
+        let reply = self.api(Method::Post, &url, Some(&body), None)?;
+        if !is_success(reply.status) {
+            if parts_session_gone(&reply) {
+                return Ok(None);
+            }
+            return Err(classify(&reply));
+        }
+        let v = parse_json(&reply.body).ok_or_else(|| unexpected("the part address is not JSON"))?;
+        let item = find_value(&v, &["parts"])
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().find(|p| p.get("part_number").and_then(Value::as_u64) == Some(u64::from(n))))
+            .ok_or_else(|| unexpected("the answer has no address for the part"))?;
+        let address = item.get("presigned_url").and_then(Value::as_str).ok_or_else(|| unexpected("the part has no address"))?;
+        let url = Url::parse(address.trim()).map_err(|_| unexpected("the part address is not a URL"))?;
+        if !storage_allowed(&self.base, &url) {
+            return Err(Stop::Reject { code: "client.insecure_upload_url".into(), message: INSECURE_UPLOAD_MESSAGE.into() });
+        }
+        let headers = item
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|named| {
+                named
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.trim().to_string(), value.as_str()?.trim().to_string())))
+                    .filter(|(name, value)| copyable_header(name, value))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(PartUrl { url, headers }))
+    }
+
+    /// PUT part `n` of the copy to its minted address with exactly the minted headers and its `Content-Length`: no
+    /// credential and no `Content-Type` (the type was set when the session started, and the address signs only the
+    /// minted headers); returns the store's ETag.
+    fn put_part(
+        &self,
+        part: &PartUrl,
+        request: &UploadRequest,
+        plan: &PartPlan,
+        n: u32,
+        base: u64,
+        progress: &dyn Fn(u64, u64),
+    ) -> std::result::Result<String, PartFailure> {
+        // The address was minted under this sign-in; once it changed nothing more goes out (D72), as for one piece.
+        same_account().map_err(PartFailure::Stop)?;
+        not_aborted().map_err(PartFailure::Stop)?;
+        let (offset, len) = plan.range(n);
+        let open = || -> std::io::Result<File> {
+            let mut file = File::open(&request.file)?;
+            file.seek(SeekFrom::Start(offset))?;
+            Ok(file)
+        };
+        let file = open().map_err(|e| PartFailure::Stop(e.into()))?;
+        let mut reader = ProgressReader { inner: file.take(len), sent: 0, total: request.file_size, base, len, progress };
+        let mut put = self.agent.put(part.url.as_str());
+        for (name, value) in &part.headers {
+            put = put.header(name.as_str(), value.as_str());
+        }
+        let result = put
+            .header("Content-Length", len.to_string())
+            .config()
+            .timeout_global(None)
+            .timeout_per_read(Some(IO_TIMEOUT))
+            .timeout_per_write(Some(IO_TIMEOUT))
+            .build()
+            .send(ureq::SendBody::from_reader(&mut reader));
+        let reply = match result {
+            Ok(response) => read_reply(response).map_err(transient)?,
+            Err(e) => {
+                // The reader ends the body once the sign-in changed or the attempt was stopped (D90): report that.
+                same_account().map_err(PartFailure::Stop)?;
+                not_aborted().map_err(PartFailure::Stop)?;
+                return Err(transient(transport_stop(&e)));
+            }
+        };
+        if is_success(reply.status) {
+            // Complete needs a non-blank ETag; for a verified upload the server uses the store's own (research A.4).
+            let etag = reply.etag.as_deref().map(|e| e.trim().trim_matches('"').trim()).filter(|e| !e.is_empty()).map(str::to_string);
+            return Ok(etag.unwrap_or_else(|| plan.digest(n).to_string()));
+        }
+        let (s3_code, _) = s3_error(&reply.body);
+        let reason = match &s3_code {
+            Some(code) => format!("Storage did not accept part {n} (HTTP {} {code}).", reply.status),
+            None => format!("Storage did not accept part {n} (HTTP {}).", reply.status),
+        };
+        Err(match reply.status {
+            s @ 300..=399 => PartFailure::Stop(storage_redirect(s)),
+            408 | 429 | 500..=599 => PartFailure::Transient { after_ms: reply.retry_after_ms.unwrap_or(0), reason },
+            400 if matches!(s3_code.as_deref(), Some("RequestTimeout" | "IncompleteBody" | "SlowDown")) => {
+                PartFailure::Transient { after_ms: 0, reason }
+            }
+            400 if matches!(s3_code.as_deref(), Some("BadDigest" | "InvalidDigest" | "XAmzContentSHA256Mismatch")) => {
+                PartFailure::DigestRefused { reason }
+            }
+            403 | 404 => PartFailure::UrlRefused { reason },
+            400 | 401 => {
+                PartFailure::Stop(Stop::Retry { after_ms: 0, reason: format!("{reason} {TO_SINGLE_NOTE}"), forget: Forget::Session })
+            }
+            s => PartFailure::Stop(Stop::Reject { code: format!("storage.{s}"), message: default_message(s) }),
+        })
+    }
+
+    /// `POST …/multipart/<session>/complete` with every part's number, ETag and SHA-256, in order.
+    fn complete_parts(
+        &self,
+        remote_id: &str,
+        upload_id: &str,
+        request: &UploadRequest,
+        plan: &PartPlan,
+        parts: &[CompletedPart],
+    ) -> std::result::Result<Completed, Stop> {
+        let url = self.url(&["recordings", "api", "recordings", remote_id, "multipart", upload_id, "complete"])?;
+        let list: Vec<Value> =
+            parts.iter().map(|p| json!({ "part_number": p.part_number, "etag": p.etag, "sha256": p.sha256_hex })).collect();
+        let reply = self.api(Method::Post, &url, Some(&json!({ "parts": list })), None)?;
+        if is_success(reply.status) {
+            check_finished(parse_json(&reply.body).as_ref(), remote_id, request, &plan.fingerprint)?;
+            return Ok(Completed::Done);
+        }
+        // Not raised by today's server at complete; handled like finalize does.
+        if let Some(id) = duplicate_of(&reply) {
+            return Err(Stop::AlreadyStored { remote_id: id });
+        }
+        let code = api_error(&reply.body, reply.status).0;
+        if reply.status == 409 && code == PARTS_MISSING {
+            return Ok(Completed::Missing);
+        }
+        if reply.status == 409 && code == PART_MISMATCH {
+            return Ok(Completed::Mismatch(mismatched_part(&reply.body)));
+        }
+        if parts_session_gone(&reply) {
+            return Ok(Completed::Gone);
+        }
+        Err(classify(&reply))
+    }
+
+    /// The part list of a multipart session (`GET …/multipart/<session>/parts`): the authority for what the store holds.
+    fn manifest(&self, remote_id: &str, upload_id: &str) -> std::result::Result<SessionState, Stop> {
+        let url = self.url(&["recordings", "api", "recordings", remote_id, "multipart", upload_id, "parts"])?;
+        let reply = self.api(Method::Get, &url, None, None)?;
+        if is_success(reply.status) {
+            let v = parse_json(&reply.body).ok_or_else(|| unexpected("the part list is not JSON"))?;
+            return manifest_from(&v, Some(upload_id)).map(SessionState::Live).ok_or_else(|| unexpected("the part list has no session"));
+        }
+        if parts_session_gone(&reply) {
+            return Ok(SessionState::Gone);
+        }
+        Err(classify(&reply))
+    }
+
+    /// The multipart session of `remote_id` the server knows by this copy's fingerprint (an attempt whose answer, or
+    /// journal write, was lost started it), while it is in progress. Only a shortcut: an answer that does not name a
+    /// session of this very recording, or a refused lookup, leads to a new session.
+    fn lookup_parts(&self, workspace_id: &str, fingerprint: &str, remote_id: &str) -> std::result::Result<Option<String>, Stop> {
+        let mut url = self.url(&["recordings", "api", "recordings", "uploads", "lookup"])?;
+        url.query_pairs_mut().append_pair("fingerprint", fingerprint).append_pair("workspace_id", workspace_id);
+        let reply = self.api(Method::Get, &url, None, None)?;
+        if !is_success(reply.status) {
+            tracing::info!(status = reply.status, "the lookup of an upload in parts was refused; a new one is started");
+            return Ok(None);
+        }
+        let Some(v) = parse_json(&reply.body) else {
+            return Ok(None);
+        };
+        let found = find_bool(&v, &["found"]) == Some(true);
+        let in_progress = find_text(&v, &["state"]).is_some_and(|s| s.eq_ignore_ascii_case("in_progress"));
+        let ours = find_text(&v, &["recording_id"]).is_some_and(|id| id == remote_id);
+        Ok(find_text(&v, &["upload_id"]).filter(|id| found && in_progress && ours && is_plain_id(id)))
+    }
+
+    /// `POST …/recordings/<id>/multipart` with the exact size and this copy's fingerprint (a verified upload, research
+    /// A.2): the store's upload is created and every other open session of the recording is superseded.
+    fn start_parts(
+        &self,
+        remote_id: &str,
+        request: &UploadRequest,
+        plan: &PartPlan,
+        created_now: bool,
+    ) -> std::result::Result<Manifest, Stop> {
+        let url = self.url(&["recordings", "api", "recordings", remote_id, "multipart"])?;
+        let body = json!({
+            "file_size_bytes": request.file_size,
+            "content_type": request.content_type,
+            "filename": request.filename,
+            "fingerprint": plan.fingerprint,
+            "allow_duplicate": false,
+        });
+        let reply = self.api(Method::Post, &url, Some(&body), None)?;
+        if !is_success(reply.status) {
+            if let Some(id) = duplicate_of(&reply) {
+                return Err(Stop::AlreadyStored { remote_id: id });
+            }
+            if matches!(reply.status, 404 | 410) && !created_now {
+                return Err(recording_gone());
+            }
+            if reply.status == 409 && api_error(&reply.body, reply.status).0 == INVALID_STATE {
+                return Err(self.refused_for_state(remote_id, &reply));
+            }
+            return Err(classify(&reply));
+        }
+        let v = parse_json(&reply.body).ok_or_else(|| unexpected("the upload in parts is not JSON"))?;
+        let manifest = manifest_from(&v, None).ok_or_else(|| unexpected("the upload in parts has no session"))?;
+        tracing::info!(
+            remote_recording = %remote_id,
+            parts = manifest.total_parts,
+            part_bytes = manifest.part_size,
+            "upload in parts started"
+        );
+        Ok(manifest)
+    }
+
+    /// The multipart session ended under this attempt (superseded, expired, finalized): what the recording holds decides.
+    /// One that has its file counts as uploaded, a gone one is created again, and one that still waits gets a new
+    /// session in parts on the next attempt.
+    fn parts_session_ended(&self, remote_id: &str) -> Stop {
+        match self.remote_state(remote_id) {
+            Ok(Remote::Stored) => Stop::AlreadyStored { remote_id: remote_id.to_string() },
+            Ok(Remote::Gone) => recording_gone(),
+            Ok(Remote::Open) => Stop::Retry {
+                after_ms: 0,
+                reason: "The upload session in parts ended; the next attempt starts a new one.".into(),
+                forget: Forget::ToParts,
+            },
+            Err(stop) => stop,
+        }
     }
 
     fn get_json(&self, url: &Url) -> Result<Value> {
@@ -761,7 +1551,17 @@ impl UploadBackend for IronMemoBackend {
         // Membership and the signed-in account can change between uploads: read the workspace list afresh.
         self.forget_workspace();
         let mut resume = request.resume.clone();
-        match self.run_upload(request, &mut resume, progress) {
+        let result = self.run_upload(request, &mut resume, progress);
+        if let Err(stop) = &result {
+            // Founder, question 30: the token store removes a sign-in the server no longer renews, which moves the
+            // account generation (or leaves no credential at all). Noted for the uploader, which then says that the
+            // session expired instead of that the sign-in changed.
+            let signed_out = account_changed() || matches!(stop, Stop::Fail(PipelineError::AuthRequired));
+            if signed_out && self.tokens.session_expired() {
+                note_session_expired();
+            }
+        }
+        match result {
             Ok(receipt) => Ok(UploadOutcome::Uploaded(receipt)),
             Err(Stop::AlreadyStored { remote_id }) => {
                 tracing::info!("the server already holds this recording; linked to it instead of sending it again");
@@ -774,7 +1574,18 @@ impl UploadBackend for IronMemoBackend {
                         resume.upload_id = None;
                         resume.completed_parts.clear();
                     }
-                    Forget::Recording => resume = UploadResume::default(),
+                    Forget::Recording => {
+                        // Question 14: a recording in parts stays in parts when it has to be created again.
+                        let parts = matches!(mode_of(&resume), Mode::Parts(_));
+                        resume = UploadResume::default();
+                        if parts {
+                            resume.upload_id = Some(PARTS_MARK.to_string());
+                        }
+                    }
+                    Forget::ToParts => {
+                        resume.upload_id = Some(PARTS_MARK.to_string());
+                        resume.completed_parts.clear();
+                    }
                 }
                 tracing::warn!(reason = %reason, "upload attempt failed; it will be retried");
                 Ok(UploadOutcome::RetryLater { after_ms, reason, resume })
@@ -894,11 +1705,14 @@ fn entitlement_from(v: &Value) -> Entitlement {
     Entitlement { plan: find_text(v, &["plan", "plan_name", "tier"]), credits_balance, free_cap_seconds, credits_per_minute, can_record }
 }
 
-/// Counts bytes as the transport pulls them from the file.
+/// Counts bytes as the transport pulls them from the file: `len` bytes (the file, or one part of it) on top of `base`
+/// bytes already sent, of `total`.
 struct ProgressReader<'a, R> {
     inner: R,
     sent: u64,
     total: u64,
+    base: u64,
+    len: u64,
     progress: &'a dyn Fn(u64, u64),
 }
 
@@ -915,7 +1729,7 @@ impl<R: Read> Read for ProgressReader<'_, R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.sent = self.sent.saturating_add(n as u64);
-            (self.progress)(self.sent.min(self.total), self.total);
+            (self.progress)(self.base.saturating_add(self.sent.min(self.len)).min(self.total), self.total);
         }
         Ok(n)
     }
@@ -930,8 +1744,9 @@ fn read_reply(mut response: ureq::http::Response<ureq::Body>) -> std::result::Re
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
     let retry_after_ms = header("retry-after").and_then(|v| v.parse::<u64>().ok()).map(|s| s.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS));
     let etag = header("etag");
+    let date = header("date");
     let body = response.body_mut().with_config().limit(MAX_BODY_BYTES).read_to_string().map_err(|e| transport_stop(&e))?;
-    Ok(Reply { status, body, retry_after_ms, etag })
+    Ok(Reply { status, body, retry_after_ms, etag, date })
 }
 
 /// Transport failures, described without URLs or headers. The ones where no answer came back (no connection, a
@@ -1021,11 +1836,20 @@ fn duplicate_of(reply: &Reply) -> Option<String> {
 
 /// Server recording DTO → [`Remote`]: a failure reason or a failed/deleted status means gone; no status, `created`
 /// or `uploading` means it still waits for its file; any later status (queued, processing, completed,
-/// needs_payment …) means the server has the file.
+/// needs_payment …) means the server has the file. Session race (founder, question 22 e): `uploading` with a
+/// `file_size_bytes` holds its file too, because only finalize writes that size; a session request of a racing retry
+/// put the status back. That regression is logged with the server recording id.
 fn remote_from(v: &Value) -> Remote {
     let status = find_text(v, &["status"]).unwrap_or_default().to_ascii_lowercase();
     if find_text(v, &["failure_reason"]).is_some() || matches!(status.as_str(), "error" | "failed" | "deleted") {
         Remote::Gone
+    } else if status == "uploading" && find_u64(v, &["file_size_bytes"]).is_some_and(|size| size > 0) {
+        let remote = find_text(v, &["id", "recording_id"]).unwrap_or_default();
+        tracing::warn!(
+            remote_recording = %remote,
+            "the server shows a recording that holds its file as uploading (session race, question 22 e); it counts as uploaded"
+        );
+        Remote::Stored
     } else if matches!(status.as_str(), "" | "created" | "uploading") {
         Remote::Open
     } else {
@@ -1040,6 +1864,302 @@ fn recording_gone() -> Stop {
         reason: "The server no longer has this recording; it will be created again.".into(),
         forget: Forget::Recording,
     }
+}
+
+/// D93: storage named another address; the file was not stored here and is not sent there.
+fn storage_redirect(status: u16) -> Stop {
+    Stop::Reject {
+        code: "client.storage_redirect_refused".into(),
+        message: format!("Storage answered with a redirect (HTTP {status}), which the app does not follow; the recording was not stored."),
+    }
+}
+
+/// D74 and the session race (question 22 e) on the answer of a finished upload (finalize, complete). Today's server
+/// echoes no hash; should one appear and differ, the recording was finished with another file: it cannot take this one
+/// any more, and a retry would only find it "stored" and count it as sent. A status still `uploading` is logged with
+/// the server recording id.
+fn check_finished(v: Option<&Value>, remote_id: &str, request: &UploadRequest, fingerprint: &str) -> std::result::Result<(), Stop> {
+    let other_sha =
+        v.and_then(|v| find_text(v, &["sha256", "sha256_hex"])).is_some_and(|hash| !hash.eq_ignore_ascii_case(&request.sha256_hex));
+    let other_fingerprint =
+        !fingerprint.is_empty() && v.and_then(|v| find_text(v, &["fingerprint"])).is_some_and(|f| !f.eq_ignore_ascii_case(fingerprint));
+    if other_sha || other_fingerprint {
+        return Err(Stop::Reject { code: "client.finalize_mismatch".into(), message: OTHER_FILE_MESSAGE.into() });
+    }
+    if v.and_then(|v| find_text(v, &["status"])).is_some_and(|s| s.eq_ignore_ascii_case("uploading")) {
+        tracing::warn!(
+            remote_recording = %remote_id,
+            "the server answered the finished upload with the status uploading (session race, question 22 e)"
+        );
+    }
+    Ok(())
+}
+
+/// Research C.2: whether a failed single PUT moves the recording to parts for its next attempts. All of: the file
+/// needs more than one part, body bytes went out (`sent`), and storage broke the body: a transport error before the
+/// whole body went out (`status` `None`), 408, 5xx, 400 with S3 `RequestTimeout` or `IncompleteBody`, or 403 after the
+/// whole body once the address had expired. Everything else keeps today's handling; API answers never get here.
+fn switch_to_parts(file_size: u64, part_size: u64, sent: u64, status: Option<u16>, s3_code: Option<&str>, url_expired: bool) -> bool {
+    if file_size <= part_size || sent == 0 {
+        return false;
+    }
+    match status {
+        None => sent < file_size,
+        Some(408 | 500..=599) => true,
+        Some(400) => matches!(s3_code, Some("RequestTimeout" | "IncompleteBody")),
+        Some(403) => sent >= file_size && url_expired,
+        Some(_) => false,
+    }
+}
+
+/// `<Code>` and `<Message>` of an S3 error body (`<Error><Code>RequestTimeout</Code><Message>…</Message></Error>`): the
+/// code only when it is one plain word, the message cleaned like every server text (D95).
+fn s3_error(body: &str) -> (Option<String>, Option<String>) {
+    let code = xml_element(body, "Code")
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_string);
+    let message = xml_element(body, "Message").map(clean_server_text).filter(|m| !m.is_empty());
+    (code, message)
+}
+
+/// Text of the first `<name>…</name>` in `body`.
+fn xml_element<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = body.find(open.as_str())? + open.len();
+    let end = start + body[start..].find(format!("</{name}>").as_str())?;
+    Some(&body[start..end])
+}
+
+/// A SHA-256 as the store reports it, as lowercase hex: 64 hex digits, or the 44-character base64 S3 uses for
+/// `ChecksumSHA256`.
+fn sha256_hex_of(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(text.to_ascii_lowercase());
+    }
+    base64_decode(text).filter(|raw| raw.len() == 32).map(hex::encode)
+}
+
+/// Standard base64 with padding (RFC 4648 §4).
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let value = |c: u8| -> Option<u32> {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        Some(u32::from(v))
+    };
+    let quads = bytes.len() / 4;
+    let mut out = Vec::with_capacity(quads * 3);
+    for (i, quad) in bytes.chunks(4).enumerate() {
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && i + 1 != quads) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            n = (n << 6) | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8][..3 - pad]);
+    }
+    Some(out)
+}
+
+/// A minted header the part PUT carries as it is (research A.4): a token name that is not framing, the host or a
+/// credential, and a printable value.
+fn copyable_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.!#$%&'*+^`|~".contains(&b))
+        && !NOT_COPIED_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+        && value.len() <= MAX_HEADER_VALUE
+        && value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+/// An id the server handed out that goes into a path, a query or the resume state: 1 to 128 ASCII letters, digits, `-`
+/// or `_` (the server's ids are UUIDs).
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// The parts the store holds that this attempt counts as sent (research E.3, step 4): listed at their expected size
+/// (the server lists no other) and with the digest of this copy's part, either the store's own SHA-256 or, when the
+/// store reports none, the digest an earlier attempt journaled for that part. Each keeps the store's ETag.
+fn trusted_parts(plan: &PartPlan, manifest: &Manifest, journaled: &[CompletedPart]) -> Vec<CompletedPart> {
+    let mut parts: Vec<CompletedPart> = manifest
+        .stored
+        .iter()
+        .filter(|p| (1..=plan.total()).contains(&p.part_number))
+        .filter(|p| {
+            let digest = plan.digest(p.part_number);
+            match &p.sha256 {
+                Some(stored) => stored == digest,
+                None => journaled.iter().any(|j| j.part_number == p.part_number && j.sha256_hex == digest),
+            }
+        })
+        .map(|p| CompletedPart { part_number: p.part_number, etag: p.etag.clone(), sha256_hex: plan.digest(p.part_number).to_string() })
+        .collect();
+    parts.sort_by_key(|p| p.part_number);
+    parts.dedup_by_key(|p| p.part_number);
+    parts
+}
+
+/// [`Manifest`] of a multipart answer (the start, a part list): `upload_id` (else `fallback_id`), `part_size_bytes`,
+/// `total_parts` and the parts the store holds (`uploaded_parts`).
+fn manifest_from(v: &Value, fallback_id: Option<&str>) -> Option<Manifest> {
+    let upload_id = find_text(v, &["upload_id"]).or_else(|| fallback_id.map(str::to_string)).filter(|id| is_plain_id(id))?;
+    let part_size = find_u64(v, &["part_size_bytes"]).filter(|&size| size > 0)?;
+    let total_parts = find_u64(v, &["total_parts"]).filter(|&total| total > 0)?;
+    let stored = find_value(v, &["uploaded_parts"])
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(stored_part).collect())
+        .unwrap_or_default();
+    Some(Manifest { upload_id, part_size, total_parts, stored })
+}
+
+/// One `uploaded_parts` entry: `part_number`, the store's `etag` (quotes stripped) and its `sha256`, if any.
+fn stored_part(v: &Value) -> Option<StoredPart> {
+    let part_number = v.get("part_number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1)?;
+    let etag = v.get("etag").and_then(Value::as_str).map(|e| e.trim().trim_matches('"').trim().to_string()).filter(|e| !e.is_empty())?;
+    let sha256 = v.get("sha256").and_then(Value::as_str).and_then(sha256_hex_of);
+    Some(StoredPart { part_number, etag, sha256 })
+}
+
+/// A multipart answer that says the session can no longer be used: superseded, aborted or deleted (404, 410),
+/// expired or finalized (409 `recording_upload_expired` or `recording_invalid_state`), or out of this account's reach
+/// (403 `forbidden_workspace`).
+fn parts_session_gone(reply: &Reply) -> bool {
+    let code = || api_error(&reply.body, reply.status).0;
+    matches!(reply.status, 404 | 410)
+        || (reply.status == 409 && matches!(code().as_str(), UPLOAD_EXPIRED | INVALID_STATE))
+        || (reply.status == 400 && code() == SESSION_EXPIRED)
+        || (reply.status == 403 && code() == FORBIDDEN_WORKSPACE)
+}
+
+/// `params.part_number` of a `recording_upload_part_mismatch` refusal; 0 (the whole file) when it names none.
+fn mismatched_part(body: &str) -> u32 {
+    parse_json(body)
+        .and_then(|v| v.get("params").and_then(|p| p.get("part_number")).and_then(Value::as_u64))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// A stop of one part's PUT as a part failure: a retry that keeps everything (a transport error) is worth another try.
+fn transient(stop: Stop) -> PartFailure {
+    match stop {
+        Stop::Retry { after_ms, reason, forget: Forget::Nothing } => PartFailure::Transient { after_ms, reason },
+        other => PartFailure::Stop(other),
+    }
+}
+
+/// Waits `ms` within an attempt in [`WAIT_SLICE`] steps: a stop or a changed sign-in ends it at once (D90, D47).
+fn pause(ms: u64) -> std::result::Result<(), Stop> {
+    let until = Instant::now() + Duration::from_millis(ms);
+    loop {
+        not_aborted()?;
+        same_account()?;
+        let now = Instant::now();
+        if now >= until {
+            return Ok(());
+        }
+        std::thread::sleep(WAIT_SLICE.min(until - now));
+    }
+}
+
+/// How long a presigned address handed out in `reply` stays valid, on the server's own clock: its `expires_at` minus
+/// the answer's `Date`, so a PC clock that is off does not matter. Without both, stapel's 15 minutes.
+fn session_lifetime(reply: &Reply, v: &Value) -> Duration {
+    let expires = find_text(v, &["expires_at"]).and_then(|t| t.parse::<i64>().ok().or_else(|| unix_from_iso8601(&t)));
+    let now = reply.date.as_deref().and_then(unix_from_http_date);
+    match (expires, now) {
+        (Some(expires), Some(now)) => {
+            Duration::from_secs(u64::try_from(expires.saturating_sub(now)).unwrap_or(0).min(MAX_SESSION_LIFETIME))
+        }
+        _ => SESSION_TTL,
+    }
+}
+
+/// Seconds since 1970 of an RFC 3339 time as the server writes it (`2026-12-26T17:04:05.123456Z`, `…+00:00`,
+/// `…-05:00`; also with a space for the `T`, no zone meaning UTC). The fraction is dropped.
+fn unix_from_iso8601(text: &str) -> Option<i64> {
+    let b = text.trim().as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (year, month, day) = (digits(&b[0..4])?, digits(&b[5..7])?, digits(&b[8..10])?);
+    let (hour, minute, second) = (digits(&b[11..13])?, digits(&b[14..16])?, digits(&b[17..19])?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut zone = &b[19..];
+    if let Some(fraction) = zone.strip_prefix(b".") {
+        let n = fraction.iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        zone = &fraction[n..];
+    }
+    let offset = match zone {
+        [] | [b'Z' | b'z'] => 0,
+        [sign, h1, h2, b':', m1, m2] | [sign, h1, h2, m1, m2] if matches!(sign, b'+' | b'-') => {
+            let minutes = digits(&[*h1, *h2])? * 60 + digits(&[*m1, *m2])?;
+            if *sign == b'+' {
+                minutes * 60
+            } else {
+                -minutes * 60
+            }
+        }
+        _ => return None,
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset)
+}
+
+/// Seconds since 1970 of an HTTP `Date` in the IMF-fixdate form servers send (`Sun, 06 Nov 1994 08:49:37 GMT`,
+/// RFC 9110 §5.6.7). The obsolete forms are not read; a session then falls back to its default lifetime.
+fn unix_from_http_date(text: &str) -> Option<i64> {
+    let b = text.trim().as_bytes();
+    if b.len() != 29 || &b[3..5] != b", " || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' {
+        return None;
+    }
+    if &b[25..] != b" GMT" {
+        return None;
+    }
+    let day = digits(&b[5..7])?;
+    let month = i64::try_from(MONTHS.iter().position(|m| m.as_bytes() == &b[8..11])?).ok()? + 1;
+    let year = digits(&b[12..16])?;
+    let (hour, minute, second) = (digits(&b[17..19])?, digits(&b[20..22])?, digits(&b[23..25])?);
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar (H. Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// A run of ASCII digits as a number.
+fn digits(b: &[u8]) -> Option<i64> {
+    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    b.iter().try_fold(0i64, |n, c| n.checked_mul(10)?.checked_add(i64::from(c - b'0')))
 }
 
 /// `(code, message)` of an API error body: stapel `{localizable_error, error, params}`, `{code, message}`,
@@ -1160,6 +2280,14 @@ fn find_bool(v: &Value, keys: &[&str]) -> Option<bool> {
     }
 }
 
+fn find_u64(v: &Value, keys: &[&str]) -> Option<u64> {
+    match find_value(v, keys)? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,6 +2335,27 @@ mod tests {
         }
     }
 
+    /// A single-PUT session at `storage_url` that is valid for its default lifetime.
+    fn session_at(storage_url: &str) -> Session {
+        Session { storage_url: storage_url.into(), upload_id: "u-1".into(), valid_until: Instant::now() + SESSION_TTL }
+    }
+
+    fn reply(status: u16, body: &str) -> Reply {
+        Reply { status, body: body.to_string(), retry_after_ms: None, etag: None, date: None }
+    }
+
+    /// A temp folder under the worktree's target folder (on D:), removed on drop.
+    fn temp_dir(prefix: &str) -> tempfile::TempDir {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&target).expect("target tmp");
+        tempfile::Builder::new().prefix(prefix).tempdir_in(&target).expect("temp dir")
+    }
+
+    /// `len` bytes that differ from part to part.
+    fn sample_bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect()
+    }
+
     #[test]
     fn storage_urls_need_https_unless_the_api_itself_is_local_http() {
         // D92, both directions.
@@ -1229,7 +2378,7 @@ mod tests {
         // End to end: refused before the file is opened or anything is sent (the file does not even exist).
         let backend = IronMemoBackend::new("https://app.ironmemo.com", Arc::new(OneCredential)).expect("backend");
         let request = dummy_request(Path::new("missing-upload-copy.opus"));
-        match backend.put_file("http://127.0.0.1:9/storage/obj", &request, &|_, _| {}) {
+        match backend.put_file(&session_at("http://127.0.0.1:9/storage/obj"), &request, &|_, _| {}) {
             Err(Stop::Reject { code, .. }) => assert_eq!(code, "client.insecure_upload_url"),
             _ => panic!("plain HTTP to loopback is refused for an HTTPS API"),
         }
@@ -1244,7 +2393,8 @@ mod tests {
         let abort = Arc::new(AtomicBool::new(false));
         let _attempt = AttemptAccount::enter_abortable(None, Some(Arc::clone(&abort)));
         let progress = |_: u64, _: u64| {};
-        let mut reader = ProgressReader { inner: std::io::Cursor::new(vec![7u8; 64]), sent: 0, total: 64, progress: &progress };
+        let mut reader =
+            ProgressReader { inner: std::io::Cursor::new(vec![7u8; 64]), sent: 0, total: 64, base: 0, len: 64, progress: &progress };
         let mut buf = [0u8; 16];
         assert_eq!(reader.read(&mut buf).expect("first block"), 16);
         let backend = IronMemoBackend::new("http://127.0.0.1:9", Arc::new(OneCredential)).expect("backend");
@@ -1260,7 +2410,7 @@ mod tests {
             Err(PipelineError::Network(reason)) => assert_eq!(reason, UPLOAD_INTERRUPTED),
             other => panic!("expected the stop, got {other:?}"),
         }
-        match backend.put_file("http://127.0.0.1:9/storage/obj", &dummy_request(Path::new("missing.opus")), &|_, _| {}) {
+        match backend.put_file(&session_at("http://127.0.0.1:9/storage/obj"), &dummy_request(Path::new("missing.opus")), &|_, _| {}) {
             Err(Stop::Retry { reason, .. }) => assert_eq!(reason, UPLOAD_INTERRUPTED),
             _ => panic!("the PUT does not start for a stopped attempt"),
         }
@@ -1294,12 +2444,12 @@ mod tests {
         assert_eq!(message, "Bad request INFO upload finished daolpux");
         assert!(!message.contains(['\r', '\n', '\u{202E}', '\u{2066}', '\u{2069}']), "{message:?}");
         assert_eq!(message.lines().count(), 1);
-        match classify(&Reply { status: 422, body: body.into(), retry_after_ms: None, etag: None }) {
+        match classify(&reply(422, body)) {
             Stop::Reject { message, .. } => assert_eq!(message, "Bad request INFO upload finished daolpux"),
             _ => panic!("422 is a rejection"),
         }
         let busy = r#"{"code":"error.503.busy","message":"down\u2028for\tmaintenance\u0000\u200f"}"#;
-        match classify(&Reply { status: 503, body: busy.into(), retry_after_ms: None, etag: None }) {
+        match classify(&reply(503, busy)) {
             Stop::Retry { reason, .. } => assert_eq!(reason, "down for maintenance (error.503.busy)"),
             _ => panic!("503 is retried"),
         }
@@ -1380,6 +2530,12 @@ mod tests {
         }
         assert_eq!(state(r#"{"id":"r","status":"queued","failure_reason":"upload_abandoned"}"#), Remote::Gone);
         assert_eq!(state(r#"{"recording":{"id":"r","status":"completed"}}"#), Remote::Stored, "wrapped DTO");
+        // Question 22 e: only finalize writes the size, so `uploading` with one holds its file.
+        assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":12345}"#), Remote::Stored);
+        assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":"12345"}"#), Remote::Stored);
+        assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":null}"#), Remote::Open);
+        assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":0}"#), Remote::Open);
+        assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":12345,"failure_reason":"upload_abandoned"}"#), Remote::Gone);
     }
 
     #[test]
@@ -1406,7 +2562,7 @@ mod tests {
 
     #[test]
     fn statuses_map_to_outcomes() {
-        let reply = |status: u16, body: &str| Reply { status, body: body.to_string(), retry_after_ms: Some(7_000), etag: None };
+        let reply = |status: u16, body: &str| Reply { retry_after_ms: Some(7_000), ..reply(status, body) };
         for status in [402u16, 413, 415, 422, 400, 403] {
             assert!(matches!(classify(&reply(status, "{}")), Stop::Reject { .. }), "HTTP {status} is permanent");
         }
@@ -1527,7 +2683,8 @@ mod tests {
         let _attempt = AttemptAccount::enter(Some((3, generation)));
         let seen = Mutex::new(Vec::new());
         let progress = |sent: u64, total: u64| seen.lock().unwrap_or_else(|p| p.into_inner()).push((sent, total));
-        let mut reader = ProgressReader { inner: std::io::Cursor::new(vec![7u8; 64]), sent: 0, total: 64, progress: &progress };
+        let mut reader =
+            ProgressReader { inner: std::io::Cursor::new(vec![7u8; 64]), sent: 0, total: 64, base: 0, len: 64, progress: &progress };
         let mut buf = [0u8; 16];
         assert_eq!(reader.read(&mut buf).expect("first block"), 16);
         assert!(same_account().is_ok(), "nothing changed yet");
@@ -1541,5 +2698,276 @@ mod tests {
             }
             _ => panic!("a changed sign-in stops the upload with a retry that keeps the resume state"),
         }
+    }
+
+    #[test]
+    fn part_plans_agree_with_fingerprint_v1_and_cut_exact_ranges() {
+        let dir = temp_dir("part-plan");
+        let path = dir.path().join("copy.opus");
+        let bytes = sample_bytes(40_000);
+        std::fs::write(&path, &bytes).expect("write");
+        let plan = PartPlan::hash(&path, 40_000, 16_384).expect("plan");
+        assert_eq!(plan.fingerprint, fingerprint_v1(&path, 40_000, 16_384).expect("fingerprint"));
+        assert_eq!(plan.total(), 3);
+        assert_eq!((plan.range(1), plan.range(2), plan.range(3)), ((0, 16_384), (16_384, 16_384), (32_768, 7_232)));
+        for n in 1..=3 {
+            let (offset, len) = plan.range(n);
+            let slice = &bytes[usize::try_from(offset).expect("offset")..usize::try_from(offset + len).expect("end")];
+            assert_eq!(plan.digest(n), hex::encode(Sha256::digest(slice)), "part {n}");
+            assert_eq!(hash_range(&path, offset, len).expect("range"), plan.digest(n));
+        }
+        assert_eq!((plan.digest(0), plan.digest(4)), ("", ""));
+        let part = |n: u32| CompletedPart { part_number: n, etag: "e".into(), sha256_hex: String::new() };
+        assert_eq!(plan.bytes_of(&[part(3), part(1), part(1), part(9)]), 16_384 + 7_232, "each part once, unknown ones not at all");
+        // The fingerprint binds the part size: the same bytes cut at 10 MiB give another one.
+        assert_ne!(plan.fingerprint, fingerprint_v1(&path, 40_000, FINGERPRINT_PART_SIZE).expect("fingerprint"));
+        // An exact multiple ends with a full part; an empty copy is one empty part.
+        let exact = PartPlan::hash(&path, 32_768, 16_384).expect("plan");
+        assert_eq!((exact.total(), exact.range(2)), (2, (16_384, 16_384)));
+        let empty = PartPlan::hash(&path, 0, 16_384).expect("plan");
+        assert_eq!((empty.total(), empty.range(1), empty.digest(1)), (1, (0, 0), hex::encode(Sha256::digest(b"")).as_str()));
+        assert!(hash_range(&path, 39_000, 2_000).is_err(), "a range past the end is refused");
+        assert!(PartPlan::hash(&path, 40_000, 3).is_err(), "more than 10 000 parts");
+        assert!(part_size_fits(FINGERPRINT_PART_SIZE, 16 * 1024 * 1024 * 1024), "16 GiB is 1639 parts");
+        assert!(!part_size_fits(0, 1) && !part_size_fits(MAX_PART_SIZE + 1, 1));
+    }
+
+    #[test]
+    fn resume_ids_carry_the_mode_and_the_session() {
+        let fingerprint = "ab".repeat(32);
+        let resume = |id: &str| UploadResume {
+            remote_recording_id: Some("rec-1".into()),
+            upload_id: Some(id.to_string()),
+            completed_parts: Vec::new(),
+        };
+        assert_eq!(mode_of(&UploadResume::default()), Mode::Single);
+        assert_eq!(mode_of(&resume("8f14e45f-ceea-467a-9575-1a5a8d0b4a2b")), Mode::Single, "a single-PUT session id");
+        assert_eq!(mode_of(&resume("mp:")), Mode::Parts(None));
+        let session = PartsSession { upload_id: "mp-1".into(), fingerprint: fingerprint.clone() };
+        let id = parts_id(Some(&session));
+        assert_eq!(id, format!("mp:mp-1#{fingerprint}"));
+        assert_eq!(mode_of(&resume(&id)), Mode::Parts(Some(session)));
+        assert_eq!(parts_id(None), "mp:");
+        // A damaged mark still means parts mode, only without a session to continue.
+        for damaged in [
+            "mp:mp-1".to_string(),
+            format!("mp:#{fingerprint}"),
+            format!("mp:mp-1#{}", "AB".repeat(32)),
+            format!("mp:mp-1#{}", "ab".repeat(31)),
+        ] {
+            assert_eq!(mode_of(&resume(&damaged)), Mode::Parts(None), "{damaged}");
+        }
+    }
+
+    #[test]
+    fn only_a_broken_storage_body_switches_to_parts() {
+        let (big, part) = (40_000u64, 16_384u64);
+        // T1: the link broke mid-body; not before the first byte (offline) and not after the last (the answer was lost).
+        assert!(switch_to_parts(big, part, 1, None, None, false));
+        assert!(switch_to_parts(big, part, big - 1, None, None, false));
+        assert!(!switch_to_parts(big, part, 0, None, None, false));
+        assert!(!switch_to_parts(big, part, big, None, None, false));
+        // T2 and T3.
+        for status in [408u16, 500, 502, 503, 504] {
+            assert!(switch_to_parts(big, part, 100, Some(status), None, false), "HTTP {status}");
+        }
+        assert!(switch_to_parts(big, part, 100, Some(400), Some("RequestTimeout"), false));
+        assert!(switch_to_parts(big, part, 100, Some(400), Some("IncompleteBody"), false));
+        assert!(!switch_to_parts(big, part, 100, Some(400), Some("BadDigest"), false));
+        assert!(!switch_to_parts(big, part, 100, Some(400), None, false));
+        // T4: 403 only after the whole body, once the address had expired.
+        assert!(switch_to_parts(big, part, big, Some(403), Some("AccessDenied"), true));
+        assert!(!switch_to_parts(big, part, big, Some(403), Some("AccessDenied"), false));
+        assert!(!switch_to_parts(big, part, big - 1, Some(403), Some("AccessDenied"), true));
+        // Never for other refusals, for a file of one part, or with nothing sent.
+        for status in [401u16, 404, 409, 411, 413, 429] {
+            assert!(!switch_to_parts(big, part, big, Some(status), None, true), "HTTP {status}");
+        }
+        assert!(!switch_to_parts(part, part, 100, Some(503), None, false), "one part is the same single request");
+        assert!(!switch_to_parts(big, part, 0, Some(503), None, false));
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>RequestTimeout</Code><Message>Your socket connection \
+                    to the server was not read from or written to within the timeout period.</Message><RequestId>1</RequestId></Error>";
+        let (code, message) = s3_error(body);
+        assert_eq!(code.as_deref(), Some("RequestTimeout"));
+        assert!(message.is_some_and(|m| m.starts_with("Your socket connection")));
+        assert_eq!(s3_error("<Error><Code>Bad Code<x></Code></Error>").0, None, "a code that is not one plain word");
+        assert_eq!(
+            s3_error("<Error><Message>Request has expired\r\nINFO forged</Message></Error>").1.as_deref(),
+            Some("Request has expired INFO forged")
+        );
+        assert_eq!(s3_error("not xml"), (None, None));
+        assert_eq!(s3_error("<Code>unterminated"), (None, None));
+    }
+
+    #[test]
+    fn server_clocks_are_read_exactly() {
+        // RFC 9110's own example.
+        assert_eq!(unix_from_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(unix_from_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        let at = unix_from_http_date("Sat, 26 Dec 2026 17:04:05 GMT").expect("date");
+        for iso in [
+            "2026-12-26T17:04:05Z",
+            "2026-12-26T17:04:05.123456+00:00",
+            "2026-12-26T12:04:05-05:00",
+            "2026-12-26 17:04:05",
+            "2026-12-26T22:34:05+0530",
+        ] {
+            assert_eq!(unix_from_iso8601(iso), Some(at), "{iso}");
+        }
+        assert_eq!(
+            unix_from_iso8601("2024-03-01T00:00:00Z").zip(unix_from_iso8601("2024-02-29T00:00:00Z")).map(|(a, b)| a - b),
+            Some(86_400)
+        );
+        for bad in [
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+            "Sun, 36 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(unix_from_http_date(bad), None, "{bad}");
+        }
+        for bad in ["2026-13-01T00:00:00Z", "2026-12-26T17:04:05+0", "2026-12-26T17:04:05.", "26.12.2026", "2026-12-26T17:04:05Zjunk"] {
+            assert_eq!(unix_from_iso8601(bad), None, "{bad}");
+        }
+        // The address lives as long as the server's own clock says, whatever this PC's clock shows.
+        let dated = Reply { date: Some("Sat, 26 Dec 2026 17:04:05 GMT".into()), ..reply(201, "{}") };
+        let expiring = |at: &str| json!({ "upload_id": "u", "expires_at": at });
+        assert_eq!(session_lifetime(&dated, &expiring("2026-12-26T17:19:05Z")), Duration::from_secs(900));
+        assert_eq!(session_lifetime(&dated, &expiring("2026-12-26T12:05:05-05:00")), Duration::from_secs(60));
+        assert_eq!(session_lifetime(&dated, &expiring("2026-12-26T17:00:00Z")), Duration::ZERO, "already past");
+        assert_eq!(session_lifetime(&dated, &expiring("2027-12-26T17:00:00Z")), Duration::from_secs(MAX_SESSION_LIFETIME));
+        assert_eq!(session_lifetime(&reply(201, "{}"), &expiring("2026-12-26T17:19:05Z")), SESSION_TTL, "no Date header");
+        assert_eq!(session_lifetime(&dated, &json!({ "upload_id": "u" })), SESSION_TTL, "no expires_at");
+    }
+
+    #[test]
+    fn store_digests_minted_headers_and_ids_are_read_strictly() {
+        // RFC 4648 §10.
+        for (text, plain) in
+            [("Zg==", "f"), ("Zm8=", "fo"), ("Zm9v", "foo"), ("Zm9vYg==", "foob"), ("Zm9vYmE=", "fooba"), ("Zm9vYmFy", "foobar")]
+        {
+            assert_eq!(base64_decode(text).as_deref(), Some(plain.as_bytes()), "{text}");
+        }
+        for bad in ["", "Zg=", "Z===", "Zg==Zg==", "Zm9*"] {
+            assert_eq!(base64_decode(bad), None, "{bad}");
+        }
+        // SHA-256 of nothing, in the base64 S3 reports for ChecksumSHA256 and in hex.
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(sha256_hex_of("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=").as_deref(), Some(empty));
+        assert_eq!(sha256_hex_of(&empty.to_ascii_uppercase()).as_deref(), Some(empty));
+        assert_eq!(sha256_hex_of("Zm9v"), None, "three bytes are no SHA-256");
+        assert_eq!(sha256_hex_of(&"g".repeat(64)), None);
+        // Minted headers go out as they are, except framing, the host and credentials.
+        assert!(copyable_header("x-amz-checksum-sha256", "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="));
+        assert!(copyable_header("x-amz-sdk-checksum-algorithm", "SHA256"));
+        assert!(copyable_header("Content-Type", "audio/ogg"));
+        for name in ["Host", "content-length", "Transfer-Encoding", "Connection", "Authorization", "Cookie", "Expect"] {
+            assert!(!copyable_header(name, "x"), "{name}");
+        }
+        assert!(!copyable_header("x-amz-meta-a", "a\r\nInjected: 1"), "no header injection");
+        assert!(!copyable_header("bad header", "v"));
+        assert!(!copyable_header("", "v"));
+        assert!(!copyable_header("x-long", &"a".repeat(MAX_HEADER_VALUE + 1)));
+        // Ids that go into paths and the resume state.
+        assert!(is_plain_id("mp-1") && is_plain_id("8f14e45f-ceea-467a-9575-1a5a8d0b4a2b"));
+        for bad in ["", "a/b", "..", "a b", "mp:1", "a#b"] {
+            assert!(!is_plain_id(bad), "{bad}");
+        }
+        assert!(!is_plain_id(&"x".repeat(129)));
+    }
+
+    #[test]
+    fn the_store_part_list_decides_which_parts_count() {
+        let dir = temp_dir("trusted-parts");
+        let path = dir.path().join("copy.opus");
+        std::fs::write(&path, sample_bytes(40_000)).expect("write");
+        let plan = PartPlan::hash(&path, 40_000, 16_384).expect("plan");
+        let v = json!({
+            "upload_id": "mp-1", "recording_id": "rec-1", "part_size_bytes": 16_384, "total_parts": 3,
+            "uploaded_parts": [
+                { "part_number": 1, "etag": "\"e1\"", "size": 16_384, "sha256": plan.digest(1) },
+                { "part_number": 2, "etag": "e2", "size": 16_384, "sha256": "00".repeat(32) },
+                { "part_number": 3, "etag": "e3", "size": 7_232, "sha256": null },
+                { "part_number": 0, "etag": "e0", "sha256": null },
+                { "part_number": 4, "etag": "e4", "sha256": null },
+                { "part_number": 1, "etag": " ", "sha256": null }
+            ],
+            "missing": [2], "parts": []
+        });
+        let manifest = manifest_from(&v, None).expect("manifest");
+        assert!(plan.fits(&manifest));
+        assert_eq!(
+            manifest.stored.iter().map(|p| p.part_number).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "part 0 and a blank ETag are dropped"
+        );
+        // Part 1: the store's digest is this copy's. Part 2: another digest. Part 3: none, so only a journaled one counts.
+        let numbers = |parts: &[CompletedPart]| parts.iter().map(|p| (p.part_number, p.etag.clone())).collect::<Vec<_>>();
+        assert_eq!(numbers(&trusted_parts(&plan, &manifest, &[])), vec![(1, "e1".to_string())]);
+        let journaled = [CompletedPart { part_number: 3, etag: "old".into(), sha256_hex: plan.digest(3).into() }];
+        let trusted = trusted_parts(&plan, &manifest, &journaled);
+        assert_eq!(numbers(&trusted), vec![(1, "e1".to_string()), (3, "e3".to_string())], "the store's ETag wins");
+        assert!(trusted.iter().all(|p| p.sha256_hex == plan.digest(p.part_number)));
+        let other_copy = [CompletedPart { part_number: 3, etag: "old".into(), sha256_hex: "11".repeat(32) }];
+        assert_eq!(trusted_parts(&plan, &manifest, &other_copy).len(), 1, "a journaled digest of another copy does not count");
+        // Digests the store reports in base64 count the same.
+        let raw = hex::decode(plan.digest(2)).expect("hex");
+        let in_base64 = json!({ "upload_id": "mp-1", "part_size_bytes": 16_384, "total_parts": 3,
+            "uploaded_parts": [{ "part_number": 2, "etag": "e2", "sha256": base64(&raw) }] });
+        assert_eq!(numbers(&trusted_parts(&plan, &manifest_from(&in_base64, None).expect("manifest"), &[])), vec![(2, "e2".to_string())]);
+        // Wrapped answers and numbers as text are read; a session without the promised fields is none.
+        let wrapped = json!({ "data": { "upload_id": "mp-2", "part_size_bytes": "16384", "total_parts": 3, "parts": [] } });
+        assert_eq!(manifest_from(&wrapped, None).map(|m| (m.upload_id, m.part_size)), Some(("mp-2".into(), 16_384)));
+        assert_eq!(
+            manifest_from(&json!({ "part_size_bytes": 16_384, "total_parts": 3 }), Some("mp-1")).map(|m| m.upload_id),
+            Some("mp-1".into())
+        );
+        assert!(manifest_from(&json!({ "upload_id": "mp/1", "part_size_bytes": 1, "total_parts": 1 }), None).is_none());
+        assert!(manifest_from(&json!({ "upload_id": "mp-1", "part_size_bytes": 0, "total_parts": 1 }), None).is_none());
+        assert!(manifest_from(&json!({ "upload_id": "mp-1", "part_size_bytes": 1 }), None).is_none());
+    }
+
+    #[test]
+    fn multipart_answers_that_end_a_session() {
+        let error = |status: u16, code: &str| reply(status, &format!(r#"{{"localizable_error":"{code}","error":"x","params":{{}}}}"#));
+        for (status, code) in [
+            (404, "error.404.upload_session_not_found"),
+            (404, "error.404.recording_not_found"),
+            (409, UPLOAD_EXPIRED),
+            (409, INVALID_STATE),
+            (403, FORBIDDEN_WORKSPACE),
+        ] {
+            assert!(parts_session_gone(&error(status, code)), "{status} {code}");
+        }
+        for (status, code) in [
+            (409, PARTS_MISSING),
+            (409, PART_MISMATCH),
+            (403, "error.403.email_required"),
+            (503, "error.503.recording_upload_unverifiable"),
+        ] {
+            assert!(!parts_session_gone(&error(status, code)), "{status} {code}");
+        }
+        assert_eq!(mismatched_part(r#"{"localizable_error":"error.409.recording_upload_part_mismatch","params":{"part_number":7}}"#), 7);
+        assert_eq!(mismatched_part(r#"{"localizable_error":"error.409.recording_upload_part_mismatch","params":{"part_number":0}}"#), 0);
+        assert_eq!(mismatched_part(r#"{"params":{}}"#), 0);
+        assert_eq!(mismatched_part("not json"), 0);
+    }
+
+    /// Standard base64 with padding, for the store's digests in these tests.
+    fn base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
     }
 }

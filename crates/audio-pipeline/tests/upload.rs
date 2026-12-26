@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -10,22 +11,24 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use audio_pipeline::impls::export::LocalExportBackend;
+use audio_pipeline::impls::export::{assemble_upload_copy, LocalExportBackend};
 use audio_pipeline::impls::ironmemo::{fingerprint_v1, IronMemoBackend, FINGERPRINT_PART_SIZE};
 use audio_pipeline::impls::opus::LibopusEncoder;
 use audio_pipeline::impls::outbox::SqliteOutbox;
 use audio_pipeline::impls::segment::SegmentWriter;
 use audio_pipeline::impls::uploader::{
     attempt_aborted, AccountGeneration, UploadJournal, Uploader, UploaderHandle, ACCOUNT_CHANGED_MESSAGE, NO_COMPLETE_AUDIO_MESSAGE,
+    SESSION_EXPIRED_MESSAGE,
 };
-use audio_pipeline::impls::util::{sha256_file, sha256_hex, unix_ms};
+use audio_pipeline::impls::util::{sha256_file, sha256_hex, staging_file_name, unix_ms};
 use audio_pipeline::ipc::UploadProgress;
 use audio_pipeline::{
     AccountApi, AppEvent, CompletedPart, NewRecording, OpusEncoder, Outbox, PipelineError, RecordingPatch, RecordingState, Result,
-    SegmentMeta, SourceKind, TokenProvider, UploadBackend, UploadOutcome, UploadRequest, UploadResume, WarningCode,
+    SegmentMeta, SourceKind, SpeechSpan, TokenProvider, UploadBackend, UploadOutcome, UploadRequest, UploadResume, WarningCode,
 };
 use common::*;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 // ------------------------------------------------------------------------------------------------
 // Scripted HTTP/1.1 server (one request per connection, `Connection: close`)
@@ -57,6 +60,7 @@ impl Seen {
     }
 }
 
+#[derive(Clone)]
 struct Answer {
     status: u16,
     headers: Vec<(String, String)>,
@@ -79,7 +83,17 @@ struct MockServer {
 }
 
 impl MockServer {
-    fn start(mut handler: impl FnMut(&Seen, &str) -> Answer + Send + 'static) -> Self {
+    fn start(handler: impl FnMut(&Seen, &str) -> Answer + Send + 'static) -> Self {
+        Self::start_cutting(|_| None, handler)
+    }
+
+    /// Like [`Self::start`], except that a request `cut` names a byte count for is never answered: its connection is
+    /// dropped once that many body bytes arrived, with the rest unread (a link that broke during the body). The request
+    /// is recorded with the bytes that arrived.
+    fn start_cutting(
+        cut: impl Fn(&Seen) -> Option<usize> + Send + 'static,
+        mut handler: impl FnMut(&Seen, &str) -> Answer + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
         listener.set_nonblocking(true).expect("non-blocking listener");
         let base = format!("http://{}", listener.local_addr().expect("address"));
@@ -89,7 +103,7 @@ impl MockServer {
         let join = thread::spawn(move || {
             while !stop_in.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &mut handler, &seen_in, &base_in),
+                    Ok((stream, _)) => serve(stream, &cut, &mut handler, &seen_in, &base_in),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
                     Err(_) => break,
                 }
@@ -116,12 +130,24 @@ impl Drop for MockServer {
     }
 }
 
-fn serve(mut stream: TcpStream, handler: &mut impl FnMut(&Seen, &str) -> Answer, seen: &Mutex<Vec<Seen>>, base: &str) {
+fn serve(
+    mut stream: TcpStream,
+    cut: &dyn Fn(&Seen) -> Option<usize>,
+    handler: &mut impl FnMut(&Seen, &str) -> Answer,
+    seen: &Mutex<Vec<Seen>>,
+    base: &str,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Some(request) = read_request(&mut stream) else {
+    let Some((request, was_cut)) = read_request(&mut stream, cut) else {
         return;
     };
+    if was_cut {
+        seen.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+        // The rest of the body stays unread: the client's next write fails, as on a link that broke.
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     let answer = handler(&request, base);
     seen.lock().unwrap_or_else(|p| p.into_inner()).push(request);
     let mut head = format!("HTTP/1.1 {} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n", answer.status, answer.body.len());
@@ -135,7 +161,8 @@ fn serve(mut stream: TcpStream, handler: &mut impl FnMut(&Seen, &str) -> Answer,
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Seen> {
+/// What arrived of one request, and whether `cut` stopped it during the body.
+fn read_request(stream: &mut TcpStream, cut: &dyn Fn(&Seen) -> Option<usize>) -> Option<(Seen, bool)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let header_end = loop {
@@ -155,17 +182,19 @@ fn read_request(stream: &mut TcpStream) -> Option<Seen> {
     let target = request_line.next()?.to_string();
     let headers: Vec<(String, String)> =
         lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
-    let mut body = buf[header_end + 4..].to_vec();
-    let length = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
-    while body.len() < length {
+    let mut request = Seen { method, target, headers, body: buf[header_end + 4..].to_vec() };
+    let length = request.header("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let stop_at = cut(&request).map(|n| n.min(length));
+    let want = stop_at.unwrap_or(length);
+    while request.body.len() < want {
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             break;
         }
-        body.extend_from_slice(&chunk[..n]);
+        request.body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(length);
-    Some(Seen { method, target, headers, body })
+    request.body.truncate(want);
+    Some((request, stop_at.is_some()))
 }
 
 /// Hands out the scripted credentials in order; the last one repeats.
@@ -1122,6 +1151,11 @@ fn uploader_retries_then_uploads() {
 
 /// Encode 2 s of tones into one sealed segment of a new recording in state `savedLocal`.
 fn make_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {
+    make_recording_frames(outbox, root, id, 100);
+}
+
+/// [`make_recording`] with `frames` frames of 20 ms.
+fn make_recording_frames(outbox: &mut SqliteOutbox, root: &Path, id: &str, frames: u32) {
     let dir = root.join(id);
     outbox
         .create_recording(&NewRecording {
@@ -1159,7 +1193,7 @@ fn make_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {
             amplitude * ((i / 2) as f32 * 0.0577).sin()
         })
         .collect();
-    for _ in 0..100 {
+    for _ in 0..frames {
         encoder.encode_frame(&frame, &mut packet).expect("encode");
         writer.write_packet(&packet, 960).expect("write");
     }
@@ -1169,12 +1203,9 @@ fn make_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {
     }
     let (duration, bytes, sha) = writer.seal().expect("seal");
     outbox.seal_segment(id, 0, duration, bytes, &sha).expect("seal row");
-    outbox
-        .update_recording(
-            id,
-            &RecordingPatch { state: Some(RecordingState::SavedLocal), duration_ms: Some(2_000), ..RecordingPatch::default() },
-        )
-        .expect("saved");
+    let patch =
+        RecordingPatch { state: Some(RecordingState::SavedLocal), duration_ms: Some(u64::from(frames) * 20), ..RecordingPatch::default() };
+    outbox.update_recording(id, &patch).expect("saved");
 }
 
 /// Refuses for lack of credits until `allow` is set, then uploads through the local exporter.
@@ -2106,4 +2137,1626 @@ fn upload_failed_is_raised_while_a_recording_waits_for_the_user() {
     assert!(wait_until(Duration::from_secs(5), || failed() == vec![true, false]), "{:?}", failed());
     handle.shutdown();
     assert_eq!(failed(), vec![true, false], "raised once, cleared once");
+}
+
+// ------------------------------------------------------------------------------------------------
+// Founder answers of 2026-12-26: verified parts after a broken single PUT (question 14), the session race (22 e), the
+// pinned compaction flag, the expired session (30), the held staging copy (33 В)
+// ------------------------------------------------------------------------------------------------
+
+/// `POST` starts a multipart session of `rec-42`; `/<session>/parts` mints (`POST`) and lists (`GET`) its parts,
+/// `/<session>/complete` completes it.
+const MULTIPART: &str = "/recordings/api/recordings/rec-42/multipart";
+/// `GET …?fingerprint=&workspace_id=`: the multipart session the server knows for a copy.
+const LOOKUP: &str = "/recordings/api/recordings/uploads/lookup";
+/// Part size of the small multipart cases: `copy_file(_, 50_000)` is four parts (three of 16 KiB and one of 848 bytes).
+const SMALL_PART: u64 = 16_384;
+/// Fingerprint v1 of `copy_file(_, 50_000)` in 16 KiB parts, computed in Python (fingerprint-vectors.py).
+const FINGERPRINT_50K_16K: &str = "b5bf7f6ee1aabad611ad7fd80267e5596920333da6e83233b8e6cfe7e726c3c5";
+/// Windows `ERROR_SHARING_VIOLATION`: a handle that is open denies the access asked for.
+const SHARING_VIOLATION: i32 = 32;
+
+/// Called by the fake store with the number of every part it hands out an address for.
+type MintHook = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// Standard base64 with padding (RFC 4648 §4), as S3 writes `x-amz-checksum-sha256`.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The base64 form of a SHA-256 given in hex.
+fn base64_of_hex(digest: &str) -> String {
+    base64(&hex::decode(digest).expect("hex digest"))
+}
+
+/// Fingerprint v1 from the SHA-256 (hex) of every part, computed here the way stapel_recordings.chunked computes it.
+fn fingerprint_of(size: u64, part_size: u64, digests: &[String]) -> String {
+    let mut outer = Sha256::new();
+    outer.update(b"stapel-upload-v1\n");
+    outer.update(format!("{size}\n{part_size}\n").as_bytes());
+    for digest in digests {
+        outer.update(hex::decode(digest).expect("hex digest"));
+    }
+    hex::encode(outer.finalize())
+}
+
+/// The SHA-256 (hex) of every `part_size`-byte part of `data`.
+fn part_digests(data: &[u8], part_size: u64) -> Vec<String> {
+    data.chunks(usize::try_from(part_size).expect("part size")).map(sha256_hex).collect()
+}
+
+/// The 1-based part `n` of `data` in `part_size`-byte parts.
+fn part_of(data: &[u8], part_size: u64, n: u32) -> &[u8] {
+    let size = usize::try_from(part_size).expect("part size");
+    let start = (n as usize - 1) * size;
+    &data[start..(start + size).min(data.len())]
+}
+
+/// Value of `key` in the query of `target` (the values here need no decoding).
+fn query_value(target: &str, key: &str) -> Option<String> {
+    target.split_once('?')?.1.split('&').filter_map(|pair| pair.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+}
+
+fn mint_route(session: &str) -> (String, String) {
+    route("POST", &format!("{MULTIPART}/{session}/parts"))
+}
+
+fn list_route(session: &str) -> (String, String) {
+    route("GET", &format!("{MULTIPART}/{session}/parts"))
+}
+
+fn complete_route(session: &str) -> (String, String) {
+    route("POST", &format!("{MULTIPART}/{session}/complete"))
+}
+
+fn part_route(n: u32) -> (String, String) {
+    route("PUT", &format!("/storage/part-{n}"))
+}
+
+/// The requests of a multipart run of `session` that sends `parts` (an address, then the PUT) and completes.
+fn parts_run(session: &str, parts: impl IntoIterator<Item = u32>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = parts.into_iter().flat_map(|n| [mint_route(session), part_route(n)]).collect();
+    out.push(complete_route(session));
+    out
+}
+
+/// The routes the server saw from request `from` on.
+fn routes_from(server: &MockServer, from: usize) -> Vec<(String, String)> {
+    server.routes().into_iter().skip(from).collect()
+}
+
+/// Abort (`DELETE …/multipart/<session>`, or a path ending in `/abort`) soft-deletes the server recording.
+fn assert_no_abort(server: &MockServer) {
+    let routes = server.routes();
+    assert!(
+        !routes.iter().any(|(method, path)| method == "DELETE" || path.ends_with("/abort")),
+        "the abort endpoint was called: {routes:?}"
+    );
+}
+
+/// The IronMemo adapter on `base`, assuming `part_size`-byte parts until the server names its own.
+fn backend_with_parts(base: &str, part_size: u64) -> IronMemoBackend {
+    IronMemoBackend::new(base, Credentials::new(&[Some("test-access")])).expect("backend").with_part_size(part_size)
+}
+
+/// The retry an attempt reported (anything else fails the test).
+fn retried(outcome: UploadOutcome) -> (u64, String, UploadResume) {
+    match outcome {
+        UploadOutcome::RetryLater { after_ms, reason, resume } => (after_ms, reason, resume),
+        other => panic!("expected a retry, got {other:?}"),
+    }
+}
+
+/// The attempt ended with `rec-42` holding the file.
+fn is_uploaded(outcome: &UploadOutcome) -> bool {
+    matches!(outcome, UploadOutcome::Uploaded(receipt) if receipt.remote_id == "rec-42")
+}
+
+/// An S3 error answer (`<Error><Code>…</Code><Message>…</Message></Error>`).
+fn s3_answer(status: u16, code: &str, message: &str) -> Answer {
+    Answer {
+        status,
+        headers: vec![("Content-Type".into(), "application/xml".into())],
+        body: format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message><RequestId>4442587FB7D0A2F9</RequestId></Error>"
+        )
+        .into_bytes(),
+    }
+}
+
+fn validation_error() -> Answer {
+    stapel_error(400, "error.400.validation_error", "The request is not valid.", json!({}))
+}
+
+/// `recording_upload_part_mismatch` for part `n` (0 = the whole file), as complete answers it.
+fn part_mismatch(n: u32) -> Answer {
+    stapel_error(
+        409,
+        "error.409.recording_upload_part_mismatch",
+        "A stored part does not match the declared digests.",
+        json!({ "part_number": n }),
+    )
+}
+
+/// A server error with `Retry-After: 5` (the API is busy).
+fn busy_answer(status: u16) -> Answer {
+    let mut answer = stapel_error(status, &format!("error.{status}.service_unavailable"), "Try again shortly.", json!({}));
+    answer.headers.push(("Retry-After".into(), "5".into()));
+    answer
+}
+
+/// How the fake store's part list reports the SHA-256 of a part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShaReport {
+    Hex,
+    Base64,
+    Null,
+}
+
+/// A part the fake store holds.
+#[derive(Clone)]
+struct StoredBody {
+    etag: String,
+    sha256: String,
+    body: Vec<u8>,
+    report: ShaReport,
+}
+
+/// One multipart session of the fake server.
+struct FakeSession {
+    id: String,
+    fingerprint: String,
+    size: u64,
+    part_size: u64,
+    total: u32,
+    parts: BTreeMap<u32, StoredBody>,
+    open: bool,
+    completed: bool,
+}
+
+impl FakeSession {
+    /// Length of the 1-based part `n`.
+    fn expected_len(&self, n: u32) -> usize {
+        let offset = u64::from(n.saturating_sub(1)) * self.part_size;
+        usize::try_from(self.part_size.min(self.size.saturating_sub(offset))).expect("part length")
+    }
+
+    /// The parts held at their expected length (the server lists no other).
+    fn listed(&self) -> impl Iterator<Item = (u32, &StoredBody)> + '_ {
+        self.parts.iter().filter(|(n, part)| part.body.len() == self.expected_len(**n)).map(|(n, part)| (*n, part))
+    }
+}
+
+/// State and script of [`PartsStore`].
+struct StoreState {
+    /// Part size the server cuts at (`part_size_bytes`).
+    part_size: u64,
+    /// The `GET` answer of the recording.
+    recording: Value,
+    sessions: Vec<FakeSession>,
+    /// Every part address handed out: session, part, SHA-256.
+    minted: Vec<(String, u32, String)>,
+    /// How the part list reports the digest of a part that went to storage.
+    report_sha: ShaReport,
+    /// The lookup answer.
+    lookup: Value,
+    /// Answers to the single PUT, before one is stored.
+    single_put: VecDeque<Answer>,
+    /// Answers to the PUT of a part, before it is stored.
+    part_answers: HashMap<u32, VecDeque<Answer>>,
+    /// The answer to the next address request for a part.
+    mint_answers: HashMap<u32, Answer>,
+    /// Answers to the part list, before the real one.
+    manifest_answers: VecDeque<Answer>,
+    /// Answers to complete, before the real check.
+    complete_answers: VecDeque<Answer>,
+    /// The PUT of this part waits for [`PartsStore::release`].
+    hold_part: Option<u32>,
+    on_mint: Option<MintHook>,
+    /// `expires_at` of the single-PUT session, and extra headers of its answer (a `Date`).
+    session_expires_at: String,
+    session_headers: Vec<(String, String)>,
+    /// The recording as complete assembled it from the parts.
+    assembled: Option<Vec<u8>>,
+}
+
+/// The server half of stapel's verified multipart upload with the single-PUT routes of `rec-42` (research A.2–A.4).
+/// Scripted answers come first, in order; everything else follows the protocol: a start supersedes the open session,
+/// a part address is bound to the part's SHA-256 and storage checks the body against it, the part list shows only
+/// parts of their expected size, and complete checks every part, its ETag and the fingerprint before the recording
+/// counts as stored. Abort is answered (204) and shows in the request log.
+#[derive(Clone)]
+struct PartsStore {
+    state: Arc<Mutex<StoreState>>,
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl PartsStore {
+    fn new(part_size: u64) -> Self {
+        let state = StoreState {
+            part_size,
+            recording: json!({ "id": "rec-42", "status": "uploading", "workspace_id": WORKSPACE_ID }),
+            sessions: Vec::new(),
+            minted: Vec::new(),
+            report_sha: ShaReport::Hex,
+            lookup: json!({ "found": false }),
+            single_put: VecDeque::new(),
+            part_answers: HashMap::new(),
+            mint_answers: HashMap::new(),
+            manifest_answers: VecDeque::new(),
+            complete_answers: VecDeque::new(),
+            hold_part: None,
+            on_mint: None,
+            session_expires_at: "2026-12-24T20:15:00Z".into(),
+            session_headers: Vec::new(),
+            assembled: None,
+        };
+        Self { state: Arc::new(Mutex::new(state)), entered: Arc::new(AtomicBool::new(false)), release: Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StoreState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut StoreState) -> R) -> R {
+        f(&mut self.lock())
+    }
+
+    fn serve(&self) -> MockServer {
+        self.serve_cutting(|_| None)
+    }
+
+    fn serve_cutting(&self, cut: impl Fn(&Seen) -> Option<usize> + Send + 'static) -> MockServer {
+        let store = self.clone();
+        MockServer::start_cutting(cut, move |req, base| store.answer(req, base))
+    }
+
+    /// An open session for the copy with `fingerprint` and `size` bytes, holding `parts` (number, bytes, how the list
+    /// reports the digest) under the ETags `etag-seed-<n>`; returns its id.
+    fn seed(&self, fingerprint: &str, size: u64, parts: &[(u32, Vec<u8>, ShaReport)]) -> String {
+        self.with(|s| {
+            let id = format!("mp-{}", s.sessions.len() + 1);
+            let total = u32::try_from(size.div_ceil(s.part_size).max(1)).expect("part count");
+            let parts = parts
+                .iter()
+                .map(|(n, body, report)| {
+                    (*n, StoredBody { etag: format!("etag-seed-{n}"), sha256: sha256_hex(body), body: body.clone(), report: *report })
+                })
+                .collect();
+            let session = FakeSession {
+                id: id.clone(),
+                fingerprint: fingerprint.to_string(),
+                size,
+                part_size: s.part_size,
+                total,
+                parts,
+                open: true,
+                completed: false,
+            };
+            s.sessions.push(session);
+            id
+        })
+    }
+
+    fn assembled(&self) -> Option<Vec<u8>> {
+        self.lock().assembled.clone()
+    }
+
+    /// The held part PUT has arrived (its whole body was read).
+    fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+
+    fn answer(&self, req: &Seen, base: &str) -> Answer {
+        let path = req.path();
+        if let Some(rest) = path.strip_prefix(MULTIPART) {
+            return self.multipart(req, rest, base);
+        }
+        if let Some(number) = path.strip_prefix("/storage/part-") {
+            return self.put_part(req, number);
+        }
+        let mut state = self.lock();
+        match (req.method.as_str(), path) {
+            ("GET", WORKSPACES) => workspaces_answer(),
+            ("POST", CREATE) => {
+                state.recording = json!({ "id": "rec-42", "status": "created", "workspace_id": WORKSPACE_ID });
+                json_answer(201, json!({ "id": "rec-42", "status": "created", "workspace_id": WORKSPACE_ID }))
+            }
+            ("GET", RECORDING) => json_answer(200, state.recording.clone()),
+            ("POST", SESSION) => {
+                let mut answer = json_answer(
+                    201,
+                    json!({
+                        "upload_id": "up-7",
+                        "recording_id": "rec-42",
+                        "presigned_url": format!("{base}{STORAGE}?X-Amz-Signature=s3cr3t&X-Amz-Expires=900"),
+                        "storage_key": "recordings/personal/rec-42/audio.opus",
+                        "expires_at": state.session_expires_at,
+                        "max_size_bytes": 17_179_869_184u64
+                    }),
+                );
+                answer.headers.extend(state.session_headers.iter().cloned());
+                answer
+            }
+            ("PUT", STORAGE) => state.single_put.pop_front().unwrap_or_else(|| empty_answer(200, &[("ETag", "\"etag-single\"")])),
+            ("POST", FINALIZE) => {
+                let size = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["file_size_bytes"].as_u64()).unwrap_or(0);
+                state.recording = json!({ "id": "rec-42", "status": "queued", "file_size_bytes": size, "workspace_id": WORKSPACE_ID });
+                json_answer(200, json!({ "id": "rec-42", "status": "queued", "file_size_bytes": size }))
+            }
+            ("GET", LOOKUP) => json_answer(200, state.lookup.clone()),
+            _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+        }
+    }
+
+    fn multipart(&self, req: &Seen, rest: &str, base: &str) -> Answer {
+        let mut segments = rest.trim_start_matches('/').split('/');
+        let (uid, action) = (segments.next().unwrap_or(""), segments.next().unwrap_or(""));
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let gone = || stapel_error(404, "error.404.upload_session_not_found", "Upload session not found.", json!({}));
+        let finished = || stapel_error(409, "error.409.recording_invalid_state", "The recording cannot take a file now.", json!({}));
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let index = state.sessions.iter().position(|s| s.id == uid);
+        match (req.method.as_str(), uid, action) {
+            ("POST", "", "") => {
+                let size = body["file_size_bytes"].as_u64();
+                let fingerprint = body["fingerprint"].as_str().filter(|f| f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()));
+                let (Some(size), Some(fingerprint)) = (size, fingerprint) else {
+                    return validation_error();
+                };
+                let named = body["filename"].as_str().is_some_and(|f| f.ends_with(".opus"));
+                if body["content_type"] != "audio/ogg" || body["allow_duplicate"] != false || !named {
+                    return validation_error();
+                }
+                // A new session supersedes every open one of the recording.
+                for session in &mut state.sessions {
+                    session.open = false;
+                }
+                let id = format!("mp-{}", state.sessions.len() + 1);
+                let part_size = state.part_size;
+                let total = u32::try_from(size.div_ceil(part_size).max(1)).expect("part count");
+                state.sessions.push(FakeSession {
+                    id: id.clone(),
+                    fingerprint: fingerprint.to_string(),
+                    size,
+                    part_size,
+                    total,
+                    parts: BTreeMap::new(),
+                    open: true,
+                    completed: false,
+                });
+                state.recording["status"] = json!("uploading");
+                json_answer(
+                    201,
+                    json!({
+                        "upload_id": id, "recording_id": "rec-42", "part_size_bytes": part_size, "total_parts": total, "parts": [],
+                        "expires_at": "2026-12-27T17:00:00Z"
+                    }),
+                )
+            }
+            ("POST", _, "parts") => {
+                let requested: Vec<(u32, String)> = body["parts"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|p| Some((u32::try_from(p["part_number"].as_u64()?).ok()?, p["sha256"].as_str()?.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(answer) = requested.first().and_then(|(n, _)| state.mint_answers.remove(n)) {
+                    return answer;
+                }
+                let Some(i) = index else {
+                    return gone();
+                };
+                let session = &state.sessions[i];
+                if session.completed {
+                    return finished();
+                }
+                if !session.open {
+                    return gone();
+                }
+                let valid = !requested.is_empty()
+                    && requested
+                        .iter()
+                        .all(|(n, sha)| (1..=session.total).contains(n) && sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+                if !valid {
+                    return validation_error();
+                }
+                let addresses: Vec<Value> = requested
+                    .iter()
+                    .map(|(n, sha)| {
+                        json!({
+                            "part_number": n,
+                            "presigned_url": format!("{base}/storage/part-{n}?X-Amz-Signature=sig-{n}&uploadId={uid}&partNumber={n}"),
+                            "headers": { "x-amz-checksum-sha256": base64_of_hex(sha), "x-amz-sdk-checksum-algorithm": "SHA256" }
+                        })
+                    })
+                    .collect();
+                state.minted.extend(requested.iter().map(|(n, sha)| (uid.to_string(), *n, sha.clone())));
+                let hook = state.on_mint.clone();
+                drop(guard);
+                if let Some(hook) = hook {
+                    for (n, _) in &requested {
+                        hook(*n);
+                    }
+                }
+                json_answer(200, json!({ "parts": addresses }))
+            }
+            ("GET", _, "parts") => {
+                if let Some(answer) = state.manifest_answers.pop_front() {
+                    return answer;
+                }
+                let Some(i) = index else {
+                    return gone();
+                };
+                let session = &state.sessions[i];
+                if session.completed {
+                    return finished();
+                }
+                if !session.open {
+                    return gone();
+                }
+                let uploaded: Vec<Value> = session
+                    .listed()
+                    .map(|(n, part)| {
+                        let sha256 = match part.report {
+                            ShaReport::Hex => json!(part.sha256),
+                            ShaReport::Base64 => json!(base64_of_hex(&part.sha256)),
+                            ShaReport::Null => Value::Null,
+                        };
+                        json!({ "part_number": n, "etag": format!("\"{}\"", part.etag), "size": part.body.len(), "sha256": sha256 })
+                    })
+                    .collect();
+                json_answer(
+                    200,
+                    json!({
+                        "upload_id": session.id, "part_size_bytes": session.part_size, "total_parts": session.total,
+                        "uploaded_parts": uploaded, "expires_at": "2026-12-27T17:00:00Z"
+                    }),
+                )
+            }
+            ("POST", _, "complete") => {
+                if let Some(answer) = state.complete_answers.pop_front() {
+                    return answer;
+                }
+                let Some(i) = index else {
+                    return gone();
+                };
+                let session = &state.sessions[i];
+                if session.completed {
+                    return finished();
+                }
+                if !session.open {
+                    return gone();
+                }
+                let listed: Vec<(u32, String, String)> = body["parts"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|p| {
+                                let n = u32::try_from(p["part_number"].as_u64()?).ok()?;
+                                Some((n, p["etag"].as_str()?.to_string(), p["sha256"].as_str()?.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let held: BTreeMap<u32, &StoredBody> = session.listed().collect();
+                let missing: Vec<u32> = (1..=session.total).filter(|n| !held.contains_key(n)).collect();
+                if !missing.is_empty() {
+                    return stapel_error(
+                        409,
+                        "error.409.recording_upload_parts_missing",
+                        "Some parts of the upload are missing.",
+                        json!({ "count": missing.len(), "missing": missing }),
+                    );
+                }
+                if listed.iter().map(|p| p.0).collect::<Vec<u32>>() != (1..=session.total).collect::<Vec<u32>>() {
+                    return validation_error();
+                }
+                if let Some((n, _, _)) =
+                    listed.iter().find(|(n, etag, sha)| held[n].etag != *etag || !held[n].sha256.eq_ignore_ascii_case(sha))
+                {
+                    return part_mismatch(*n);
+                }
+                let digests: Vec<String> = held.values().map(|p| p.sha256.clone()).collect();
+                if fingerprint_of(session.size, session.part_size, &digests) != session.fingerprint {
+                    return part_mismatch(0);
+                }
+                let bytes: Vec<u8> = held.values().flat_map(|p| p.body.iter().copied()).collect();
+                let size = session.size;
+                state.sessions[i].open = false;
+                state.sessions[i].completed = true;
+                state.assembled = Some(bytes);
+                state.recording = json!({ "id": "rec-42", "status": "queued", "file_size_bytes": size, "workspace_id": WORKSPACE_ID });
+                json_answer(200, json!({ "id": "rec-42", "status": "queued", "file_size_bytes": size }))
+            }
+            ("DELETE", _, _) | (_, _, "abort") => empty_answer(204, &[]),
+            _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+        }
+    }
+
+    /// Storage's side of a part PUT: the presigned address signs the checksum headers it was minted with, and the body
+    /// must match that SHA-256.
+    fn put_part(&self, req: &Seen, number: &str) -> Answer {
+        let n: u32 = number.parse().unwrap_or(0);
+        let uid = query_value(&req.target, "uploadId").unwrap_or_default();
+        let held = self.lock().hold_part == Some(n) && !self.release.load(Ordering::SeqCst);
+        if held {
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut state = self.lock();
+        if let Some(answer) = state.part_answers.get_mut(&n).and_then(VecDeque::pop_front) {
+            return answer;
+        }
+        let refused =
+            || s3_answer(403, "SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.");
+        if req.header("authorization").is_some() || req.header("content-type").is_some() {
+            return refused();
+        }
+        let Some(minted) = state.minted.iter().rev().find(|(id, part, _)| *id == uid && *part == n).map(|(_, _, sha)| sha.clone()) else {
+            return s3_answer(403, "AccessDenied", "Access Denied");
+        };
+        let checksum = base64_of_hex(&minted);
+        if req.header("x-amz-checksum-sha256") != Some(checksum.as_str()) || req.header("x-amz-sdk-checksum-algorithm") != Some("SHA256") {
+            return refused();
+        }
+        let sha256 = sha256_hex(&req.body);
+        if sha256 != minted {
+            return s3_answer(400, "BadDigest", "The SHA256 you specified did not match the calculated checksum.");
+        }
+        let report = state.report_sha;
+        let Some(session) = state.sessions.iter_mut().find(|s| s.id == uid && s.open) else {
+            return s3_answer(404, "NoSuchUpload", "The specified upload does not exist.");
+        };
+        let etag = format!("etag-{uid}-{n}");
+        session.parts.insert(n, StoredBody { etag: etag.clone(), sha256, body: req.body.clone(), report });
+        let quoted = format!("\"{etag}\"");
+        empty_answer(200, &[("ETag", quoted.as_str())])
+    }
+}
+
+/// The upload queue with the IronMemo adapter on `base`, assuming `part_size`-byte parts, watching `generation` if given.
+fn parts_uploader(db: &Path, base: &str, part_size: u64, events: &Arc<Collector>, generation: Option<&Arc<AtomicU64>>) -> UploaderHandle {
+    let backend = IronMemoBackend::new(base, Credentials::new(&[Some("account-a")])).expect("backend").with_part_size(part_size);
+    let account = generation.map(|generation| {
+        let source = Arc::clone(generation);
+        Arc::new(move || source.load(Ordering::SeqCst)) as AccountGeneration
+    });
+    Uploader::spawn_watching(
+        Box::new(SqliteOutbox::open(db).expect("open")),
+        vec![Arc::new(backend) as Arc<dyn UploadBackend>],
+        events.clone(),
+        account,
+    )
+}
+
+#[test]
+fn single_put_failure_mid_body_switches_the_recording_to_parts() {
+    // Founder, question 14: one PUT first. Only when storage broke that PUT after body bytes went out, and only for a
+    // recording larger than one part, do the next attempts send it in verified parts. A failure before any byte, an
+    // answer that does not mean a broken body, or a recording of one part keep today's single PUT.
+    let dir = temp_dir("parts-switch");
+
+    // The link breaks after 64 KiB of the body of a 12 MiB recording (the server cuts at 10 MiB, as live).
+    let (file, data) = copy_file(dir.path(), 12 * 1024 * 1024);
+    let request = request_for(&file, &data, UploadResume::default());
+    let store = PartsStore::new(FINGERPRINT_PART_SIZE);
+    let cut_at = 64 * 1024;
+    let server = store.serve_cutting(move |req| (req.method == "PUT" && req.path() == STORAGE).then_some(cut_at));
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let (after_ms, reason, resume) = retried(backend.upload(&request, &|_, _| {}).expect("outcome"));
+    assert_eq!(after_ms, 0);
+    assert!(reason.starts_with("Network error") && reason.ends_with("The next attempt sends the recording in 10 MB parts."), "{reason}");
+    assert_eq!(resume, UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: Some("mp:".into()), completed_parts: vec![] });
+    let seen = server.requests();
+    assert_eq!(
+        seen.iter().map(Seen::route).collect::<Vec<_>>(),
+        vec![route("GET", WORKSPACES), route("POST", CREATE), route("POST", SESSION), route("PUT", STORAGE)]
+    );
+    assert_eq!(seen[3].header("content-length"), Some(data.len().to_string().as_str()));
+    assert_eq!(seen[3].body.len(), cut_at, "64 KiB of the body arrived before the link broke");
+
+    // The next attempt: no single-PUT session (it would supersede the parts), the server's parts, complete.
+    let mut again = request.clone();
+    again.resume = resume;
+    let progress = Mutex::new(Vec::new());
+    let outcome = backend.upload(&again, &|s, t| progress.lock().unwrap_or_else(|p| p.into_inner()).push((s, t))).expect("outcome");
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    let mut expected = vec![route("GET", RECORDING), route("GET", LOOKUP), route("POST", MULTIPART)];
+    expected.extend(parts_run("mp-1", 1..=2));
+    assert_eq!(routes_from(&server, 4), expected);
+    assert!(store.assembled().is_some_and(|bytes| bytes == data), "the store holds the recording byte for byte");
+    let progress = progress.into_inner().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(progress.first(), Some(&(0, data.len() as u64)));
+    assert_eq!(progress.last(), Some(&(data.len() as u64, data.len() as u64)));
+    assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0), "progress never goes back");
+    assert_no_abort(&server);
+
+    // Storage answers instead: the same switch for the answers that say the body did not arrive whole (a recording of
+    // four parts at 16 KiB); today's handling (a new single-PUT session) for the others.
+    let (file, data) = copy_file(dir.path(), 50_000);
+    let request = request_for(&file, &data, UploadResume::default());
+    let server_date = ("Date".to_string(), "Sat, 26 Dec 2026 17:00:00 GMT".to_string());
+    let slow_down = Answer {
+        status: 503,
+        headers: vec![("Retry-After".into(), "7".into())],
+        ..s3_answer(503, "SlowDown", "Please reduce your request rate.")
+    };
+    let cases = [
+        ("408", empty_answer(408, &[]), None, true),
+        ("503 with Retry-After", slow_down, None, true),
+        ("500", s3_answer(500, "InternalError", "We encountered an internal error. Please try again."), None, true),
+        (
+            "400 RequestTimeout",
+            s3_answer(
+                400,
+                "RequestTimeout",
+                "Your socket connection to the server was not read from or written to within the timeout period.",
+            ),
+            None,
+            true,
+        ),
+        (
+            "400 IncompleteBody",
+            s3_answer(400, "IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header."),
+            None,
+            true,
+        ),
+        ("403, storage says the address expired", s3_answer(403, "AccessDenied", "Request has expired"), None, true),
+        (
+            "403 once the address ran out on the server's clock",
+            s3_answer(403, "AccessDenied", "Access Denied"),
+            Some("2026-12-26T17:00:00Z"),
+            true,
+        ),
+        ("403 within the address's lifetime", s3_answer(403, "AccessDenied", "Access Denied"), Some("2026-12-26T17:15:00Z"), false),
+        ("400 InvalidArgument", s3_answer(400, "InvalidArgument", "Invalid Argument"), None, false),
+        ("404 NoSuchKey", s3_answer(404, "NoSuchKey", "The specified key does not exist."), None, false),
+    ];
+    for (label, answer, expires_at, switches) in cases {
+        let status = answer.status;
+        let store = PartsStore::new(SMALL_PART);
+        store.with(|s| {
+            s.single_put.push_back(answer);
+            if let Some(at) = expires_at {
+                s.session_expires_at = at.to_string();
+                s.session_headers.push(server_date.clone());
+            }
+        });
+        let server = store.serve();
+        let backend = backend_with_parts(&server.base, SMALL_PART);
+        let (after_ms, reason, resume) = retried(backend.upload(&request, &|_, _| {}).expect("outcome"));
+        assert!(reason.contains(&format!("HTTP {status}")), "{label}: {reason}");
+        assert_eq!(after_ms, if status == 503 { 7_000 } else { 0 }, "{label}");
+        assert_eq!(resume.remote_recording_id.as_deref(), Some("rec-42"), "{label}");
+        assert!(resume.completed_parts.is_empty(), "{label}");
+        if switches {
+            assert_eq!(resume.upload_id.as_deref(), Some("mp:"), "{label}: {reason}");
+            assert!(reason.ends_with("in 10 MB parts."), "{label}: {reason}");
+        } else {
+            assert_eq!(resume.upload_id, None, "{label}: a new single-PUT session, not parts: {reason}");
+            assert!(reason.ends_with("a new upload address will be requested."), "{label}: {reason}");
+        }
+        assert_eq!(
+            server.routes(),
+            vec![route("GET", WORKSPACES), route("POST", CREATE), route("POST", SESSION), route("PUT", STORAGE)],
+            "{label}"
+        );
+    }
+
+    // The attempt after a 503, in detail: each part goes to the address minted for its SHA-256 with exactly the minted
+    // headers, and complete names every part with its ETag and digest.
+    let store = PartsStore::new(SMALL_PART);
+    store.with(|s| s.single_put.push_back(empty_answer(503, &[])));
+    let server = store.serve();
+    let backend = backend_with_parts(&server.base, SMALL_PART);
+    let (_, _, resume) = retried(backend.upload(&request, &|_, _| {}).expect("outcome"));
+    let mut again = request.clone();
+    again.resume = resume;
+    let outcome = backend.upload(&again, &|_, _| {}).expect("outcome");
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    let seen: Vec<Seen> = server.requests().into_iter().skip(4).collect();
+    let mut expected = vec![route("GET", RECORDING), route("GET", LOOKUP), route("POST", MULTIPART)];
+    expected.extend(parts_run("mp-1", 1..=4));
+    assert_eq!(seen.iter().map(Seen::route).collect::<Vec<_>>(), expected);
+    let digests = part_digests(&data, SMALL_PART);
+    assert_eq!(fingerprint_of(data.len() as u64, SMALL_PART, &digests), FINGERPRINT_50K_16K, "this test's formula agrees with the vector");
+    assert_eq!(query_value(&seen[1].target, "fingerprint").as_deref(), Some(FINGERPRINT_50K_16K));
+    assert_eq!(query_value(&seen[1].target, "workspace_id").as_deref(), Some(WORKSPACE_ID));
+    assert_eq!(
+        seen[2].json(),
+        json!({
+            "file_size_bytes": 50_000, "content_type": "audio/ogg", "filename": "Weekly sync.opus",
+            "fingerprint": FINGERPRINT_50K_16K, "allow_duplicate": false
+        })
+    );
+    for (i, digest) in digests.iter().enumerate() {
+        let n = u32::try_from(i + 1).expect("part number");
+        let (mint, put) = (&seen[3 + 2 * i], &seen[4 + 2 * i]);
+        assert_eq!(mint.json(), json!({ "parts": [{ "part_number": n, "sha256": digest }] }), "part {n}");
+        assert_eq!(mint.header("authorization"), Some("Bearer test-access"));
+        assert!(put.body == part_of(&data, SMALL_PART, n), "part {n} carries its own bytes");
+        assert!(put.target.contains(&format!("X-Amz-Signature=sig-{n}&")), "{}", put.target);
+        assert_eq!(put.header("x-amz-checksum-sha256"), Some(base64_of_hex(digest).as_str()), "part {n}");
+        assert_eq!(put.header("x-amz-sdk-checksum-algorithm"), Some("SHA256"));
+        assert_eq!(put.header("content-length"), Some(put.body.len().to_string().as_str()));
+        assert_eq!(put.header("content-type"), None, "the type was given at the start; the address signs only the minted headers");
+        assert_eq!(put.header("authorization"), None, "the API credential never goes to storage");
+        assert_eq!(put.header("x-ironmemo-client"), None);
+    }
+    let listed: Vec<Value> = digests
+        .iter()
+        .enumerate()
+        .map(|(i, digest)| json!({ "part_number": i + 1, "etag": format!("etag-mp-1-{}", i + 1), "sha256": digest }))
+        .collect();
+    assert_eq!(seen.last().map(Seen::json), Some(json!({ "parts": listed })));
+    assert!(store.assembled().is_some_and(|bytes| bytes == data));
+    assert_no_abort(&server);
+
+    // One part only: the same 503 keeps the single PUT.
+    let small_dir = dir.path().join("one-part");
+    std::fs::create_dir_all(&small_dir).expect("dir");
+    let (small_file, small) = copy_file(&small_dir, 4_096);
+    let store = PartsStore::new(FINGERPRINT_PART_SIZE);
+    store.with(|s| s.single_put.push_back(empty_answer(503, &[])));
+    let server = store.serve();
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&request_for(&small_file, &small, UploadResume::default()), &|_, _| {}).expect("outcome");
+    let (_, reason, resume) = retried(outcome);
+    assert_eq!(resume.upload_id, None, "one part: nothing to send in parts: {reason}");
+
+    // Nothing of the body went out (nobody listens at the storage address): no switch either.
+    let closed = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = closed.local_addr().expect("address");
+    drop(closed);
+    let server = MockServer::start(move |req, _base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(&format!("http://{address}")),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = backend_with_parts(&server.base, SMALL_PART);
+    let (_, reason, resume) = retried(backend.upload(&request, &|_, _| {}).expect("outcome"));
+    assert!(reason.starts_with("Network error"), "{reason}");
+    assert!(resume.upload_id.as_deref().is_none_or(|id| !id.starts_with("mp:")), "no byte went out: {resume:?}");
+}
+
+#[test]
+fn api_refusals_never_switch_to_parts() {
+    // Question 14: only storage breaking the body moves a recording to parts. The same kinds of failure from the API
+    // (busy, timed out, refused, the session gone) keep the single PUT, for this attempt and the next one, even for a
+    // recording of four parts.
+    let dir = temp_dir("parts-api");
+    let (file, data) = copy_file(dir.path(), 50_000);
+    let request = request_for(&file, &data, UploadResume::default());
+    type Refusal = fn() -> Answer;
+    let cases: [(&str, &str, &str, Refusal, bool); 12] = [
+        ("workspace list busy", "GET", WORKSPACES, || busy_answer(503), false),
+        ("create refused", "POST", CREATE, || stapel_error(402, "error.402.insufficient_credits", "Not enough credits.", json!({})), true),
+        ("create busy", "POST", CREATE, || busy_answer(503), false),
+        ("session busy", "POST", SESSION, || busy_answer(503), false),
+        ("session timed out at the API", "POST", SESSION, || empty_answer(408, &[]), false),
+        ("session failed", "POST", SESSION, || busy_answer(500), false),
+        ("session refused", "POST", SESSION, || stapel_error(413, "error.413.file_too_large", "The file is too large.", json!({})), true),
+        (
+            "session refused for the recording's state",
+            "POST",
+            SESSION,
+            || stapel_error(409, "error.409.recording_invalid_state", "The recording cannot take a file now.", json!({})),
+            true,
+        ),
+        ("finalize busy", "POST", FINALIZE, || busy_answer(503), false),
+        ("finalize timed out", "POST", FINALIZE, || empty_answer(408, &[]), false),
+        ("finalize failed", "POST", FINALIZE, || busy_answer(500), false),
+        (
+            "finalize found no stored file",
+            "POST",
+            FINALIZE,
+            || stapel_error(409, "error.409.recording_invalid_state", "The recording cannot take a file now.", json!({})),
+            false,
+        ),
+    ];
+    for (label, method, path, refusal, refused) in cases {
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_in = Arc::clone(&fired);
+        let server = MockServer::start(move |req, base| {
+            if req.method == method && req.path() == path && !fired_in.swap(true, Ordering::SeqCst) {
+                return refusal();
+            }
+            match (req.method.as_str(), req.path()) {
+                ("GET", WORKSPACES) => workspaces_answer(),
+                ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42", "workspace_id": WORKSPACE_ID })),
+                ("GET", RECORDING) => json_answer(200, json!({ "id": "rec-42", "status": "uploading", "workspace_id": WORKSPACE_ID })),
+                ("POST", SESSION) => session_answer(base),
+                ("PUT", STORAGE) => empty_answer(200, &[("ETag", "\"etag-1\"")]),
+                ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued", "file_size_bytes": 50_000 })),
+                _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+            }
+        });
+        let backend = backend_with_parts(&server.base, SMALL_PART);
+        let outcome = backend.upload(&request, &|_, _| {}).expect("outcome");
+        assert!(fired.load(Ordering::SeqCst), "{label}: the refusal was answered");
+        match outcome {
+            UploadOutcome::Rejected { .. } if refused => {}
+            UploadOutcome::RetryLater { resume, reason, .. } if !refused => {
+                assert!(resume.upload_id.as_deref().is_none_or(|id| !id.starts_with("mp:")), "{label}: {resume:?} ({reason})");
+                // The next attempt still sends the file in one piece (or only repeats finalize).
+                let mut again = request.clone();
+                again.resume = resume;
+                let next = backend.upload(&again, &|_, _| {}).expect("outcome");
+                assert!(is_uploaded(&next), "{label}: {next:?}");
+            }
+            other => panic!("{label}: got {other:?}"),
+        }
+        let routes = server.routes();
+        assert!(!routes.iter().any(|(_, p)| p.starts_with(MULTIPART) || p == LOOKUP), "{label}: {routes:?}");
+        assert!(routes.iter().filter(|(m, _)| m == "PUT").all(|(_, p)| p == STORAGE), "{label}: {routes:?}");
+    }
+
+    // A credential the server refuses twice: sign in again, nothing in parts.
+    let server = MockServer::start(|_req, _base| json_answer(401, json!({})));
+    let backend =
+        IronMemoBackend::new(&server.base, Credentials::new(&[Some("old"), Some("new")])).expect("backend").with_part_size(SMALL_PART);
+    assert!(matches!(backend.upload(&request, &|_, _| {}), Err(PipelineError::AuthRequired)));
+    assert!(!server.routes().iter().any(|(_, p)| p.starts_with(MULTIPART)));
+}
+
+#[test]
+fn parts_resume_from_the_store_part_list() {
+    // Question 14 (research E.3): the store's own part list decides which parts count as sent. A part counts when the
+    // list shows it with this copy's digest, or without a digest but journaled with this copy's digest; a part the
+    // journal names but the list does not show goes up again. A session lost before its id was journaled is found by
+    // the fingerprint, and only when the server names a session of this very recording that is in progress.
+    let dir = temp_dir("parts-resume");
+    let (file, data) = copy_file(dir.path(), 50_000);
+    let request = request_for(&file, &data, UploadResume::default());
+    let digests = part_digests(&data, SMALL_PART);
+    let slice = |n: u32| part_of(&data, SMALL_PART, n).to_vec();
+    let journaled = |n: u32, etag: &str| CompletedPart { part_number: n, etag: etag.into(), sha256_hex: digests[n as usize - 1].clone() };
+    let resume_with = |upload_id: &str, parts: Vec<CompletedPart>| UploadResume {
+        remote_recording_id: Some("rec-42".into()),
+        upload_id: Some(upload_id.to_string()),
+        completed_parts: parts,
+    };
+    let noted = format!("mp:mp-1#{FINGERPRINT_50K_16K}");
+    let run = |server: &MockServer, resume: UploadResume| {
+        let mut attempt = request.clone();
+        attempt.resume = resume;
+        let progress = Mutex::new(Vec::new());
+        let outcome = backend_with_parts(&server.base, SMALL_PART)
+            .upload(&attempt, &|s, t| progress.lock().unwrap_or_else(|p| p.into_inner()).push((s, t)))
+            .expect("outcome");
+        (outcome, progress.into_inner().unwrap_or_else(|p| p.into_inner()))
+    };
+
+    // The noted session lives. Part 1 is held with this copy's digest, part 2 with another copy's, part 3 without a
+    // digest but journaled with this copy's; part 4 is journaled but not held. Only parts 2 and 4 go up, and complete
+    // takes the store's ETags of parts 1 and 3.
+    let store = PartsStore::new(SMALL_PART);
+    let seeded = [(1, slice(1), ShaReport::Hex), (2, vec![0u8; 16_384], ShaReport::Hex), (3, slice(3), ShaReport::Null)];
+    assert_eq!(store.seed(FINGERPRINT_50K_16K, 50_000, &seeded), "mp-1");
+    let server = store.serve();
+    let (outcome, progress) = run(&server, resume_with(&noted, vec![journaled(3, "etag-old-3"), journaled(4, "etag-old-4")]));
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    let mut expected = vec![list_route("mp-1")];
+    expected.extend(parts_run("mp-1", [2, 4]));
+    assert_eq!(server.routes(), expected, "no recording lookup and no new session: only the parts the store lacks");
+    assert_eq!(
+        server.requests().last().map(Seen::json),
+        Some(json!({ "parts": [
+            { "part_number": 1, "etag": "etag-seed-1", "sha256": digests[0] },
+            { "part_number": 2, "etag": "etag-mp-1-2", "sha256": digests[1] },
+            { "part_number": 3, "etag": "etag-seed-3", "sha256": digests[2] },
+            { "part_number": 4, "etag": "etag-mp-1-4", "sha256": digests[3] },
+        ] }))
+    );
+    assert_eq!(progress.first(), Some(&(32_768, 50_000)), "the parts the store holds count as sent from the start");
+    assert_eq!(progress.last(), Some(&(50_000, 50_000)));
+    assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0), "progress never goes back");
+    assert!(store.assembled().is_some_and(|bytes| bytes == data));
+    assert_no_abort(&server);
+
+    // The session id was never journaled: the lookup by fingerprint finds it. Part 1 is listed with a base64 digest of
+    // this copy and counts; part 2 has no digest and nothing journaled, so it goes up again.
+    let store = PartsStore::new(SMALL_PART);
+    store.seed(FINGERPRINT_50K_16K, 50_000, &[(1, slice(1), ShaReport::Base64), (2, slice(2), ShaReport::Null)]);
+    store.with(|s| s.lookup = json!({ "found": true, "state": "in_progress", "recording_id": "rec-42", "upload_id": "mp-1" }));
+    let server = store.serve();
+    let (outcome, _) = run(&server, resume_with("mp:", vec![]));
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    let mut expected = vec![route("GET", RECORDING), route("GET", LOOKUP), list_route("mp-1")];
+    expected.extend(parts_run("mp-1", 2..=4));
+    assert_eq!(server.routes(), expected);
+    let lookup = server.requests()[1].target.clone();
+    assert_eq!(query_value(&lookup, "fingerprint").as_deref(), Some(FINGERPRINT_50K_16K), "{lookup}");
+    assert_eq!(query_value(&lookup, "workspace_id").as_deref(), Some(WORKSPACE_ID), "{lookup}");
+    assert!(store.assembled().is_some_and(|bytes| bytes == data));
+
+    // A lookup that names another recording's session, a finished one, or none: a new session in parts.
+    for lookup in [
+        json!({ "found": true, "state": "in_progress", "recording_id": "rec-other", "upload_id": "mp-1" }),
+        json!({ "found": true, "state": "complete", "recording_id": "rec-42", "upload_id": "mp-1" }),
+        json!({ "found": false }),
+    ] {
+        let store = PartsStore::new(SMALL_PART);
+        store.seed(FINGERPRINT_50K_16K, 50_000, &[(1, slice(1), ShaReport::Hex)]);
+        store.with(|s| s.lookup = lookup.clone());
+        let server = store.serve();
+        let (outcome, _) = run(&server, resume_with("mp:", vec![]));
+        assert!(is_uploaded(&outcome), "{lookup}: {outcome:?}");
+        let mut expected = vec![route("GET", RECORDING), route("GET", LOOKUP), route("POST", MULTIPART)];
+        expected.extend(parts_run("mp-2", 1..=4));
+        assert_eq!(server.routes(), expected, "{lookup}");
+    }
+
+    // The noted session expired, or was started for another copy: a new session, every part, nothing journaled reused.
+    let other_copy = "ab".repeat(32);
+    for (fingerprint, expired) in [(FINGERPRINT_50K_16K, true), (other_copy.as_str(), false)] {
+        let store = PartsStore::new(SMALL_PART);
+        store.seed(fingerprint, 50_000, &[(1, slice(1), ShaReport::Hex), (2, slice(2), ShaReport::Hex)]);
+        if expired {
+            store.with(|s| {
+                s.manifest_answers.push_back(stapel_error(409, "error.409.recording_upload_expired", "The upload expired.", json!({})));
+            });
+        }
+        let server = store.serve();
+        let resume = resume_with(&format!("mp:mp-1#{fingerprint}"), vec![journaled(1, "etag-seed-1"), journaled(2, "etag-seed-2")]);
+        let (outcome, _) = run(&server, resume);
+        assert!(is_uploaded(&outcome), "expired {expired}: {outcome:?}");
+        let mut expected = vec![list_route("mp-1"), route("GET", RECORDING), route("POST", MULTIPART)];
+        expected.extend(parts_run("mp-2", 1..=4));
+        assert_eq!(server.routes(), expected, "expired {expired}: no lookup for a noted session");
+        assert!(store.assembled().is_some_and(|bytes| bytes == data));
+    }
+}
+
+#[test]
+fn parts_mode_survives_an_app_restart() {
+    // Question 14: the parts mode and the session live in the journal. A broken single PUT switches the job; its first
+    // attempt in parts stores part 1 and is stopped by storage at part 2 (Retry-After 60 s); the app is closed. A minute
+    // later a new app process continues the same session from part 2: no new recording, no new session, no part 1.
+    let dir = temp_dir("parts-restart");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    let part_size = 2_048;
+    let store = PartsStore::new(part_size);
+    store.with(|s| {
+        s.single_put.push_back(empty_answer(503, &[]));
+        s.part_answers.insert(2, VecDeque::from([empty_answer(503, &[("Retry-After", "60")])]));
+    });
+    let server = store.serve();
+    let events = Arc::new(Collector::default());
+    let handle = parts_uploader(&db, &server.base, part_size, &events, None);
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    handle.kick();
+    let in_parts = wait_until(Duration::from_secs(30), || {
+        outbox.next_upload(i64::MAX).ok().flatten().is_some_and(|job| {
+            job.resume.completed_parts.len() == 1 && job.resume.upload_id.as_deref().is_some_and(|id| id.starts_with("mp:mp-1#"))
+        })
+    });
+    assert!(in_parts, "job: {:?}, routes: {:?}", outbox.next_upload(i64::MAX).ok().flatten().map(|j| j.resume), server.routes());
+    handle.shutdown();
+
+    let mut job = outbox.next_upload(i64::MAX).expect("queue").expect("the job");
+    let total = store.with(|s| s.sessions[0].total);
+    assert!(total >= 3, "the copy is {total} parts of {part_size} bytes");
+    let fingerprint = store.with(|s| s.sessions[0].fingerprint.clone());
+    assert_eq!(job.resume.upload_id, Some(format!("mp:mp-1#{fingerprint}")), "the session and the copy it was started for");
+    assert_eq!(job.resume.remote_recording_id.as_deref(), Some("rec-42"));
+    let kept: Vec<(u32, &str)> = job.resume.completed_parts.iter().map(|p| (p.part_number, p.etag.as_str())).collect();
+    assert_eq!(kept, vec![(1, "etag-mp-1-1")]);
+    assert!(job.not_before_ms >= unix_ms() + 50_000, "storage asked for a minute");
+    assert!(job.last_error.as_deref().is_some_and(|e| e.contains("part 2")), "{:?}", job.last_error);
+    let mut first_run =
+        vec![route("GET", WORKSPACES), route("POST", CREATE), route("POST", SESSION), route("PUT", STORAGE), route("GET", RECORDING)];
+    first_run.extend([
+        route("GET", LOOKUP),
+        route("POST", MULTIPART),
+        mint_route("mp-1"),
+        part_route(1),
+        mint_route("mp-1"),
+        part_route(2),
+    ]);
+    assert_eq!(server.routes(), first_run);
+
+    // The app starts again after the minute: a new journal connection, a new adapter and a new queue.
+    drop(outbox);
+    let mut outbox = SqliteOutbox::open(&db).expect("reopen");
+    job.not_before_ms = 0;
+    outbox.update_upload(&job).expect("the minute has passed");
+    let before = server.routes().len();
+    let handle = parts_uploader(&db, &server.base, part_size, &events, None);
+    handle.kick();
+    let uploaded =
+        wait_until(Duration::from_secs(30), || recording_state(&outbox, "meeting").is_some_and(|s| s.0 == RecordingState::Uploaded));
+    assert!(uploaded, "state: {:?}, routes: {:?}", recording_state(&outbox, "meeting"), routes_from(&server, before));
+    handle.shutdown();
+    let mut expected = vec![list_route("mp-1")];
+    expected.extend(parts_run("mp-1", 2..=total));
+    assert_eq!(routes_from(&server, before), expected, "the session continues at part 2");
+    let rec = outbox.get_recording("meeting").expect("get").expect("recording");
+    assert_eq!(rec.remote_id.as_deref(), Some("rec-42"));
+    let copy = assemble_upload_copy(&outbox, "meeting", true).expect("the same copy again");
+    assert!(store.assembled().is_some_and(|bytes| sha256_hex(&bytes) == copy.sha256_hex), "the store holds the upload copy");
+    std::fs::remove_file(&copy.file).expect("remove the copy");
+    assert_no_abort(&server);
+}
+
+#[test]
+fn abort_endpoint_is_never_called() {
+    // Question 14: abort (DELETE …/multipart/<session>) deletes the server recording, so the client never calls it: not
+    // at a sign-out, a cancel or a shutdown while a part is at storage, not when the server ended the session, and not
+    // when the stored parts do not make up the recording.
+    let dir = temp_dir("parts-no-abort");
+    let part_size = 2_048;
+    let scenario = |name: &str| {
+        let db = dir.path().join(format!("{name}.sqlite3"));
+        let mut outbox = SqliteOutbox::open(&db).expect("open");
+        make_recording(&mut outbox, &dir.path().join(name), "meeting");
+        let store = PartsStore::new(part_size);
+        // The single PUT breaks (503): the recording goes up in parts from its second attempt on.
+        store.with(|s| s.single_put.push_back(empty_answer(503, &[])));
+        (db, outbox, store)
+    };
+    let mints = |server: &MockServer| server.routes().iter().filter(|r| **r == mint_route("mp-1")).count();
+
+    // Another sign-in while the address of part 2 is handed out: the part is not sent, the job is parked.
+    let (db, mut outbox, store) = scenario("sign-out");
+    let generation = Arc::new(AtomicU64::new(1));
+    let moved = Arc::clone(&generation);
+    store.with(|s| {
+        s.on_mint = Some(Arc::new(move |n: u32| {
+            if n == 2 {
+                moved.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    });
+    let server = store.serve();
+    let handle = parts_uploader(&db, &server.base, part_size, &Arc::new(Collector::default()), Some(&generation));
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    handle.kick();
+    let parked = wait_until(Duration::from_secs(30), || recording_state(&outbox, "meeting").is_some_and(|s| s.0 == RecordingState::Failed));
+    assert!(parked, "state: {:?}, routes: {:?}", recording_state(&outbox, "meeting"), server.routes());
+    handle.shutdown();
+    assert_eq!(recording_state(&outbox, "meeting").and_then(|s| s.1).as_deref(), Some(ACCOUNT_CHANGED_MESSAGE));
+    let routes = server.routes();
+    assert_eq!(mints(&server), 2, "{routes:?}");
+    assert!(!routes.contains(&part_route(2)) && !routes.contains(&complete_route("mp-1")), "{routes:?}");
+    assert_no_abort(&server);
+
+    // A cancel while part 2 is at storage: nothing more is asked for, the recording is local again.
+    let (db, mut outbox, store) = scenario("cancel");
+    store.with(|s| s.hold_part = Some(2));
+    let server = store.serve();
+    let events = Arc::new(Collector::default());
+    let handle = parts_uploader(&db, &server.base, part_size, &events, None);
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || store.entered()), "part 2 reached storage: {:?}", server.routes());
+    handle.cancel("meeting");
+    store.release();
+    let cancelled =
+        || progress_events(&events).iter().any(|p| p.recording_id == "meeting" && p.message.as_deref() == Some("Upload cancelled."));
+    assert!(wait_until(Duration::from_secs(20), cancelled), "events: {:?}", progress_events(&events));
+    handle.shutdown();
+    assert_eq!(recording_state(&outbox, "meeting").map(|s| s.0), Some(RecordingState::SavedLocal));
+    assert!(outbox.next_upload(i64::MAX).expect("queue").is_none(), "the job is gone");
+    assert_eq!(mints(&server), 2, "{:?}", server.routes());
+    assert!(!server.routes().contains(&complete_route("mp-1")));
+    assert_no_abort(&server);
+
+    // The app quits while part 2 is at storage: the stop is signalled at once and the queue thread ends by itself after
+    // the part's answer, with the session and both parts journaled for the next start.
+    let (db, mut outbox, store) = scenario("shutdown");
+    store.with(|s| s.hold_part = Some(2));
+    let server = store.serve();
+    let handle = parts_uploader(&db, &server.base, part_size, &Arc::new(Collector::default()), None);
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || store.entered()), "part 2 reached storage: {:?}", server.routes());
+    drop(handle);
+    store.release();
+    let kept = wait_until(Duration::from_secs(30), || {
+        outbox.next_upload(i64::MAX).ok().flatten().is_some_and(|job| job.resume.completed_parts.len() == 2)
+            && recording_state(&outbox, "meeting").is_some_and(|s| s.0 == RecordingState::Queued)
+    });
+    assert!(kept, "job: {:?}", outbox.next_upload(i64::MAX).ok().flatten().map(|j| j.resume));
+    let job = outbox.next_upload(i64::MAX).expect("queue").expect("job");
+    assert!(job.resume.upload_id.as_deref().is_some_and(|id| id.starts_with("mp:mp-1#")), "{:?}", job.resume);
+    assert_eq!(mints(&server), 2, "{:?}", server.routes());
+    assert!(!server.routes().contains(&complete_route("mp-1")));
+    assert_no_abort(&server);
+
+    // The adapter alone, on a recording already in parts mode.
+    let (file, data) = copy_file(dir.path(), 50_000);
+    let mut in_parts = request_for(&file, &data, UploadResume::default());
+    in_parts.resume = UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: Some("mp:".into()), completed_parts: vec![] };
+    let started = [route("GET", RECORDING), route("GET", LOOKUP), route("POST", MULTIPART)];
+
+    // The server ended the session before the address of part 2 (another device started one): the recording still
+    // waits, so the next attempt starts a new session in parts.
+    let store = PartsStore::new(SMALL_PART);
+    store.with(|s| {
+        s.mint_answers.insert(2, stapel_error(404, "error.404.upload_session_not_found", "Upload session not found.", json!({})));
+    });
+    let server = store.serve();
+    let (_, reason, resume) = retried(backend_with_parts(&server.base, SMALL_PART).upload(&in_parts, &|_, _| {}).expect("outcome"));
+    assert_eq!((resume.upload_id.as_deref(), resume.completed_parts.len()), (Some("mp:"), 0), "{reason}");
+    let mut expected = started.to_vec();
+    expected.extend([mint_route("mp-1"), part_route(1), mint_route("mp-1"), route("GET", RECORDING)]);
+    assert_eq!(server.routes(), expected);
+    assert_no_abort(&server);
+
+    // The stored parts do not make up the recording (part 0 = the whole file): a new session next time.
+    let store = PartsStore::new(SMALL_PART);
+    store.with(|s| s.complete_answers.push_back(part_mismatch(0)));
+    let server = store.serve();
+    let (_, reason, resume) = retried(backend_with_parts(&server.base, SMALL_PART).upload(&in_parts, &|_, _| {}).expect("outcome"));
+    assert_eq!(resume.upload_id.as_deref(), Some("mp:"), "{reason}");
+    assert!(reason.contains("do not make up this recording"), "{reason}");
+    assert_no_abort(&server);
+
+    // Complete keeps missing parts the list shows: back to one piece, the session left to expire.
+    let store = PartsStore::new(SMALL_PART);
+    let missing =
+        stapel_error(409, "error.409.recording_upload_parts_missing", "Some parts are missing.", json!({ "count": 1, "missing": [3] }));
+    store.with(|s| s.complete_answers.extend([missing.clone(), missing]));
+    let server = store.serve();
+    let (_, reason, resume) = retried(backend_with_parts(&server.base, SMALL_PART).upload(&in_parts, &|_, _| {}).expect("outcome"));
+    assert_eq!(resume.upload_id, None, "{reason}");
+    assert!(reason.ends_with("The next attempt sends the recording in one piece."), "{reason}");
+    let routes = server.routes();
+    assert_eq!(routes[routes.len() - 3..], [complete_route("mp-1"), list_route("mp-1"), complete_route("mp-1")]);
+    assert_no_abort(&server);
+
+    // One stored part does not match: only that part goes up again, then complete succeeds.
+    let store = PartsStore::new(SMALL_PART);
+    store.with(|s| s.complete_answers.push_back(part_mismatch(2)));
+    let server = store.serve();
+    let outcome = backend_with_parts(&server.base, SMALL_PART).upload(&in_parts, &|_, _| {}).expect("outcome");
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    let routes = server.routes();
+    assert_eq!(routes[routes.len() - 4..], [complete_route("mp-1"), mint_route("mp-1"), part_route(2), complete_route("mp-1")]);
+    assert_no_abort(&server);
+}
+
+#[test]
+fn uploading_with_a_file_size_counts_as_stored() {
+    // Founder, question 22 e: only finalize writes `file_size_bytes`, so a recording shown as `uploading` with a size
+    // holds its file (a racing session request put the status back). It counts as uploaded and no new session marks it
+    // uploading again; the regression is logged with the server recording id.
+    let dir = temp_dir("race-uploading");
+    let (file, data) = copy_file(dir.path(), 4_096);
+    let request = request_for(&file, &data, UploadResume::default());
+    let waiting = UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: None, completed_parts: vec![] };
+    let in_parts = UploadResume { upload_id: Some("mp:".into()), ..waiting.clone() };
+    for resume in [waiting.clone(), in_parts] {
+        for shown in [
+            json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": 4_096 }),
+            json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": "4096" }),
+            json!({ "recording": { "id": "rec-42", "status": "uploading", "file_size_bytes": 4_096 } }),
+        ] {
+            let answer = shown.clone();
+            let server = MockServer::start(move |req, _base| match (req.method.as_str(), req.path()) {
+                ("GET", RECORDING) => json_answer(200, answer.clone()),
+                _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+            });
+            let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+            let mut attempt = request.clone();
+            attempt.resume = resume.clone();
+            let outcome = backend.upload(&attempt, &|_, _| {}).expect("outcome");
+            assert!(is_uploaded(&outcome), "{shown} ({resume:?}): {outcome:?}");
+            assert_eq!(server.routes(), vec![route("GET", RECORDING)], "{shown} ({resume:?})");
+        }
+    }
+
+    // Without a size (0, null, absent) it still waits for its file: the file is sent.
+    for shown in [
+        json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": 0 }),
+        json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": null }),
+        json!({ "id": "rec-42", "status": "uploading" }),
+    ] {
+        let answer = shown.clone();
+        let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+            ("GET", RECORDING) => json_answer(200, answer.clone()),
+            ("POST", SESSION) => session_answer(base),
+            ("PUT", STORAGE) => empty_answer(200, &[]),
+            ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued", "file_size_bytes": 4_096 })),
+            _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+        });
+        let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+        let mut attempt = request.clone();
+        attempt.resume = waiting.clone();
+        let outcome = backend.upload(&attempt, &|_, _| {}).expect("outcome");
+        assert!(is_uploaded(&outcome), "{shown}: {outcome:?}");
+        assert_eq!(
+            server.routes(),
+            vec![route("GET", RECORDING), route("POST", SESSION), route("PUT", STORAGE), route("POST", FINALIZE)],
+            "{shown}"
+        );
+    }
+
+    // The session ran out at finalize and the recording shows `uploading` with its size: no second session.
+    let server = session_change_server(
+        || json_answer(200, json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": 4_096 })),
+        session_expired,
+        || json_answer(418, json!({ "code": "test.unexpected_request" })),
+    );
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&request, &|_, _| {}).expect("outcome");
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    assert_eq!(
+        server.routes(),
+        vec![
+            route("GET", WORKSPACES),
+            route("POST", CREATE),
+            route("POST", SESSION),
+            route("PUT", STORAGE),
+            route("POST", FINALIZE),
+            route("GET", RECORDING)
+        ]
+    );
+
+    // Finalize itself answering `uploading` (the race seen from the other side) is logged and counts as done.
+    let server = MockServer::start(|req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(base),
+        ("PUT", STORAGE) => empty_answer(200, &[]),
+        ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": 4_096 })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&request, &|_, _| {}).expect("outcome");
+    assert!(is_uploaded(&outcome), "{outcome:?}");
+    assert_eq!(server.routes().len(), 5);
+}
+
+#[test]
+fn session_create_409_invalid_state_ends_as_uploaded() {
+    // Founder, question 22 e: a finalize of an earlier attempt can complete between this attempt's look at the recording
+    // and its session request, which the server then refuses with 409 recording_invalid_state. The recording is asked
+    // again: one that holds its file counts as uploaded, a gone one is created again, and only for one that still waits
+    // does the refusal stand.
+    let dir = temp_dir("race-invalid-state");
+    let (file, data) = copy_file(dir.path(), 4_096);
+    let request = request_for(&file, &data, UploadResume::default());
+    let waiting = UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: None, completed_parts: vec![] };
+    let in_parts = UploadResume { upload_id: Some("mp:".into()), ..waiting.clone() };
+    // The recording waits until a session is refused; from then on it shows `after`.
+    let race_server = |after: Answer| {
+        let refused = Arc::new(AtomicBool::new(false));
+        MockServer::start(move |req, _base| match (req.method.as_str(), req.path()) {
+            ("GET", WORKSPACES) => workspaces_answer(),
+            ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42", "workspace_id": WORKSPACE_ID })),
+            ("GET", RECORDING) if refused.load(Ordering::SeqCst) => after.clone(),
+            ("GET", RECORDING) => json_answer(200, json!({ "id": "rec-42", "status": "uploading", "workspace_id": WORKSPACE_ID })),
+            ("GET", LOOKUP) => json_answer(200, json!({ "found": false })),
+            ("POST", SESSION) | ("POST", MULTIPART) => {
+                refused.store(true, Ordering::SeqCst);
+                stapel_error(409, "error.409.recording_invalid_state", "The recording cannot take a file now.", json!({}))
+            }
+            _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+        })
+    };
+    let attempt_with = |resume: &UploadResume| {
+        let mut attempt = request.clone();
+        attempt.resume = resume.clone();
+        attempt
+    };
+    let queued = json_answer(200, json!({ "id": "rec-42", "status": "queued" }));
+    let stored_but_uploading = json_answer(200, json!({ "id": "rec-42", "status": "uploading", "file_size_bytes": 4_096 }));
+    let checked_again = vec![route("GET", RECORDING), route("POST", SESSION), route("GET", RECORDING)];
+    let cases = [
+        ("a retry, finished meanwhile", waiting.clone(), queued.clone(), checked_again.clone()),
+        ("a retry, stored but shown as uploading", waiting.clone(), stored_but_uploading, checked_again),
+        (
+            "a fresh upload",
+            UploadResume::default(),
+            queued.clone(),
+            vec![route("GET", WORKSPACES), route("POST", CREATE), route("POST", SESSION), route("GET", RECORDING)],
+        ),
+        (
+            "parts mode, at the multipart start",
+            in_parts.clone(),
+            queued,
+            vec![route("GET", RECORDING), route("GET", LOOKUP), route("POST", MULTIPART), route("GET", RECORDING)],
+        ),
+    ];
+    for (label, resume, after, routes) in cases {
+        let server = race_server(after);
+        let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+        let outcome = backend.upload(&attempt_with(&resume), &|_, _| {}).expect("outcome");
+        assert!(is_uploaded(&outcome), "{label}: {outcome:?}");
+        assert_eq!(server.routes(), routes, "{label}: nothing is sent once the recording holds its file");
+    }
+
+    // Still waiting for its file: the refusal stands, in one piece and in parts.
+    for resume in [waiting.clone(), in_parts] {
+        let server = race_server(json_answer(200, json!({ "id": "rec-42", "status": "uploading" })));
+        let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+        match backend.upload(&attempt_with(&resume), &|_, _| {}).expect("outcome") {
+            UploadOutcome::Rejected { code, .. } => assert_eq!(code, "error.409.recording_invalid_state", "{resume:?}"),
+            other => panic!("{resume:?}: expected the refusal, got {other:?}"),
+        }
+    }
+
+    // Gone meanwhile: the next attempt creates it again.
+    let server = race_server(stapel_error(404, "error.404.not_found", "Not found.", json!({})));
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let (_, _, resume) = retried(backend.upload(&attempt_with(&waiting), &|_, _| {}).expect("outcome"));
+    assert_eq!(resume, UploadResume::default());
+
+    // Another refusal of the session is not looked up.
+    let server = MockServer::start(|req, _base| match (req.method.as_str(), req.path()) {
+        ("GET", RECORDING) => json_answer(200, json!({ "id": "rec-42", "status": "uploading" })),
+        ("POST", SESSION) => stapel_error(409, "error.409.recording_upload_expired", "The upload expired.", json!({})),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let outcome = backend.upload(&attempt_with(&waiting), &|_, _| {}).expect("outcome");
+    assert!(matches!(outcome, UploadOutcome::Rejected { ref code, .. } if code == "error.409.recording_upload_expired"), "{outcome:?}");
+    assert_eq!(server.routes(), vec![route("GET", RECORDING), route("POST", SESSION)]);
+}
+
+/// Notes the upload copy of every attempt and asks to come back, as a transient failure would.
+struct CopyWatcher {
+    copies: Mutex<Vec<String>>,
+}
+
+impl UploadBackend for CopyWatcher {
+    fn id(&self) -> &'static str {
+        "ironmemo"
+    }
+
+    fn upload(&self, request: &UploadRequest, _progress: &dyn Fn(u64, u64)) -> Result<UploadOutcome> {
+        self.copies.lock().unwrap_or_else(|p| p.into_inner()).push(request.sha256_hex.clone());
+        Ok(UploadOutcome::RetryLater { after_ms: 0, reason: "Offline.".into(), resume: request.resume.clone() })
+    }
+}
+
+#[test]
+fn compaction_flag_is_pinned_for_the_whole_job() {
+    // Every attempt of a job sends the same bytes (D42), so the compaction flag of its first attempt stays for the job,
+    // also when the setting changes and after a restart; a new job takes the setting of its own first attempt.
+    let dir = temp_dir("compaction-pin");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    // 6 s with speech in the first second only: compaction cuts the silence, so the two copies differ.
+    make_recording_frames(&mut outbox, &root, "long", 300);
+    outbox.add_speech_spans("long", &[SpeechSpan { start_ms: 0, end_ms: 1_000 }]).expect("speech map");
+    let compacted = assemble_upload_copy(&outbox, "long", true).expect("compacted copy");
+    let full = assemble_upload_copy(&outbox, "long", false).expect("full copy");
+    assert_ne!(compacted.sha256_hex, full.sha256_hex, "the flag changes the bytes");
+    assert!(compacted.file_size < full.file_size, "{} vs {} bytes", compacted.file_size, full.file_size);
+    std::fs::remove_file(&full.file).expect("remove the trial copy");
+
+    let watcher = Arc::new(CopyWatcher { copies: Mutex::new(Vec::new()) });
+    let copies = || watcher.copies.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let spawn = || {
+        Uploader::spawn(
+            Box::new(SqliteOutbox::open(&db).expect("open")),
+            vec![watcher.clone() as Arc<dyn UploadBackend>],
+            Arc::new(Collector::default()),
+        )
+    };
+
+    // The first attempt runs with compaction on; the setting is turned off before the retry.
+    let handle = spawn();
+    assert!(handle.vad_compaction());
+    outbox.enqueue_upload("long", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || !copies().is_empty()), "first attempt");
+    handle.set_vad_compaction(false);
+    assert!(wait_until(Duration::from_secs(30), || copies().len() >= 2), "the retry");
+    handle.shutdown();
+    assert_eq!(copies()[..2], [compacted.sha256_hex.clone(), compacted.sha256_hex.clone()], "the retry sends the first attempt's bytes");
+    assert!(outbox.pinned_compaction("long", false).expect("pin"), "the journal holds the flag of the first attempt");
+
+    // The app starts again with compaction off: the job still sends the same bytes.
+    let handle = spawn();
+    handle.set_vad_compaction(false);
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || copies().len() >= 3), "the attempt after the restart");
+    // Cancelled and pressed Upload again: a new job, which takes the setting of its first attempt.
+    handle.cancel("long");
+    assert!(wait_until(Duration::from_secs(10), || recording_state(&outbox, "long").is_some_and(|s| s.0 == RecordingState::SavedLocal)));
+    let before = copies().len();
+    outbox.enqueue_upload("long", "ironmemo").expect("enqueue again");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || copies().len() > before), "the new job");
+    handle.shutdown();
+    let seen = copies();
+    assert!(seen[..before].iter().all(|sha| *sha == compacted.sha256_hex), "the first job, across the restart: {seen:?}");
+    assert_eq!(seen[before], full.sha256_hex, "the new job pins the setting of its own first attempt");
+}
+
+/// A sign-in the server stops renewing (founder, question 30): `expire` removes it as the app's token store does (no
+/// credential any more, the account generation moves) and reports the refused refresh as an expired session, or, with
+/// `reports_expiry` false, as a plain removal.
+struct Expiring {
+    token: Mutex<Option<String>>,
+    expired: AtomicBool,
+    reports_expiry: bool,
+    generation: Arc<AtomicU64>,
+}
+
+impl Expiring {
+    fn new(reports_expiry: bool, generation: &Arc<AtomicU64>) -> Arc<Self> {
+        Arc::new(Self {
+            token: Mutex::new(Some("account-a".into())),
+            expired: AtomicBool::new(false),
+            reports_expiry,
+            generation: Arc::clone(generation),
+        })
+    }
+
+    fn expire(&self) {
+        *self.token.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.expired.store(self.reports_expiry, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl TokenProvider for Expiring {
+    fn access_token(&self) -> Result<Option<String>> {
+        Ok(self.token.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    fn session_expired(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn expired_session_message_says_sign_in_again() {
+    // Founder, question 30 А: an upload stopped because the stored sign-in expired says so and asks to sign in again,
+    // and so does a later upload while the session stays expired. A plain sign-in change keeps its own texts.
+    assert_eq!(SESSION_EXPIRED_MESSAGE, "Your session has expired. Sign in and press Upload to send this recording.");
+    for reports_expiry in [true, false] {
+        let dir = temp_dir("session-expired");
+        let root = dir.path().join("recordings");
+        let db = dir.path().join("outbox.sqlite3");
+        let mut outbox = SqliteOutbox::open(&db).expect("open");
+        make_recording(&mut outbox, &root, "first");
+        make_recording(&mut outbox, &root, "later");
+        let generation = Arc::new(AtomicU64::new(1));
+        let tokens = Expiring::new(reports_expiry, &generation);
+        let expiring = Arc::clone(&tokens);
+        // The sign-in runs out while the upload session is handed out; the token store removes it.
+        let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+            ("GET", WORKSPACES) => workspaces_answer(),
+            ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+            ("POST", SESSION) => {
+                expiring.expire();
+                session_answer(base)
+            }
+            ("PUT", STORAGE) => empty_answer(200, &[]),
+            ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+            _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+        });
+        let backend = IronMemoBackend::new(&server.base, tokens).expect("backend");
+        let source = Arc::clone(&generation);
+        let account: AccountGeneration = Arc::new(move || source.load(Ordering::SeqCst));
+        let handle = Uploader::spawn_watching(
+            Box::new(SqliteOutbox::open(&db).expect("open")),
+            vec![Arc::new(backend) as Arc<dyn UploadBackend>],
+            Arc::new(Collector::default()),
+            Some(account),
+        );
+        let (during, later) = if reports_expiry {
+            (SESSION_EXPIRED_MESSAGE, SESSION_EXPIRED_MESSAGE)
+        } else {
+            (ACCOUNT_CHANGED_MESSAGE, "Sign in to upload this recording.")
+        };
+        let failed = |o: &SqliteOutbox, id: &str| recording_state(o, id).is_some_and(|s| s.0 == RecordingState::Failed);
+
+        outbox.enqueue_upload("first", "ironmemo").expect("enqueue");
+        handle.kick();
+        assert!(
+            wait_until(Duration::from_secs(30), || failed(&outbox, "first")),
+            "{:?}: {:?}",
+            recording_state(&outbox, "first"),
+            server.routes()
+        );
+        assert_eq!(recording_state(&outbox, "first").and_then(|s| s.1).as_deref(), Some(during), "expiry reported: {reports_expiry}");
+        let routes = server.routes();
+        assert!(!routes.contains(&route("PUT", STORAGE)) && !routes.contains(&route("POST", FINALIZE)), "{routes:?}");
+        let job = outbox.next_upload(i64::MAX).expect("queue").expect("parked job");
+        assert_eq!(job.resume, UploadResume::default(), "the earlier sign-in's server recording is forgotten (D70)");
+        assert!(outbox.next_upload(i64::MAX - 1).expect("queue").is_none(), "parked until the user presses Upload");
+
+        // A later upload while the session stays expired: nothing is sent, and the text says why.
+        let before = server.routes().len();
+        outbox.enqueue_upload("later", "ironmemo").expect("enqueue");
+        handle.kick();
+        assert!(wait_until(Duration::from_secs(30), || failed(&outbox, "later")), "{:?}", recording_state(&outbox, "later"));
+        assert_eq!(recording_state(&outbox, "later").and_then(|s| s.1).as_deref(), Some(later), "expiry reported: {reports_expiry}");
+        assert_eq!(server.routes().len(), before, "no credential: nothing is sent");
+        handle.shutdown();
+    }
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "the share mode of the held copy exists on Windows only")]
+fn staging_copy_denies_other_writers_while_uploading() {
+    // Founder, question 33 В: from its assembly until the last PUT ends the staging copy is held open sharing only
+    // reading: no other program can write, rename or delete it, so what goes out is what was hashed. Reading works.
+    let dir = temp_dir("staging-hold");
+    let root = dir.path().join("recordings");
+    let db = dir.path().join("outbox.sqlite3");
+    let mut outbox = SqliteOutbox::open(&db).expect("open");
+    make_recording(&mut outbox, &root, "meeting");
+    let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (entered_in, release_in) = (Arc::clone(&entered), Arc::clone(&release));
+    let server = MockServer::start(move |req, base| match (req.method.as_str(), req.path()) {
+        ("GET", WORKSPACES) => workspaces_answer(),
+        ("POST", CREATE) => json_answer(201, json!({ "id": "rec-42" })),
+        ("POST", SESSION) => session_answer(base),
+        ("PUT", STORAGE) => {
+            entered_in.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !release_in.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            empty_answer(200, &[("ETag", "\"etag-1\"")])
+        }
+        ("POST", FINALIZE) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
+        _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
+    });
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend");
+    let handle = Uploader::spawn(
+        Box::new(SqliteOutbox::open(&db).expect("open")),
+        vec![Arc::new(backend) as Arc<dyn UploadBackend>],
+        Arc::new(Collector::default()),
+    );
+    outbox.enqueue_upload("meeting", "ironmemo").expect("enqueue");
+    handle.kick();
+    assert!(wait_until(Duration::from_secs(30), || entered.load(Ordering::SeqCst)), "the PUT reached storage");
+
+    let copy = root.join(".staging").join(staging_file_name("meeting"));
+    let denied = |what: &str, result: std::io::Result<()>| match result {
+        Ok(()) => panic!("{what} was allowed while the copy is uploaded"),
+        Err(e) => assert_eq!(e.raw_os_error(), Some(SHARING_VIOLATION), "{what}: {e}"),
+    };
+    denied("opening the copy for writing", std::fs::OpenOptions::new().write(true).open(&copy).map(|_file| ()));
+    denied("appending to the copy", std::fs::OpenOptions::new().append(true).open(&copy).map(|_file| ()));
+    denied("deleting the copy", std::fs::remove_file(&copy));
+    denied("renaming the copy", std::fs::rename(&copy, copy.with_extension("moved")));
+    let held = std::fs::read(&copy).expect("reading the copy is allowed");
+
+    release.store(true, Ordering::SeqCst);
+    let uploaded =
+        wait_until(Duration::from_secs(30), || recording_state(&outbox, "meeting").is_some_and(|s| s.0 == RecordingState::Uploaded));
+    assert!(uploaded, "state: {:?}", recording_state(&outbox, "meeting"));
+    handle.shutdown();
+    let put = server.requests().into_iter().find(|r| r.route() == route("PUT", STORAGE)).expect("the PUT");
+    assert!(put.body == held, "storage received exactly the bytes held during the upload");
+    assert!(wait_until(Duration::from_secs(3), || !copy.exists()), "released once the PUT ended, then removed");
 }

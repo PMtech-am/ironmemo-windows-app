@@ -4,13 +4,17 @@
 //! foreign keys on, a `schema_version` table for migrations. Every trait method is one transaction. One
 //! connection per component: the engine and the uploader each open their own [`SqliteOutbox`] on the same
 //! file and WAL lets them work concurrently.
+//!
+//! Additive columns of later builds are added in place, without a new schema version, so an older build still opens
+//! the journal (it names its columns and never reads them): `uploads.compaction` is the compaction flag pinned at a
+//! job's first attempt (D42), `NULL` until then ([`UploadJournal::pinned_compaction`]).
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
 
 use crate::impls::uploader::{ParkedJobs, UploadJournal, PARKED};
@@ -253,7 +257,9 @@ impl SqliteOutbox {
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let tx = self.conn.transaction().map_err(db)?;
+        // IMMEDIATE: the engine and the uploader open the journal at the same time; the second waits for the first
+        // migration instead of acting on what it read before that one committed.
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);").map_err(db)?;
         let version: Option<i64> = tx.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0)).map_err(db)?;
         match version {
@@ -265,6 +271,13 @@ impl SqliteOutbox {
                 return Err(PipelineError::Storage(format!("journal schema {v} is newer than this build supports ({SCHEMA_VERSION})")));
             }
             Some(_) => {}
+        }
+        let pinned = tx
+            .prepare("SELECT 1 FROM pragma_table_info('uploads') WHERE name = 'compaction'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(db)?;
+        if !pinned {
+            tx.execute_batch("ALTER TABLE uploads ADD COLUMN compaction INTEGER;").map_err(db)?;
         }
         tx.commit().map_err(db)
     }
@@ -536,6 +549,7 @@ impl Outbox for SqliteOutbox {
                remote_recording_id = CASE WHEN uploads.backend = excluded.backend THEN uploads.remote_recording_id END, \
                upload_id = CASE WHEN uploads.backend = excluded.backend THEN uploads.upload_id END, \
                completed_parts = CASE WHEN uploads.backend = excluded.backend THEN uploads.completed_parts ELSE '[]' END, \
+               compaction = CASE WHEN uploads.backend = excluded.backend THEN uploads.compaction END, \
                backend = excluded.backend, attempts = 0, not_before_ms = 0, last_error = NULL",
             params![recording_id, backend, unix_ms()],
         )
@@ -631,9 +645,10 @@ impl UploadJournal for SqliteOutbox {
             let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0)).map_err(db)?;
             rows.collect::<rusqlite::Result<Vec<String>>>().map_err(db)?
         };
+        // A parked job starts afresh (D70): no server state, and no compaction flag of the attempts before.
         let sql = format!(
             "UPDATE uploads SET not_before_ms = ?2, last_error = ?1, remote_recording_id = NULL, upload_id = NULL, \
-             completed_parts = '[]' WHERE {}",
+             completed_parts = '[]', compaction = NULL WHERE {}",
             server("backend")
         );
         let jobs = tx.execute(&sql, rusqlite::params_from_iter(values.iter())).map_err(db)?;
@@ -659,5 +674,85 @@ impl UploadJournal for SqliteOutbox {
             .query_row("SELECT COUNT(*) FROM recordings WHERE state = ?1", params![state_str(RecordingState::Failed)], |r| r.get(0))
             .map_err(db)?;
         Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    fn pinned_compaction(&mut self, recording_id: &str, current: bool) -> Result<bool> {
+        let tx = self.conn.transaction().map_err(db)?;
+        tx.execute(
+            "UPDATE uploads SET compaction = COALESCE(compaction, ?2) WHERE recording_id = ?1",
+            params![recording_id, i64::from(current)],
+        )
+        .map_err(db)?;
+        let pinned: Option<Option<i64>> = tx
+            .query_row("SELECT compaction FROM uploads WHERE recording_id = ?1", params![recording_id], |r| r.get(0))
+            .optional()
+            .map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(pinned.flatten().map_or(current, |flag| flag != 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(prefix: &str) -> tempfile::TempDir {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        fs::create_dir_all(&target).expect("target tmp");
+        tempfile::Builder::new().prefix(prefix).tempdir_in(&target).expect("temp dir")
+    }
+
+    fn pinned(outbox: &SqliteOutbox, id: &str) -> Option<i64> {
+        outbox.conn.query_row("SELECT compaction FROM uploads WHERE recording_id = ?1", params![id], |r| r.get(0)).expect("row")
+    }
+
+    #[test]
+    fn a_journal_of_an_earlier_build_gains_the_compaction_pin() {
+        let dir = temp_dir("outbox-pin");
+        let path = dir.path().join("outbox.sqlite3");
+        {
+            // A journal as the builds before this one wrote it: schema 1 without the column, one job waiting.
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(SCHEMA_V1).expect("schema");
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version (version) VALUES (1);
+                 INSERT INTO recordings (id, created_at_ms, title, source_label, source_kind, dir, state, consent_confirmed,
+                   notice_copied) VALUES ('rec-1', 1, 'Call', 'App', 'processTree', 'D:/r/rec-1', 'queued', 1, 0);
+                 INSERT INTO uploads (recording_id, backend, remote_recording_id, upload_id, enqueued_at_ms)
+                   VALUES ('rec-1', 'ironmemo', 'srv-1', 'mp:', 1);",
+            )
+            .expect("old rows");
+        }
+        let mut outbox = SqliteOutbox::open(&path).expect("migrated");
+        assert_eq!(pinned(&outbox, "rec-1"), None, "the column exists and the job has no flag yet");
+        let job = outbox.upload_job("rec-1").expect("read").expect("job");
+        assert_eq!((job.resume.remote_recording_id.as_deref(), job.resume.upload_id.as_deref()), (Some("srv-1"), Some("mp:")));
+        // The first attempt pins the setting of that moment; later ones keep it, whatever the setting says then.
+        assert!(!outbox.pinned_compaction("rec-1", false).expect("pin"));
+        assert!(!outbox.pinned_compaction("rec-1", true).expect("pinned"));
+        drop(outbox);
+        let mut outbox = SqliteOutbox::open(&path).expect("reopened");
+        assert!(!outbox.pinned_compaction("rec-1", true).expect("kept across a restart"));
+        // A retry, a parked job's Upload with the same backend and an attempt's own update keep the job's flag ...
+        let mut job = outbox.upload_job("rec-1").expect("read").expect("job");
+        job.attempts = 3;
+        outbox.update_upload(&job).expect("update");
+        outbox.enqueue_upload("rec-1", "ironmemo").expect("enqueue");
+        assert_eq!(pinned(&outbox, "rec-1"), Some(0));
+        // ... another backend is another job ...
+        outbox.enqueue_upload("rec-1", "local").expect("enqueue");
+        assert_eq!(pinned(&outbox, "rec-1"), None);
+        assert!(outbox.pinned_compaction("rec-1", true).expect("pin"));
+        // ... and a park of the server jobs (D70) starts the job afresh.
+        outbox.enqueue_upload("rec-1", "ironmemo").expect("enqueue");
+        assert!(outbox.pinned_compaction("rec-1", true).expect("pin"));
+        outbox.park_server_jobs("Signed out.", &["local"]).expect("park");
+        assert_eq!(pinned(&outbox, "rec-1"), None);
+        assert!(!outbox.pinned_compaction("rec-1", false).expect("pin"));
+        // Without a job there is nothing to pin.
+        assert!(outbox.pinned_compaction("no-such-recording", true).expect("no job"));
+        // Opening again does not add the column twice.
+        drop(outbox);
+        SqliteOutbox::open(&path).expect("opened a third time");
     }
 }
