@@ -497,6 +497,9 @@ fn device_loopback_captures_tone() {
     let mut source = platform.open(&spec).expect("open system output loopback");
     source.start().expect("start");
     let captured = capture_for(&platform, source.as_mut(), Duration::from_secs(3));
+    // The source raises a tap that sits after the Windows volume by that volume (founder answer 16 B); the note below
+    // takes this gain back out before it judges where the tap sits.
+    let conditions = source.conditions();
     let health = source.health();
     source.stop().expect("stop");
     drop(player);
@@ -526,7 +529,7 @@ fn device_loopback_captures_tone() {
     };
     let (level, _, purity) = assert_tone_above("device loopback", &captured, floor);
     assert!(purity >= 0.9, "device loopback: only {purity:.4} of the energy is near 1 kHz");
-    println!("{}", volume_note(volume_db, level));
+    println!("{}", volume_note(volume_db, level, conditions.compensation_gain_db));
 }
 
 /// The RMS a working device loopback must exceed at the given output volume (dB, 0 = full): half the tone's level
@@ -538,17 +541,34 @@ fn device_loopback_floor(volume_db: Option<f32>) -> Option<f64> {
     (floor >= 2.5e-4).then_some(floor)
 }
 
-/// Where the Windows volume sits for this output's loopback tap, judged from the measured tone level.
-fn volume_note(volume_db: Option<f32>, level: f64) -> String {
+/// Where the Windows volume sits for this output's loopback tap, judged from the measured tone level with the
+/// source's own volume compensation (`gain_db`, founder answer 16 B) taken back out: the level before that gain is
+/// what the tap delivered. Without it, a compensated tap after the volume would read as a tap before it.
+fn volume_note(volume_db: Option<f32>, level: f64, gain_db: f32) -> String {
     let Some(db) = volume_db else { return "device loopback: the output volume could not be read".to_owned() };
     let tone_db = 20.0 * (level / TONE_RMS).log10();
-    let place = match ((tone_db - f64::from(db)).abs() <= 6.0, tone_db.abs() <= 6.0) {
+    let tap_db = tone_db - f64::from(gain_db);
+    let place = match ((tap_db - f64::from(db)).abs() <= 6.0, tap_db.abs() <= 6.0) {
         (true, false) => "the tap is after the Windows volume",
         (false, true) => "the tap is before the Windows volume",
         (true, true) => "the volume is too close to full to tell where the tap is",
         (false, false) => "the level matches neither side of the Windows volume",
     };
-    format!("device loopback: output volume {db:.2} dB, tone {tone_db:.2} dB against the player: {place}")
+    format!(
+        "device loopback: output volume {db:.2} dB, compensation {gain_db:+.2} dB, tone {tone_db:.2} dB against the player, \
+         {tap_db:.2} dB before the compensation: {place}"
+    )
+}
+
+#[test]
+fn the_volume_note_takes_the_compensation_out() {
+    // The F1 run of 2026-12-26 08:47: volume -17.26 dB, the compensated tone 0.45 dB above the player's level.
+    let level = TONE_RMS * 10f64.powf(0.45 / 20.0);
+    assert!(volume_note(Some(-17.26), level, 17.26).ends_with("the tap is after the Windows volume"));
+    // Without the gain taken out the same level reads as a tap before the volume (what the note printed then).
+    assert!(volume_note(Some(-17.26), level, 0.0).ends_with("the tap is before the Windows volume"));
+    // An uncompensated tap after the volume (the 2026-12-25 run at 14 %: 28.81 dB below the player).
+    assert!(volume_note(Some(-29.72), TONE_RMS * 10f64.powf(-28.81 / 20.0), 0.0).ends_with("the tap is after the Windows volume"));
 }
 
 #[test]
