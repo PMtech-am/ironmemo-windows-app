@@ -1,5 +1,5 @@
 // IPC contract — TypeScript mirror of crates/audio-pipeline/src/ipc.rs.
-// FROZEN (stage 6.5, docs/06.5-contract-freeze.md; revision 2 of 2026-12-26). Verified by
+// FROZEN (stage 6.5, docs/06.5-contract-freeze.md; revisions 2 and 3 of 2026-12-26). Verified by
 // scripts/gates/check-ipc-sync.mjs. Layout rule for the checker: one field or variant per line; `T | null` for
 // Rust Option<T> (`field?: T` only in SettingsPatch). Types only — no runtime dependency on @tauri-apps/api here.
 
@@ -347,10 +347,28 @@ export type LoginMethod =
 export type LoginPhase =
   | 'waitingForBrowser'
   | 'codeSent'
+  | 'twoFactorRequired'
   | 'succeeded'
   | 'failed'
   | 'expired'
   | 'cancelled';
+
+export type LoginError =
+  | 'invalidEmail'
+  | 'invalidCode'
+  | 'codeExpired'
+  | 'tooManyAttempts'
+  | 'rateLimited'
+  | 'declined'
+  | 'linkExpired'
+  | 'deviceMismatch'
+  | 'guestAccount'
+  | 'accountDisabled'
+  | 'registrationClosed'
+  | 'finishOnWeb'
+  | 'unavailable'
+  | 'network'
+  | 'unexpected';
 
 export interface LoginState {
   method: LoginMethod;
@@ -359,6 +377,9 @@ export interface LoginState {
   email: string | null;
   retryAfterMs: number | null;
   message: string | null;
+  error: LoginError | null;
+  attemptsRemaining: number | null;
+  codeLength: number | null;
 }
 
 export type SelfTestKind =
@@ -450,9 +471,7 @@ export type IpcErrorCode =
   | 'notFound'
   | 'invalidArgument'
   | 'io'
-  | 'internal'
-  | 'rateLimited'
-  | 'invalidCode';
+  | 'internal';
 
 export interface IpcError {
   code: IpcErrorCode;
@@ -500,7 +519,7 @@ export interface CommandMap {
   login: { args: NoArgs; result: null };
   start_login: { args: { method: LoginMethod }; result: LoginState };
   request_login_code: { args: { email: string }; result: LoginState };
-  submit_login_code: { args: { code: string }; result: Account };
+  submit_login_code: { args: { code: string }; result: LoginState };
   cancel_login: { args: NoArgs; result: null };
   logout: { args: NoArgs; result: Account };
   copy_consent_notice: { args: { text: string }; result: null };

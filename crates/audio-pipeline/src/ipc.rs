@@ -1,7 +1,8 @@
 //! IPC contract between the Rust shell (`src-tauri`) and the web UI (`ui/`).
 //!
 //! FROZEN CONTRACT (stage 6.5, see `docs/06.5-contract-freeze.md`; revision 2 of 2026-12-26 records the
-//! founder's answers to open questions 10, 13, 15, 16, 17, 20, 21, 23, 30, 32 and 33). Mirrors that must stay in sync:
+//! founder's answers to open questions 10, 13, 15, 16, 17, 20, 21, 23, 30, 32 and 33; revision 3 of the same day
+//! carries sign-in errors in [`LoginState`] after reading the server's sign-in code). Mirrors that must stay in sync:
 //! `ui/src/contract/ipc.ts` (TypeScript types + `CommandMap`), `src-tauri/build.rs` (command list for the
 //! permission manifest) and `src-tauri/capabilities/*.json` (which window may call what).
 //! `scripts/gates/check-ipc-sync.mjs` verifies all of them.
@@ -14,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::PipelineError;
 
-/// Bumped on any incompatible change of this file (2 = revision 2, 2026-12-26).
+/// Bumped on any incompatible change of this file (2 = revisions 2 and 3, 2026-12-26; revision 3 kept 2 because no
+/// build with revision 2 was released).
 pub const IPC_VERSION: u32 = 2;
 
 /// The single event channel; payload = [`AppEvent`].
@@ -90,7 +92,7 @@ pub const COMMANDS: &[&str] = &[
 /// | login | () -> () — the first available browser method ([`LoginMethod::Browser`], else [`LoginMethod::Oauth`]); progress as [`AppEvent::Login`], the result as [`AppEvent::Account`] |
 /// | start_login | (method: [`LoginMethod`]) -> [`LoginState`] — `browser` or `oauth`: opens the system browser and waits; `emailCode` is refused (use `request_login_code`) |
 /// | request_login_code | (email: String) -> [`LoginState`] — sends a one-time code to the e-mail (phase `codeSent`) |
-/// | submit_login_code | (code: String) -> [`Account`] — checks the code for the pending e-mail and signs in |
+/// | submit_login_code | (code: String) -> [`LoginState`] — checks the e-mail code, or the second-factor code in phase `twoFactorRequired`; after `succeeded` an [`AppEvent::Account`] follows |
 /// | cancel_login | () -> () — stops a pending sign-in of any method |
 /// | logout | () -> [`Account`] |
 /// | copy_consent_notice | (text) -> () — writes the clipboard and records `noticeCopied` |
@@ -781,14 +783,54 @@ pub enum LoginPhase {
     WaitingForBrowser,
     /// The code was sent; waiting for `submit_login_code`.
     CodeSent,
+    /// The e-mail code was accepted and the account asks for its second factor: an authenticator or backup code,
+    /// typed into `submit_login_code` (revision 3).
+    TwoFactorRequired,
     /// Signed in; an [`AppEvent::Account`] follows.
     Succeeded,
-    /// Refused or failed; `message` says why.
+    /// Refused or failed; `error` says why.
     Failed,
     /// The confirmation link or the code expired before it was used.
     Expired,
     /// Stopped by `cancel_login`, a new sign-in or sign-out.
     Cancelled,
+}
+
+/// Why a sign-in step did not go through (revision 3). The UI shows its own text for each; `message` in
+/// [`LoginState`] is only an English fallback, and the server's own text is never passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginError {
+    /// The e-mail address is empty or not an address.
+    InvalidEmail,
+    /// The code is wrong; `attempts_remaining` says how many tries are left.
+    InvalidCode,
+    /// The code expired; a new one may be requested.
+    CodeExpired,
+    /// Too many wrong codes; `retry_after_ms` says when to try again.
+    TooManyAttempts,
+    /// Too many codes requested; `retry_after_ms` says when to try again.
+    RateLimited,
+    /// The person declined the sign-in in the browser.
+    Declined,
+    /// The browser confirmation expired before it was used.
+    LinkExpired,
+    /// The browser confirmation did not reach this app (the server tied it to another device).
+    DeviceMismatch,
+    /// The browser was signed in as a guest, not to an IronMemo account.
+    GuestAccount,
+    /// The account is disabled.
+    AccountDisabled,
+    /// The server does not create new accounts right now.
+    RegistrationClosed,
+    /// The account must first finish a step on the website (a password change or two-factor setup).
+    FinishOnWeb,
+    /// The server does not offer this sign-in method right now.
+    Unavailable,
+    /// No connection to the server.
+    Network,
+    /// Any other answer.
+    Unexpected,
 }
 
 /// Progress of a sign-in (never contains tokens, codes or cookies).
@@ -801,12 +843,36 @@ pub struct LoginState {
     pub phase: LoginPhase,
     /// When the pending link or code stops working (Unix ms).
     pub expires_at_ms: Option<i64>,
-    /// E-mail the code went to (`emailCode` only).
+    /// E-mail the code went to (`emailCode` only; the server may mask part of it).
     pub email: Option<String>,
-    /// A new code may be requested after this time (Unix ms; `emailCode` only).
+    /// A new code may be requested, or a locked step tried again, after this time (Unix ms).
     pub retry_after_ms: Option<i64>,
-    /// English fallback text for `failed` and `expired`.
+    /// English fallback text for `error`.
     pub message: Option<String>,
+    /// Why the last step did not go through; in `codeSent` and `twoFactorRequired` the person may try again
+    /// (revision 3).
+    pub error: Option<LoginError>,
+    /// Tries left for the current code (revision 3).
+    pub attempts_remaining: Option<u32>,
+    /// Digits in the expected code: the e-mail code, or the authenticator code in `twoFactorRequired` (revision 3).
+    pub code_length: Option<u8>,
+}
+
+impl LoginState {
+    /// A state with only the method and the phase set (revision 3).
+    pub fn new(method: LoginMethod, phase: LoginPhase) -> Self {
+        Self {
+            method,
+            phase,
+            expires_at_ms: None,
+            email: None,
+            retry_after_ms: None,
+            message: None,
+            error: None,
+            attempts_remaining: None,
+            code_length: None,
+        }
+    }
 }
 
 /// Self-test kinds.
@@ -996,10 +1062,6 @@ pub enum IpcErrorCode {
     Io,
     /// Anything else.
     Internal,
-    /// The server asks to wait before trying again (revision 2).
-    RateLimited,
-    /// The sign-in code is wrong or expired (revision 2).
-    InvalidCode,
 }
 
 /// Error payload of a rejected `invoke` (never contains tokens or personal data).

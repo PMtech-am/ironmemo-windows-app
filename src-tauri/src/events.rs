@@ -134,12 +134,9 @@ mod tests {
         assert_eq!(account.email.as_deref(), Some("jane@example.com"));
         assert!(main_window_only(&AppEvent::Account(account)), "the e-mail address never reaches the indicator");
         let login = LoginState {
-            method: LoginMethod::EmailCode,
-            phase: LoginPhase::CodeSent,
             expires_at_ms: Some(1),
             email: Some("jane@example.com".into()),
-            retry_after_ms: None,
-            message: None,
+            ..LoginState::new(LoginMethod::EmailCode, LoginPhase::CodeSent)
         };
         assert!(main_window_only(&AppEvent::Login(login)), "nor does the sign-in progress, which carries it too");
         let levels = Levels { me_rms_db: -20.0, me_peak_db: -10.0, them_rms_db: -30.0, them_peak_db: -12.0 };

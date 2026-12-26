@@ -409,7 +409,7 @@ pub fn start_login(app: &AppHandle, state: &AppState, method: LoginMethod) -> Re
         return Err(unsupported("this sign-in method is not available in this build"));
     }
     begin_login(app, state)?;
-    Ok(LoginState { method, phase: LoginPhase::WaitingForBrowser, expires_at_ms: None, email: None, retry_after_ms: None, message: None })
+    Ok(LoginState::new(method, LoginPhase::WaitingForBrowser))
 }
 
 /// Send a one-time sign-in code to an e-mail (revision 2, question 13). [`account::login_methods`] does not offer
@@ -421,8 +421,9 @@ pub fn request_login_code(email: &str) -> Result<LoginState, IpcError> {
     Err(unsupported("sign-in with an e-mail code is not available in this build"))
 }
 
-/// Check a one-time sign-in code (revision 2, question 13). This build sends no codes, so there is none to check.
-pub fn submit_login_code(code: &str) -> Result<audio_pipeline::ipc::Account, IpcError> {
+/// Check a one-time sign-in code (revision 3: the answer is the sign-in state). This build sends no codes, so there is
+/// none to check.
+pub fn submit_login_code(code: &str) -> Result<LoginState, IpcError> {
     if code.trim().is_empty() {
         return Err(invalid_argument("code is empty"));
     }

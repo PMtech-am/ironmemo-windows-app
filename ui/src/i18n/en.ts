@@ -299,8 +299,6 @@ export const en: Dict = {
     invalidArgument: 'Invalid value.',
     io: 'Input/output error.',
     internal: 'Something went wrong.',
-    rateLimited: 'Too many attempts. Wait a little and try again.',
-    invalidCode: 'The code did not match. Check it and enter it again.',
   },
   storageErrors: {
     notResponding: 'The recording is not responding: the disk or the recordings folder is busy. Try again in a moment.',

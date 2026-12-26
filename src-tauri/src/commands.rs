@@ -316,7 +316,7 @@ pub async fn request_login_code(email: String) -> Result<LoginState, IpcError> {
 }
 
 #[tauri::command]
-pub async fn submit_login_code(code: String) -> Result<Account, IpcError> {
+pub async fn submit_login_code(code: String) -> Result<LoginState, IpcError> {
     blocking(move || shell::submit_login_code(&code)).await
 }
 
