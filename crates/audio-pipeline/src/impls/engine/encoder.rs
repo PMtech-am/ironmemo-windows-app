@@ -3,14 +3,20 @@
 //! A segment row is registered in the outbox right after its file was created with the two header pages
 //! and before the first audio packet (docs/06.5 §3). A new segment starts when the current one is full, or
 //! — after at least one second — when the device rates change, so every row carries the real rates.
+//!
+//! Audio the mixer dropped while this thread did not answer (a stalled disk, question 32) arrives as a gap of that many
+//! samples and is written as silent frames, so the files keep the recording's timeline (pauses, bookmarks, the speech
+//! map). The thread reports what it does in a [`Progress`]: busy from taking a message until it is done with it, and
+//! during every page flush, so the mixer sees a write that does not return.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::disk::{Handoff, Progress};
 use super::SharedOutbox;
 use crate::impls::opus::LibopusEncoder;
 use crate::impls::segment::SegmentWriter;
@@ -29,6 +35,8 @@ pub(crate) enum EncMsg {
     /// One interleaved stereo frame of [`OPUS_FRAME_SAMPLES`]; `samples` of them are recorded audio (fewer
     /// only for the zero-padded last frame).
     Frame { pcm: Arc<Vec<f32>>, samples: u32, mic_rate: u32, remote_rate: u32 },
+    /// `samples` of recorded audio the mixer dropped (question 32): written as silence.
+    Gap { samples: u64, mic_rate: u32, remote_rate: u32 },
     /// Drain the encoder lookahead, seal the last segment and exit.
     Finish,
 }
@@ -50,15 +58,21 @@ pub(crate) struct EncoderReport {
 }
 
 pub(crate) struct EncoderHandle {
-    pub tx: SyncSender<EncMsg>,
+    /// The mixer's side of the queue (bounded waits, question 32).
+    pub queue: Handoff<EncMsg>,
     pub join: Option<JoinHandle<Result<EncoderReport>>>,
     pub failed: Arc<AtomicBool>,
+    /// What the encoder thread does (busy inside a write that does not return).
+    pub progress: Arc<Progress>,
 }
 
-pub(crate) fn spawn(setup: EncoderSetup) -> Result<EncoderHandle> {
+/// Start the encoder thread; the mixer counts its queue as stalled once it has taken nothing for `stall_after`.
+pub(crate) fn spawn(setup: EncoderSetup, stall_after: Duration) -> Result<EncoderHandle> {
     let (tx, rx) = mpsc::sync_channel::<EncMsg>(QUEUE);
     let failed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&failed);
+    let progress = Arc::new(Progress::new());
+    let work = Arc::clone(&progress);
     let join = std::thread::Builder::new().name("im-encoder".into()).spawn(move || {
         let mut st = State {
             outbox: setup.outbox,
@@ -76,26 +90,50 @@ pub(crate) fn spawn(setup: EncoderSetup) -> Result<EncoderHandle> {
         };
         loop {
             match rx.recv_timeout(IDLE_TICK) {
-                Ok(EncMsg::Frame { pcm, samples, mic_rate, remote_rate }) => {
-                    if st.error.is_none() {
-                        if let Err(e) = st.frame(&pcm, samples, mic_rate, remote_rate) {
-                            st.fail(e);
+                Ok(msg) => {
+                    work.took();
+                    match msg {
+                        EncMsg::Frame { pcm, samples, mic_rate, remote_rate } => {
+                            if st.error.is_none() {
+                                if let Err(e) = st.frame(&pcm, samples, mic_rate, remote_rate) {
+                                    st.fail(e);
+                                }
+                            }
                         }
+                        EncMsg::Gap { samples, mic_rate, remote_rate } => {
+                            if st.error.is_none() {
+                                if let Err(e) = st.gap(samples, mic_rate, remote_rate, &work) {
+                                    st.fail(e);
+                                }
+                            }
+                        }
+                        // Busy from here on: the last writes follow.
+                        EncMsg::Finish => break,
                     }
+                    work.idle();
                 }
-                Ok(EncMsg::Finish) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    work.begin();
+                    break;
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(w) = st.writer.as_mut() {
-                        if let Err(e) = w.flush_if_due(Instant::now()) {
+                        work.begin();
+                        let flushed = w.flush_if_due(Instant::now());
+                        work.idle();
+                        if let Err(e) = flushed {
                             st.fail(e);
                         }
                     }
                 }
             }
         }
-        st.finish()
+        let report = st.finish();
+        work.idle();
+        report
     })?;
-    Ok(EncoderHandle { tx, join: Some(join), failed })
+    let queue = Handoff::new("encoder", tx, Arc::clone(&progress), stall_after);
+    Ok(EncoderHandle { queue, join: Some(join), failed, progress })
 }
 
 struct State {
@@ -139,6 +177,21 @@ impl State {
             w.write_packet(&self.packet, samples)?;
         }
         self.report.samples += u64::from(samples);
+        Ok(())
+    }
+
+    /// `samples` of recorded audio the mixer dropped: silent frames of [`OPUS_FRAME_SAMPLES`] (the last one shorter only
+    /// when the gap ends with the zero-padded last frame of the recording). Each frame is a step of `progress`, so a
+    /// long gap written after an outage never looks like a write that does not return.
+    fn gap(&mut self, samples: u64, mic_rate: u32, remote_rate: u32, progress: &Progress) -> Result<()> {
+        let silence = vec![0.0f32; OPUS_FRAME_SAMPLES * usize::from(OUTPUT_CHANNELS)];
+        let mut left = samples;
+        while left > 0 {
+            let n = left.min(OPUS_FRAME_SAMPLES as u64);
+            self.frame(&silence, n as u32, mic_rate, remote_rate)?;
+            left -= n;
+            progress.refresh();
+        }
         Ok(())
     }
 

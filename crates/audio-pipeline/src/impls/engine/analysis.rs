@@ -9,6 +9,15 @@
 //!   word the detector scores low (a whisper, voiceless sounds) is never cut. `speech_ms` counts speech only. An
 //!   open span is stored in parts every 5 s of audio, so a crash never loses a span that was still open (LA2); a
 //!   failed write is retried at the next store and at the end (LA4).
+//! * Keep-sound minimum of the remote channel (revision 2, question 16 A): for a device-loopback source the mixer
+//!   lowers the -70 dBFS minimum by the attenuation the Windows volume leaves after the source's compensation, to
+//!   -90 dBFS at most ([`AnaMsg::RemoteMinimum`], [`remote_minimum_rms`]); the microphone channel keeps -70 dBFS.
+//! * The outbox never holds this thread (question 32): a store waits for it at most `outbox_wait` once, and while a
+//!   stalled disk keeps it busy later stores only look whether it is free (every frame), so the warnings keep working;
+//!   spans still unsaved at the end go to the closer, which stores them once the encoder is done.
+//! * A gap (audio the mixer dropped while this queue was stalled, [`AnaMsg::Gap`]) counts as sound to keep, so the pause
+//!   compaction never cuts audio that was not analysed, and as no speech; the detectors, the watchdogs and the echo
+//!   check start over after it.
 //! * `silenceFromSource`: R below RMS 1e-4 for `silence_watchdog_secs` while the microphone VAD saw speech
 //!   within that window; cleared when R has sound again.
 //! * `microphoneSilent`: L below RMS 1e-6 for 120 s while the microphone is recorded and not muted.
@@ -21,12 +30,14 @@
 //!   checks in a row. Checks pause while the microphone is muted or not recorded.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use super::{Reporter, SharedOutbox};
-use crate::impls::util::{lock, samples_to_ms};
+use super::disk::{Handoff, Progress};
+use super::{lock_within, Reporter, SharedOutbox};
+use crate::impls::util::samples_to_ms;
 use crate::impls::vad::{EarshotVad, VAD_FRAME, VAD_RATE};
 use crate::{Result, SpeechSpan, Vad, VadFrame, WarningCode, PIPELINE_SAMPLE_RATE};
 
@@ -40,8 +51,11 @@ const HANGOVER: u64 = RATE / 2;
 /// One VAD frame on the recorded timeline (earshot: 256 samples at 16 kHz = 768 at 48 kHz); the sound gate uses the
 /// same frames, so the two decisions pair up by start sample.
 const GATE_FRAME: usize = VAD_FRAME * (PIPELINE_SAMPLE_RATE / VAD_RATE) as usize;
-/// Sound to keep (D83): a frame is audible on a channel above this RMS (-70 dBFS) ...
+/// Sound to keep (D83): a frame is audible on a channel above this RMS (-70 dBFS; the remote channel of a
+/// device-loopback source down to [`ACTIVITY_FLOOR_RMS`], question 16 A) ...
 const ACTIVITY_MIN_RMS: f64 = 3.16e-4;
+/// The lowest the remote channel's minimum goes (-90 dBFS).
+const ACTIVITY_FLOOR_RMS: f64 = 3.16e-5;
 /// ... and at least this factor (6 dB) above the channel's noise floor ...
 const ACTIVITY_MARGIN: f64 = 2.0;
 /// ... the quietest frame of the last 1.5 s (94 frames of 16 ms): a word shorter than that keeps the pause before it
@@ -107,6 +121,14 @@ pub(crate) enum AnaMsg {
         samples: u32,
         mic_live: bool,
     },
+    /// `samples` of recorded audio the mixer dropped while this queue was stalled (question 32).
+    Gap {
+        samples: u64,
+    },
+    /// The keep-sound minimum (RMS) of the remote channel from the next frame on (question 16 A).
+    RemoteMinimum {
+        rms: f64,
+    },
     Finish,
 }
 
@@ -116,6 +138,10 @@ pub(crate) struct AnalysisSetup {
     pub recording_id: String,
     pub store_spans: bool,
     pub silence_watchdog_secs: u32,
+    /// How long a store waits for the outbox before it counts as busy (question 32).
+    pub outbox_wait: Duration,
+    /// Busy while queued spans wait for the outbox (the mixer's disk watch reads it).
+    pub outbox_progress: Arc<Progress>,
 }
 
 /// Result of a finished analysis.
@@ -125,28 +151,45 @@ pub(crate) struct AnalysisReport {
     pub empty: bool,
     /// Speech (ms): the speech detector's spans. The stored spans (sound to keep, D83) can be longer.
     pub speech_ms: u64,
+    /// Keep spans the outbox did not take (busy, or an error): the closer stores them.
+    pub unsaved: Vec<SpeechSpan>,
 }
 
 pub(crate) struct AnalysisHandle {
-    pub tx: SyncSender<AnaMsg>,
+    /// The mixer's side of the queue (bounded waits, question 32).
+    pub queue: Handoff<AnaMsg>,
     pub join: Option<JoinHandle<AnalysisReport>>,
 }
 
-pub(crate) fn spawn(setup: AnalysisSetup) -> Result<AnalysisHandle> {
+/// Start the analysis thread; the mixer counts its queue as stalled once it has taken nothing for `stall_after`.
+pub(crate) fn spawn(setup: AnalysisSetup, stall_after: Duration) -> Result<AnalysisHandle> {
     let (tx, rx) = mpsc::sync_channel::<AnaMsg>(QUEUE);
     let mic_vad = EarshotVad::new(PIPELINE_SAMPLE_RATE)?;
     let rem_vad = EarshotVad::new(PIPELINE_SAMPLE_RATE)?;
+    let progress = Arc::new(Progress::new());
+    let taken = Arc::clone(&progress);
     let join = std::thread::Builder::new().name("im-analysis".into()).spawn(move || {
         let mut a = Analysis::new(setup, mic_vad, rem_vad);
         while let Ok(msg) = rx.recv() {
+            taken.took();
             match msg {
                 AnaMsg::Frame { pcm, samples, mic_live } => a.frame(&pcm, samples as usize, mic_live),
+                AnaMsg::Gap { samples } => a.gap(samples),
+                AnaMsg::RemoteMinimum { rms } => a.gate.min_r = rms.clamp(ACTIVITY_FLOOR_RMS, ACTIVITY_MIN_RMS),
                 AnaMsg::Finish => break,
             }
+            taken.idle();
         }
         a.finish()
     })?;
-    Ok(AnalysisHandle { tx, join: Some(join) })
+    Ok(AnalysisHandle { queue: Handoff::new("analysis", tx, progress, stall_after), join: Some(join) })
+}
+
+/// Keep-sound minimum (RMS) of the remote channel lowered by `lowering_db` (question 16 A): -70 dBFS for 0, never
+/// below -90 dBFS.
+pub(crate) fn remote_minimum_rms(lowering_db: f32) -> f64 {
+    let lowering = if lowering_db.is_finite() { f64::from(lowering_db).max(0.0) } else { 0.0 };
+    (ACTIVITY_MIN_RMS * 10f64.powf(-lowering / 20.0)).clamp(ACTIVITY_FLOOR_RMS, ACTIVITY_MIN_RMS)
 }
 
 struct Analysis {
@@ -176,6 +219,12 @@ struct Analysis {
     next_store: u64,
     /// Keep spans whose write failed, retried at every store and at the end (LA4).
     unsaved: Vec<SpeechSpan>,
+    /// The outbox did not answer the last store (a stalled disk holds it): every frame looks again, without waiting.
+    outbox_busy: bool,
+    /// Recorded position where the detectors were last reset (after a gap): their frame positions start there.
+    vad_origin: u64,
+    /// Samples of gaps (audio this thread never got), left out of the empty-recording check.
+    skipped: u64,
     speech_ms: u64,
     last_mic_speech: Option<u64>,
     win_n: usize,
@@ -211,6 +260,9 @@ impl Analysis {
             stored_until: 0,
             next_store: STORE_EVERY,
             unsaved: Vec::new(),
+            outbox_busy: false,
+            vad_origin: 0,
+            skipped: 0,
             speech_ms: 0,
             last_mic_speech: None,
             win_n: 0,
@@ -243,10 +295,11 @@ impl Analysis {
         }
         // Both detectors see the same number of samples, so their frames pair up one to one.
         for (m, r) in self.mic_frames.iter().zip(self.rem_frames.iter()) {
+            let start = self.vad_origin + m.start_sample;
             if m.speech {
-                self.last_mic_speech = Some(m.start_sample + u64::from(m.len));
+                self.last_mic_speech = Some(start + u64::from(m.len));
             }
-            self.pending_vad.push_back((m.start_sample, u64::from(m.len), m.speech || r.speech));
+            self.pending_vad.push_back((start, u64::from(m.len), m.speech || r.speech));
         }
         for i in 0..samples {
             let l = f64::from(self.left[i]);
@@ -269,6 +322,42 @@ impl Analysis {
             }
         }
         self.merge_frames(MERGE_SLACK);
+        if self.pos >= self.next_store {
+            self.next_store = self.pos + STORE_EVERY;
+            self.store_open_span();
+        } else if self.outbox_busy {
+            self.flush_spans();
+        }
+    }
+
+    /// `samples` of recorded audio this thread never got (the mixer dropped them while this queue was stalled, question
+    /// 32). The stretch is kept as sound (the pause compaction never cuts audio that was not analysed) and counts as no
+    /// speech; the detectors start over after it (their frames are placed from here on), and so do the silence
+    /// watchdogs and the echo check, which cannot know what the stretch held. The gate keeps its noise floors.
+    fn gap(&mut self, samples: u64) {
+        if samples == 0 {
+            return;
+        }
+        // Everything before the gap is decided first; the detectors' unfinished frame is dropped (as at the end).
+        if let Some(frame) = self.gate.flush() {
+            self.pending_gate.push_back(frame);
+        }
+        self.merge_frames(0);
+        let start = self.pos;
+        self.span_frame(start, samples, false, true);
+        self.pos += samples;
+        self.skipped += samples;
+        self.gate.skip_to(self.pos);
+        self.mic_vad.reset();
+        self.rem_vad.reset();
+        self.vad_origin = self.pos;
+        self.win_n = 0;
+        self.win_l = 0.0;
+        self.win_r = 0.0;
+        self.win_live = true;
+        self.remote_silent_since = None;
+        self.mic_silent_since = None;
+        self.echo = EchoDetector::new();
         if self.pos >= self.next_store {
             self.next_store = self.pos + STORE_EVERY;
             self.store_open_span();
@@ -357,15 +446,33 @@ impl Analysis {
         self.flush_spans();
     }
 
-    /// Write the queued keep spans in one transaction; after a failure they stay queued for the next try (LA4).
+    /// Write the queued keep spans in one transaction; after a failure they stay queued for the next try (LA4). The
+    /// outbox is waited for at most `outbox_wait`, once: while it stays busy (a stalled disk holds it, question 32) a
+    /// try only looks whether it is free, so this thread never waits for the disk, and the outbox counts as not
+    /// answering from the first try that found it busy until a store returns.
     fn flush_spans(&mut self) -> bool {
         if !self.setup.store_spans {
             self.unsaved.clear();
         }
         if self.unsaved.is_empty() {
+            self.outbox_busy = false;
+            self.setup.outbox_progress.idle();
             return true;
         }
-        match lock(&self.setup.outbox).add_speech_spans(&self.setup.recording_id, &self.unsaved) {
+        let wait = if self.outbox_busy { Duration::ZERO } else { self.setup.outbox_wait };
+        self.setup.outbox_progress.begin();
+        let Some(mut outbox) = lock_within(&self.setup.outbox, wait) else {
+            if !self.outbox_busy {
+                tracing::warn!(queued = self.unsaved.len(), "the outbox does not answer; the speech spans are stored once it does");
+                self.outbox_busy = true;
+            }
+            return false;
+        };
+        let stored = outbox.add_speech_spans(&self.setup.recording_id, &self.unsaved);
+        drop(outbox);
+        self.outbox_busy = false;
+        self.setup.outbox_progress.idle();
+        match stored {
             Ok(()) => {
                 self.unsaved.clear();
                 true
@@ -456,11 +563,13 @@ impl Analysis {
             self.queue_span(s, e);
         }
         if !self.flush_spans() {
-            tracing::error!(lost = self.unsaved.len(), "speech spans not stored: the pause compaction may cut sound of this recording");
+            tracing::warn!(queued = self.unsaved.len(), "speech spans not stored yet; the closer stores them once the encoder is done");
         }
-        let n = self.pos.max(1) as f64;
+        // The outbox is the closer's from here on.
+        self.setup.outbox_progress.idle();
+        let n = self.pos.saturating_sub(self.skipped).max(1) as f64;
         let empty = (self.total_l / n).sqrt() < EMPTY_RMS && (self.total_r / n).sqrt() < EMPTY_RMS;
-        AnalysisReport { empty, speech_ms: self.speech_ms }
+        AnalysisReport { empty, speech_ms: self.speech_ms, unsaved: std::mem::take(&mut self.unsaved) }
     }
 }
 
@@ -536,9 +645,10 @@ impl MinWindow {
 }
 
 /// Sound to keep (D83): cuts the recorded timeline into `GATE_FRAME` frames and calls a frame audible when either
-/// channel's RMS is above `ACTIVITY_MIN_RMS` and at least `ACTIVITY_MARGIN` times that channel's noise floor (the
-/// quietest of its last `ACTIVITY_FLOOR_FRAMES` frames, this one included). A steady noise stays below its own floor
-/// plus 6 dB; a word on top of it, or any sound after digital silence, does not.
+/// channel's RMS is above its minimum (`ACTIVITY_MIN_RMS`; the remote channel's `min_r` can be lower, question 16 A)
+/// and at least `ACTIVITY_MARGIN` times that channel's noise floor (the quietest of its last `ACTIVITY_FLOOR_FRAMES`
+/// frames, this one included). A steady noise stays below its own floor plus 6 dB; a word on top of it, or any sound
+/// after digital silence, does not.
 #[derive(Debug)]
 struct ActivityGate {
     start: u64,
@@ -547,6 +657,8 @@ struct ActivityGate {
     sum_r: f64,
     floor_l: MinWindow,
     floor_r: MinWindow,
+    /// Minimum RMS of the remote channel ([`remote_minimum_rms`]).
+    min_r: f64,
 }
 
 impl ActivityGate {
@@ -558,7 +670,16 @@ impl ActivityGate {
             sum_r: 0.0,
             floor_l: MinWindow::new(ACTIVITY_FLOOR_FRAMES),
             floor_r: MinWindow::new(ACTIVITY_FLOOR_FRAMES),
+            min_r: ACTIVITY_MIN_RMS,
         }
+    }
+
+    /// Go on at recorded position `pos` after a gap (the unfinished frame was flushed); the noise floors stay.
+    fn skip_to(&mut self, pos: u64) {
+        self.start = pos;
+        self.n = 0;
+        self.sum_l = 0.0;
+        self.sum_r = 0.0;
     }
 
     /// One recorded stereo frame; returns (start, length, audible) when it completes a gate frame.
@@ -576,8 +697,8 @@ impl ActivityGate {
 
     fn close(&mut self) -> (u64, u64, bool) {
         let n = self.n as f64;
-        let left = audible(&mut self.floor_l, (self.sum_l / n).sqrt());
-        let right = audible(&mut self.floor_r, (self.sum_r / n).sqrt());
+        let left = audible(&mut self.floor_l, (self.sum_l / n).sqrt(), ACTIVITY_MIN_RMS);
+        let right = audible(&mut self.floor_r, (self.sum_r / n).sqrt(), self.min_r);
         let frame = (self.start, self.n as u64, left || right);
         self.start += self.n as u64;
         self.n = 0;
@@ -587,11 +708,11 @@ impl ActivityGate {
     }
 }
 
-/// One channel's frame RMS against its noise floor (which this frame updates).
-fn audible(floor: &mut MinWindow, rms: f64) -> bool {
+/// One channel's frame RMS against its noise floor (which this frame updates) and its minimum.
+fn audible(floor: &mut MinWindow, rms: f64, minimum: f64) -> bool {
     let rms = if rms.is_finite() { rms } else { 0.0 };
     let quietest = floor.push(rms);
-    rms > ACTIVITY_MIN_RMS && rms >= ACTIVITY_MARGIN * quietest
+    rms > minimum && rms >= ACTIVITY_MARGIN * quietest
 }
 
 /// Outcome of one speaker-echo check.
@@ -792,6 +913,7 @@ fn mean_sd(x: &[f64]) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impls::util::lock;
 
     /// splitmix64 noise in [-1, 1] at sample `i`.
     fn noise(seed: u64, i: u64) -> f64 {
@@ -887,6 +1009,50 @@ mod tests {
         assert_eq!(mins, vec![5.0, 3.0, 3.0, 3.0, 4.0, 1.0], "minimum of the last three values");
     }
 
+    #[test]
+    fn device_loopback_gate_minimum_follows_the_remaining_attenuation() {
+        use super::super::conditions::keep_sound_lowering_db;
+        use crate::SourceConditions;
+        // Question 16 A: "Весь звук ПК" recorded while the Windows volume attenuates what the loopback captures.
+        let output = |volume_db: f32, compensation_gain_db: f32, tap_after_volume: Option<bool>| SourceConditions {
+            output_muted: Some(false),
+            output_volume_db: Some(volume_db),
+            compensation_gain_db,
+            tap_after_volume,
+        };
+        let minimum = |device_loopback: bool, c: SourceConditions| remote_minimum_rms(keep_sound_lowering_db(device_loopback, Some(&c)));
+        let dbfs = |rms: f64| 20.0 * rms.log10();
+        let near = |rms: f64, want: f64| (dbfs(rms) - want).abs() < 0.01;
+        assert!(near(minimum(true, output(-10.0, 0.0, None)), -80.0), "-10 dB left: -80 dBFS");
+        assert!(near(minimum(true, output(-20.0, 0.0, None)), -90.0), "-20 dB left: -90 dBFS");
+        assert!(near(minimum(true, output(-45.0, 30.0, None)), -85.0), "-15 dB left beyond the +30 dB cap: -85 dBFS");
+        assert!(near(minimum(true, output(-60.0, 0.0, None)), -90.0), "never below -90 dBFS");
+        assert!(near(minimum(true, output(-20.0, 20.0, None)), -70.0), "restored by the compensation: -70 dBFS");
+        assert!(near(minimum(true, output(-20.0, 0.0, Some(false))), -70.0), "a tap before the volume: -70 dBFS");
+        assert!(near(minimum(false, output(-20.0, 0.0, None)), -70.0), "an application capture: -70 dBFS");
+        assert!(near(remote_minimum_rms(f32::NAN), -70.0) && near(remote_minimum_rms(-5.0), -70.0), "never above -70 dBFS");
+        // The gate: a quiet word (-82 dBFS for 0.3 s at 1 s, after digital silence) on one channel.
+        let word = |i: usize| if (RATE as usize..RATE as usize * 13 / 10).contains(&i) { noise_db(51, -82.0, i) } else { 0.0 };
+        let hiss = |i: usize| noise_db(52, -85.0, i);
+        let frames = |min_r: f64, microphone: bool, signal: &dyn Fn(usize) -> f64| -> Vec<bool> {
+            let mut gate = ActivityGate::new();
+            gate.min_r = min_r;
+            (0..2 * RATE as usize)
+                .filter_map(|i| if microphone { gate.sample(signal(i), 0.0) } else { gate.sample(0.0, signal(i)) })
+                .map(|(_, _, audible)| audible)
+                .collect()
+        };
+        let lowered = minimum(true, output(-20.0, 0.0, None));
+        let kept = frames(lowered, false, &word);
+        assert!(kept[at(1.0) + 1..at(1.3)].iter().all(|&a| a), "kept on the remote channel of the attenuated output");
+        assert!(kept[..at(1.0)].iter().chain(&kept[at(1.3) + 1..]).all(|a| !a), "digital silence is not sound");
+        assert!(frames(ACTIVITY_MIN_RMS, false, &word).iter().all(|a| !a), "cut at the -70 dBFS minimum");
+        assert!(frames(minimum(true, output(-20.0, 20.0, None)), false, &word).iter().all(|a| !a), "compensated: cut");
+        assert!(frames(lowered, true, &word).iter().all(|a| !a), "the microphone channel keeps -70 dBFS");
+        // The 6 dB rule stays: steady noise above the lowered minimum is not sound to keep.
+        assert!(frames(lowered, false, &hiss).iter().all(|a| !a), "steady -85 dBFS noise stays below its floor plus 6 dB");
+    }
+
     struct NoEvents;
 
     impl crate::EventSink for NoEvents {
@@ -904,6 +1070,8 @@ mod tests {
             recording_id: "rec".into(),
             store_spans: true,
             silence_watchdog_secs: 30,
+            outbox_wait: Duration::from_millis(50),
+            outbox_progress: Arc::new(Progress::new()),
         };
         let vad = || EarshotVad::new(PIPELINE_SAMPLE_RATE).expect("vad");
         (dir, outbox, Analysis::new(setup, vad(), vad()))
@@ -972,6 +1140,54 @@ mod tests {
         assert!((650..=750).contains(&spans[0].start_ms) && (1_750..=1_850).contains(&spans[0].end_ms), "{spans:?}");
         a.finish();
         assert_eq!(stored(&outbox), spans, "nothing else to store");
+    }
+
+    #[test]
+    fn a_busy_outbox_never_holds_the_analysis_and_takes_the_spans_once_free() {
+        // Question 32: a stalled disk holds the outbox (the encoder inside a commit). The analysis waits for it once (1.5 s
+        // here), then only looks at every frame; the outbox counts as not answering meanwhile, and the span lands at the
+        // first frame after it is free. The sound: a 0.3 s burst of noise at -30 dBFS at 1 s in digital silence.
+        let (dir, outbox, mut a) = analysis_rig();
+        a.setup.outbox_wait = Duration::from_millis(1_500);
+        create_recording(&outbox, &dir);
+        let burst = |i: usize| if (RATE as usize..RATE as usize * 13 / 10).contains(&i) { noise_db(61, -30.0, i) } else { 0.0 };
+        let held = lock(&outbox);
+        let started = std::time::Instant::now();
+        feed(&mut a, 6.0, burst);
+        let took = started.elapsed();
+        assert_eq!(a.unsaved.len(), 1, "the span waits for the outbox");
+        assert!(a.outbox_busy && a.setup.outbox_progress.is_busy(), "the outbox counts as not answering");
+        assert!(took >= Duration::from_millis(1_400) && took < Duration::from_secs(6), "one wait of 1.5 s, then only looks: {took:?}");
+        drop(held);
+        feed(&mut a, 0.04, |_| 0.0);
+        assert!(a.unsaved.is_empty() && !a.outbox_busy && !a.setup.outbox_progress.is_busy(), "stored at the next frame");
+        let spans = stored(&outbox);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!((650..=750).contains(&spans[0].start_ms) && (1_750..=1_850).contains(&spans[0].end_ms), "{spans:?}");
+    }
+
+    #[test]
+    fn a_gap_is_kept_as_sound_and_the_detectors_start_over_after_it() {
+        // Question 32: 2 s of digital silence, 10 s the analysis never got (the mixer dropped them), 3 s of silence. The gap
+        // is sound to keep (the compaction must not cut audio nobody analysed) and no speech; the empty check leaves it
+        // out; after it the detectors' frames line up with the gate's again.
+        let (dir, outbox, mut a) = analysis_rig();
+        create_recording(&outbox, &dir);
+        feed(&mut a, 2.0, |_| 0.0);
+        a.gap(10 * RATE);
+        assert_eq!(a.pos, 12 * RATE);
+        feed(&mut a, 3.0, |_| 0.0);
+        assert!(a.pending_vad.len() <= 1 && a.pending_gate.len() <= 1, "paired up: {} / {}", a.pending_vad.len(), a.pending_gate.len());
+        assert!(a.fed + GATE_FRAME as u64 >= 15 * RATE, "decided up to the end: {}", a.fed);
+        let report = a.finish();
+        // The open span is stored in contiguous parts (every 5 s of the timeline, the gap included).
+        let spans = stored(&outbox);
+        assert!(!spans.is_empty() && spans.windows(2).all(|w| w[0].end_ms == w[1].start_ms), "one stretch: {spans:?}");
+        let (start, end) = (spans[0].start_ms, spans[spans.len() - 1].end_ms);
+        assert!((1_650..=1_750).contains(&start) && (12_450..=12_550).contains(&end), "{spans:?}");
+        assert_eq!(report.speech_ms, 0);
+        assert!(report.empty, "what was analysed is silent");
+        assert!(report.unsaved.is_empty());
     }
 
     /// Feed `seconds` of frames and return every change of the warning state with its time in seconds.

@@ -15,14 +15,30 @@
 //! watchdogs and the duration cap are exact and unpaced synthetic tests run faster than real time. API calls
 //! carry the platform clock ([`AudioPlatform::now_ns`]); the mixer applies them at that capture position.
 //!
-//! No API call waits without a bound for the recording threads (D118): a disk that stops answering holds the
-//! encoder inside a SQLite commit under the outbox lock, then the mixer behind the full encoder queue, and the shell
-//! holds its recorder lock during every call. Commands wait at most [`COMMAND_WAIT`] for room in the mixer queue and
-//! for the outbox, a stop reaches the mixer through a flag even behind a full queue and waits at most [`STOP_WAIT`]
-//! (the engine keeps the session until the mixer has finished), and dropping the engine waits at most
-//! [`DROP_WAIT`].
+//! No API call waits without a bound for the recording threads (D118), and no recording thread waits without a bound
+//! for the disk (question 32). A disk that stops answering holds the encoder inside a write (a segment page, a SQLite
+//! commit under the outbox lock), and the shell holds its recorder lock during every call.
+//! * The mixer hands audio to the encoder and the analysis through bounded queues ([`disk::Handoff`]): it waits while
+//!   they take audio, and once one has taken nothing for [`Timing::disk_stall_after`] with its queue full, the audio it
+//!   cannot take is dropped and counted, so capture never waits for the disk. The dropped stretch reaches the encoder
+//!   as a gap it writes as silence once the disk answers (the recording keeps its length and every position), and the
+//!   analysis keeps a stretch it never saw as sound, so the pause compaction cannot cut it.
+//! * `diskNotResponding` is shown while a writer (the encoder, the outbox, the free-space query) has not answered for
+//!   [`Timing::disk_stall_after`], and cleared once they have answered again for [`Timing::disk_clear_after`].
+//! * Commands wait at most [`COMMAND_WAIT`] for room in the mixer queue and for the outbox; a stop reaches the mixer
+//!   through a flag even behind a full queue.
+//! * At the end the mixer releases the capture devices and keep-awake at once and leaves the last writes and the final
+//!   state to a closer thread ([`close`]), watching it at most [`Timing::finish_wait`]. `stop()` waits at most
+//!   [`Timing::stop_wait`]; the engine keeps the session ("stopping", a start or a repair refused) until the closer has
+//!   closed the recording once the disk answers: completed, or repaired when the encoder failed. A repair of any engine
+//!   in the process skips a recording whose writer threads still run ([`WritingGuard`]): never two writers. Dropping
+//!   the engine waits at most [`Timing::drop_wait`].
 
 mod analysis;
+mod clipping;
+mod close;
+mod conditions;
+mod disk;
 mod encoder;
 pub mod fold;
 mod mixer;
@@ -42,8 +58,8 @@ use crate::impls::util::{civil_utc, lock, position_of, samples_to_ms, unix_ms};
 use crate::ipc::Phase;
 use crate::{
     AppEvent, AudioBlock, AudioPlatform, Bookmark, EngineConfig, EventSink, NewRecording, Outbox, PipelineError, Recorder, RecorderStatus,
-    RecordingInfo, RecordingPatch, RecordingState, Result, SourceHealth, SourceKind, SourceSpec, StartRequest, Warning, WarningCode,
-    LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES, OUTPUT_CHANNELS, SEGMENT_SECONDS_DEFAULT, SEGMENT_SECONDS_MAX,
+    RecordingInfo, RecordingPatch, RecordingState, Result, SourceConditions, SourceHealth, SourceKind, SourceSpec, StartRequest, Warning,
+    WarningCode, LOW_DISK_STOP_BYTES, LOW_DISK_WARN_BYTES, OUTPUT_CHANNELS, SEGMENT_SECONDS_DEFAULT, SEGMENT_SECONDS_MAX,
 };
 
 /// Outbox shared by the engine threads (the engine owns one connection, docs/06.5 §3).
@@ -66,12 +82,51 @@ const WAIT_STEP: Duration = Duration::from_millis(2);
 /// How long `stop()` waits for the mixer to close the recording (D118). A normal stop takes at most about 6 s of
 /// bounded waits (2 s for the sources to reach the stop position, 3.5 s for the capture threads to end) plus the last
 /// disk writes, and an external drive that went to sleep needs several seconds to spin up again. After this the call
-/// returns an error and the engine keeps the session: a later call reaps the outcome once the mixer has finished, and
-/// the status shows "stopping" until then.
+/// returns an error and the engine keeps the session: a later call reaps the outcome once the closer has closed the
+/// recording, and the status shows "stopping" until then.
 const STOP_WAIT: Duration = Duration::from_secs(20);
 /// How long dropping the engine (app exit) waits for a recording to close (D118). After that the mixer thread is left
 /// to the ending process, and the start-up repair closes the recording at the next launch.
 const DROP_WAIT: Duration = Duration::from_secs(10);
+/// How long the mixer watches the closer of a recording before it leaves it to finish alone (question 32): as long as
+/// a stop waits, so `diskNotResponding` is raised for a disk that stops answering during the last writes too.
+const FINISH_WAIT: Duration = STOP_WAIT;
+/// A writer that has not answered for this long counts as not responding (question 32): `diskNotResponding` is raised,
+/// and audio its full queue cannot take is dropped. A queue holds 10 s of audio, so in a real-time recording audio is
+/// lost only after the disk has not answered for 10 s plus this. The mixer waits this long at most once per outage,
+/// which its own queue (about 5 s of capture) absorbs, and an external drive that has to spin up answers within it.
+const DISK_STALL_AFTER: Duration = Duration::from_secs(3);
+/// `diskNotResponding` is cleared once every writer has answered again for this long.
+const DISK_CLEAR_AFTER: Duration = Duration::from_secs(5);
+
+/// Deadlines of the engine (D118, question 32). The defaults are the app's; tests shorten them with
+/// [`Engine::set_timing`] to simulate a stalled disk in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// How long `stop()` waits for the recording to close before it answers that it closes once the disk answers.
+    pub stop_wait: Duration,
+    /// How long dropping the engine waits for a recording to close.
+    pub drop_wait: Duration,
+    /// How long the mixer watches the last writes of a stopped recording before it leaves them to the closer alone.
+    pub finish_wait: Duration,
+    /// A writer (the encoder, the outbox, the free-space query) that has not answered for this long counts as not
+    /// responding: `diskNotResponding` is raised, and audio its full queue cannot take is dropped.
+    pub disk_stall_after: Duration,
+    /// `diskNotResponding` is cleared once every writer has answered again for this long.
+    pub disk_clear_after: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            stop_wait: STOP_WAIT,
+            drop_wait: DROP_WAIT,
+            finish_wait: FINISH_WAIT,
+            disk_stall_after: DISK_STALL_AFTER,
+            disk_clear_after: DISK_CLEAR_AFTER,
+        }
+    }
+}
 /// How long the end of a session waits for the capture thread of a source switch the mixer never received, like the
 /// mixer's own wait for its capture threads (D30).
 const ORPHAN_WAIT: Duration = Duration::from_secs(3);
@@ -117,6 +172,9 @@ pub(crate) enum MixerMsg {
     BluetoothMic { gen: u32, at_ns: u64, active: bool },
     /// The source thread stopped on request.
     Ended { role: Role, gen: u32 },
+    /// Output conditions of the remote source of generation `gen`, polled with its health (revision 2, questions 15
+    /// and 16); `at_ns` is the source position like [`MixerMsg::Health`].
+    Conditions { gen: u32, conditions: SourceConditions, at_ns: u64 },
     /// An API command stamped with the platform clock.
     Command { at_ns: u64, cmd: Command },
 }
@@ -127,7 +185,29 @@ pub(crate) enum Command {
     Resume,
     Mute(bool),
     Stop,
-    SwitchRemote { gen: u32, label: String, rate: u32, handle: source::SourceHandle },
+    SwitchRemote { gen: u32, label: String, kind: SourceKind, rate: u32, handle: source::SourceHandle },
+}
+
+/// A change of a warning that one of the engine's watchers decided (output conditions, microphone clipping, the disk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Raise(WarningCode),
+    Clear(WarningCode),
+}
+
+/// English text of a warning raised by a watcher; the window shows its own ru/en text by the code.
+fn watcher_text(code: WarningCode) -> &'static str {
+    match code {
+        WarningCode::OutputMuted => "The output recorded as all PC audio is muted in Windows; the other side is recorded as silence.",
+        WarningCode::LowOutputVolume => {
+            "The Windows volume of the recorded output is low and the other side is recorded much quieter; turn the volume up."
+        }
+        WarningCode::MicrophoneClipping => "The microphone overloads (clipping); lower the microphone level in the Windows sound settings.",
+        WarningCode::DiskNotResponding => {
+            "The recordings drive is not answering; audio that cannot be written meanwhile is lost (the recording keeps its length)."
+        }
+        _ => "A recording warning changed.",
+    }
 }
 
 /// Why a recording ended.
@@ -157,6 +237,9 @@ pub(crate) struct SessionShared {
     pub stop_requested: AtomicBool,
     /// Platform clock of the stop request (the stamp a [`Command::Stop`] carries).
     pub stop_at_ns: AtomicU64,
+    /// The closer thread of the recording ([`close`]), stored by the mixer right after it started it: it publishes the
+    /// outcome, also after the mixer thread has ended (question 32). A leaf lock.
+    pub closer: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SessionShared {
@@ -169,8 +252,45 @@ impl SessionShared {
             gaps: Mutex::new(Vec::new()),
             stop_requested: AtomicBool::new(false),
             stop_at_ns: AtomicU64::new(0),
+            closer: Mutex::new(None),
         }
     }
+
+    /// The closer has ended (or none was started).
+    fn closer_done(&self) -> bool {
+        lock(&self.closer).as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+/// Recordings whose writer threads (encoder, analysis, closer) still run in this process: a repair, whichever engine
+/// asks, never touches them (never two writers, question 32). A leaf lock.
+static WRITING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Registers a recording in [`WRITING`] for as long as it lives: from the start of the recording until its closer has
+/// written the final state.
+pub(crate) struct WritingGuard {
+    id: String,
+}
+
+impl WritingGuard {
+    pub(crate) fn new(id: &str) -> Self {
+        lock(&WRITING).push(id.to_string());
+        Self { id: id.to_string() }
+    }
+}
+
+impl Drop for WritingGuard {
+    fn drop(&mut self) {
+        let mut writing = lock(&WRITING);
+        if let Some(i) = writing.iter().position(|w| *w == self.id) {
+            writing.swap_remove(i);
+        }
+    }
+}
+
+/// The writer threads of recording `id` still run in this process.
+pub(crate) fn is_writing(id: &str) -> bool {
+    lock(&WRITING).iter().any(|w| w == id)
 }
 
 /// Total length of the union of `ranges` below `pos` (capture positions; an open end runs to `pos`). A pause pressed
@@ -240,10 +360,15 @@ impl Reporter {
 
     /// Raise a warning once (no-op while the same code is active); returns whether it was raised.
     pub fn raise(&self, code: WarningCode, message: &str, at_ms: u64) -> bool {
+        self.raise_if(code, message, at_ms, |_| true)
+    }
+
+    /// [`Self::raise`] when `allowed` holds for the status (checked under the same lock as the change).
+    fn raise_if(&self, code: WarningCode, message: &str, at_ms: u64, allowed: impl FnOnce(&RecorderStatus) -> bool) -> bool {
         let warning = Warning { code, message: message.to_string(), at_ms, active: true };
         let snapshot = {
             let mut s = lock(&self.status);
-            if s.warnings.iter().any(|w| w.code == code) {
+            if !allowed(&s) || s.warnings.iter().any(|w| w.code == code) {
                 return false;
             }
             s.warnings.push(warning.clone());
@@ -276,6 +401,19 @@ impl Reporter {
     /// Back to idle (keeps the configured duration cap) and emit.
     pub fn reset_idle(&self) {
         self.update(|s| *s = idle_status(s.max_duration_ms));
+    }
+
+    /// Apply a watcher's change at `at_ms` (repeats change nothing). A raise once the status is back to idle is dropped:
+    /// the mixer may still watch the last writes for a moment after the closer has published the outcome.
+    pub fn apply(&self, change: Change, at_ms: u64) {
+        match change {
+            Change::Raise(code) => {
+                self.raise_if(code, watcher_text(code), at_ms, |s| s.phase != Phase::Idle);
+            }
+            Change::Clear(code) => {
+                self.clear(code, at_ms);
+            }
+        }
     }
 }
 
@@ -311,10 +449,12 @@ impl Session {
         }
     }
 
-    /// The mixer has finished: it published the outcome, or its thread ended without doing so (a panic while
-    /// finishing), which a later call must still be able to reap.
+    /// The recording is closed: the closer published the outcome, or the mixer and the closer both ended without doing
+    /// so (a panic while finishing), which a later call must still be able to reap. The mixer stores the closer before
+    /// it watches it, so a mixer that ended has stored the closer it started.
     fn finished(&self) -> bool {
-        self.shared.finished.load(Ordering::SeqCst) || self.mixer.as_ref().is_none_or(JoinHandle::is_finished)
+        self.shared.finished.load(Ordering::SeqCst)
+            || (self.mixer.as_ref().is_none_or(JoinHandle::is_finished) && self.shared.closer_done())
     }
 
     fn position(&self, now_ns: u64) -> i64 {
@@ -394,19 +534,27 @@ impl Session {
         }
     }
 
-    /// Join the mixer (call once it has finished), then the capture threads of refused switches.
+    /// Join the mixer and the closer (call once the recording is closed), then the capture threads of refused switches.
     fn join(&mut self) {
         if let Some(handle) = self.mixer.take() {
             if handle.join().is_err() {
                 tracing::error!("recording engine thread panicked while finishing");
             }
         }
+        let closer = lock(&self.shared.closer).take();
+        if let Some(handle) = closer {
+            if handle.join().is_err() {
+                tracing::error!("the thread closing the recording panicked");
+            }
+        }
         end_orphans(&mut self.orphans);
     }
 
-    /// Let go of a mixer that did not finish while the engine is dropped: the process is ending.
+    /// Let go of a mixer or closer that did not finish while the engine is dropped: the process is ending (a closer
+    /// still closes the recording if the disk answers before it ends).
     fn abandon(&mut self) {
         drop(self.mixer.take());
+        drop(lock(&self.shared.closer).take());
         for handle in &mut self.orphans {
             handle.detach();
         }
@@ -425,18 +573,23 @@ fn command_error(e: &TrySendError<MixerMsg>) -> PipelineError {
     }
 }
 
-/// Lock the outbox, waiting at most [`COMMAND_WAIT`] (D118): the encoder and the analysis hold it during SQLite commits,
-/// which a disk that stopped answering keeps from returning (LA1).
-fn lock_outbox(outbox: &SharedOutbox) -> Result<MutexGuard<'_, Box<dyn Outbox>>> {
-    let deadline = Instant::now() + COMMAND_WAIT;
+/// Lock the outbox, waiting at most `wait` (zero: one look); `None` while another thread holds it that long. The encoder
+/// and the analysis hold it during SQLite commits, which a disk that stopped answering keeps from returning (LA1).
+pub(crate) fn lock_within(outbox: &SharedOutbox, wait: Duration) -> Option<MutexGuard<'_, Box<dyn Outbox>>> {
+    let deadline = Instant::now() + wait;
     loop {
         match outbox.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(WAIT_STEP),
-            Err(TryLockError::WouldBlock) => return Err(PipelineError::Storage(NOT_RESPONDING.into())),
+            Err(TryLockError::WouldBlock) => return None,
         }
     }
+}
+
+/// Lock the outbox for an API call, waiting at most [`COMMAND_WAIT`] (D118).
+fn lock_outbox(outbox: &SharedOutbox) -> Result<MutexGuard<'_, Box<dyn Outbox>>> {
+    lock_within(outbox, COMMAND_WAIT).ok_or_else(|| PipelineError::Storage(NOT_RESPONDING.into()))
 }
 
 /// Wait at most [`ORPHAN_WAIT`] for the capture threads of refused switches (asked to stop already: they end once the
@@ -465,6 +618,7 @@ pub struct Engine {
     outbox: SharedOutbox,
     reporter: Arc<Reporter>,
     config: EngineConfig,
+    timing: Timing,
     session: Option<Session>,
 }
 
@@ -508,6 +662,7 @@ impl Engine {
             outbox: Arc::new(Mutex::new(outbox)),
             reporter: Arc::new(Reporter::new(events, max_ms)),
             config,
+            timing: Timing::default(),
             session: None,
         })
     }
@@ -515,6 +670,24 @@ impl Engine {
     /// Effective (normalized) configuration.
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Current deadlines.
+    pub fn timing(&self) -> Timing {
+        self.timing
+    }
+
+    /// Replace the deadlines (tests shorten them). `stop_wait` and `drop_wait` apply to the next call; the others to the
+    /// next recording. Zero durations are raised to 1 ms.
+    pub fn set_timing(&mut self, timing: Timing) {
+        let at_least = |d: Duration| d.max(Duration::from_millis(1));
+        self.timing = Timing {
+            stop_wait: at_least(timing.stop_wait),
+            drop_wait: at_least(timing.drop_wait),
+            finish_wait: at_least(timing.finish_wait),
+            disk_stall_after: at_least(timing.disk_stall_after),
+            disk_clear_after: at_least(timing.disk_clear_after),
+        };
     }
 
     /// Forget a session whose mixer already finished (auto-stop); returns its outcome.
@@ -635,6 +808,8 @@ impl Engine {
             consent_confirmed: request.consent_confirmed,
             notice_copied: request.notice_copied,
         };
+        // From the row's creation until the closer has written the final state, no repair touches this recording.
+        let mut writing = Some(WritingGuard::new(&id));
         lock(&self.outbox).create_recording(&new)?;
 
         let start_ns = self.platform.now_ns();
@@ -689,20 +864,29 @@ impl Engine {
                 let bluetooth = source::Bluetooth { accepted: mic_bluetooth, warned: false };
                 spawned.push(source::spawn_waiting(Arc::clone(&self.platform), mic_spec.clone(), Role::Mic, 0, tx.clone(), bluetooth)?);
             }
-            let enc = encoder::spawn(encoder::EncoderSetup {
-                outbox: Arc::clone(&self.outbox),
-                recording_id: id.clone(),
-                dir: dir.clone(),
-                segment_samples: u64::from(self.config.segment_seconds) * u64::from(crate::PIPELINE_SAMPLE_RATE),
-                encoder,
-            })?;
-            let ana = analysis::spawn(analysis::AnalysisSetup {
-                outbox: Arc::clone(&self.outbox),
-                reporter: Arc::clone(&self.reporter),
-                recording_id: id.clone(),
-                store_spans: self.config.vad_enabled,
-                silence_watchdog_secs: self.config.silence_watchdog_secs,
-            })?;
+            let enc = encoder::spawn(
+                encoder::EncoderSetup {
+                    outbox: Arc::clone(&self.outbox),
+                    recording_id: id.clone(),
+                    dir: dir.clone(),
+                    segment_samples: u64::from(self.config.segment_seconds) * u64::from(crate::PIPELINE_SAMPLE_RATE),
+                    encoder,
+                },
+                self.timing.disk_stall_after,
+            )?;
+            let outbox_progress = Arc::new(disk::Progress::new());
+            let ana = analysis::spawn(
+                analysis::AnalysisSetup {
+                    outbox: Arc::clone(&self.outbox),
+                    reporter: Arc::clone(&self.reporter),
+                    recording_id: id.clone(),
+                    store_spans: self.config.vad_enabled,
+                    silence_watchdog_secs: self.config.silence_watchdog_secs,
+                    outbox_wait: self.timing.disk_stall_after,
+                    outbox_progress: Arc::clone(&outbox_progress),
+                },
+                self.timing.disk_stall_after,
+            )?;
             let setup = mixer::Setup {
                 platform: Arc::clone(&self.platform),
                 outbox: Arc::clone(&self.outbox),
@@ -710,6 +894,7 @@ impl Engine {
                 shared: Arc::clone(&shared),
                 rx,
                 config: self.config.clone(),
+                timing: self.timing,
                 recording_id: id.clone(),
                 dir: dir.clone(),
                 start_ns,
@@ -717,12 +902,15 @@ impl Engine {
                 mic: request.record_microphone.then(|| mixer::TrackInit {
                     gen: 0,
                     label: mic_name.clone(),
+                    kind: SourceKind::Microphone,
                     rate: mic_rate,
                     lost: mic_lost,
                 }),
-                remote: mixer::TrackInit { gen: 0, label: label.clone(), rate: remote_rate, lost: false },
+                remote: mixer::TrackInit { gen: 0, label: label.clone(), kind, rate: remote_rate, lost: false },
                 encoder: enc,
                 analysis: ana,
+                outbox_progress,
+                writing: writing.take().unwrap_or_else(|| WritingGuard::new(&id)),
             };
             Ok(std::thread::Builder::new().name("im-mixer".into()).spawn(move || mixer::run(setup))?)
         })();
@@ -817,7 +1005,7 @@ impl Recorder for Engine {
         session.remote_gen = gen;
         let handle = source::spawn(Arc::clone(&platform), new, Role::Remote, gen, session.tx.clone(), source::Bluetooth::default())?;
         let at_ns = platform.now_ns();
-        let cmd = Command::SwitchRemote { gen, label: source.label().to_string(), rate, handle };
+        let cmd = Command::SwitchRemote { gen, label: source.label().to_string(), kind: source.kind(), rate, handle };
         if let Err(refused) = session.offer(MixerMsg::Command { at_ns, cmd }) {
             let error = command_error(&refused);
             let (TrySendError::Full(msg) | TrySendError::Disconnected(msg)) = refused;
@@ -890,10 +1078,11 @@ impl Recorder for Engine {
             let at_ns = self.platform.now_ns();
             session.request_stop(at_ns);
         }
-        if !session.wait_finished(STOP_WAIT) {
-            // The session stays (D118): the mixer closes the recording once the disk answers, the status shows
+        let wait = self.timing.stop_wait;
+        if !session.wait_finished(wait) {
+            // The session stays (D118): the closer closes the recording once the disk answers, the status shows
             // "stopping" until then, a later call reaps the outcome, and a start is refused meanwhile.
-            tracing::warn!(recording = %session.shared.recording_id, "the recording did not close within {} s; it closes once the disk answers", STOP_WAIT.as_secs());
+            tracing::warn!(recording = %session.shared.recording_id, "the recording did not close within {} ms; it closes once the disk answers", wait.as_millis());
             return Err(PipelineError::Storage(STOP_PENDING.into()));
         }
         self.reap().unwrap_or_else(|| Err(PipelineError::InvalidState("no recording is running".into())))
@@ -934,9 +1123,9 @@ impl Recorder for Engine {
 }
 
 impl Drop for Engine {
-    /// App exit (or a rebuild of an idle engine): stop a running recording and wait at most [`DROP_WAIT`] for it to
-    /// close (D118). A mixer that does not finish in time (a disk that stopped answering) is left to the ending process;
-    /// the start-up repair closes the recording at the next launch.
+    /// App exit (or a rebuild of an idle engine): stop a running recording and wait at most [`Timing::drop_wait`] for it
+    /// to close (D118). A recording that does not close in time (a disk that stopped answering) is left to its closer
+    /// and the ending process; the start-up repair closes it at the next launch if the process ends first.
     fn drop(&mut self) {
         let Some(mut session) = self.session.take() else {
             return;
@@ -945,13 +1134,14 @@ impl Drop for Engine {
             let at_ns = self.platform.now_ns();
             session.request_stop(at_ns);
         }
-        if session.wait_finished(DROP_WAIT) {
+        let wait = self.timing.drop_wait;
+        if session.wait_finished(wait) {
             session.join();
         } else {
             tracing::error!(
                 recording = %session.shared.recording_id,
-                "the recording did not close within {} s while the engine was dropped; it is repaired at the next start",
-                DROP_WAIT.as_secs()
+                "the recording did not close within {} ms while the engine was dropped; it closes once the disk answers or is repaired at the next start",
+                wait.as_millis()
             );
             session.abandon();
         }
@@ -1059,6 +1249,8 @@ mod tests {
         };
         let outbox = SqliteOutbox::open(&config.database_path).expect("outbox");
         let mut engine = Engine::new(platform.clone(), Box::new(outbox), Arc::new(Quiet), config).expect("engine");
+        // Unpaced sources keep the encoder queue full all the time: a slow commit on a loaded machine is no stalled disk.
+        engine.set_timing(Timing { disk_stall_after: Duration::from_secs(30), ..Timing::default() });
         let request = StartRequest {
             source: SyntheticPlatform::app_spec(),
             microphone_id: None,

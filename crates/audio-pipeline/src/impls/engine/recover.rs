@@ -126,11 +126,24 @@ pub(crate) fn finalize_interrupted(
     guard.get_recording(recording_id)
 }
 
-/// Repair every recording a crash left in `recording` / `paused`.
+/// Repair every recording a crash left in `recording` / `paused`. A recording whose writer threads still run in this
+/// process (an engine closing it once the disk answers, question 32) is no crash: it is skipped, so a segment never has
+/// two writers. Its writers stop counting only after they wrote the final state, so the state is read again after the
+/// check: a recording closed meanwhile is left alone too.
 pub(crate) fn recover_interrupted(outbox: &SharedOutbox) -> Result<Vec<RecordingInfo>> {
     let open = lock(outbox).interrupted_recordings()?;
     let mut repaired = Vec::with_capacity(open.len());
     for rec in open {
+        if super::is_writing(&rec.id) {
+            tracing::info!(recording = %rec.id, "recording still being written; not repaired");
+            continue;
+        }
+        let still_open = lock(outbox)
+            .get_recording(&rec.id)?
+            .is_some_and(|info| matches!(info.state, RecordingState::Recording | RecordingState::Paused));
+        if !still_open {
+            continue;
+        }
         match finalize_interrupted(outbox, &rec.id, RECOVERED_MESSAGE, true) {
             Ok(Some(info)) => repaired.push(info),
             Ok(None) => {}

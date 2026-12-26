@@ -1,10 +1,12 @@
 //! Scripted [`AudioPlatform`] for engine tests and the crash harness — no audio hardware involved.
 //!
-//! Every source is a script: a signal (silence, sine, noise, speech from a WAV fixture, or a sequence of
-//! those), a sample rate and channel count, plus optional events at virtual times: "the captured process
-//! exited", "the device was lost" (with a gap before the reopened device delivers again), arbitrary health
-//! reports, a failing `open` (always, or until a virtual time: a device that is not there yet), a `stop`
-//! that hangs like a stuck driver call. Free disk space follows a schedule.
+//! Every source is a script: a signal (silence, sine, noise, speech from a WAV fixture, an overdriven
+//! (clipped) waveform, isolated full-scale clicks, or a sequence of those), a sample rate and channel count,
+//! plus optional events at virtual times: "the captured process exited", "the device was lost" (with a gap
+//! before the reopened device delivers again), arbitrary health reports, output conditions of a
+//! device-loopback source (mute, volume, compensation, tap position), a failing `open` (always, or until a
+//! virtual time: a device that is not there yet), a `stop` that hangs like a stuck driver call. Free disk
+//! space follows a schedule.
 //!
 //! Time is virtual. All sources share one clock; block timestamps are `EPOCH_NS + t`. Two pacings:
 //! * [`Pacing::RealTime`] — blocks of 10 ms are delivered when the wall clock reaches their end (the
@@ -23,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::ipc::ProcessCaptureSupport;
 use crate::{
     AppSource, AudioBlock, AudioPlatform, BlockFlags, CaptureSource, MicrophoneInfo, PipelineError, PlatformCapabilities, Result,
-    SourceHealth, SourceKind, SourceSpec, StreamFormat,
+    SourceConditions, SourceHealth, SourceKind, SourceSpec, StreamFormat,
 };
 
 /// Virtual time zero as a monotonic timestamp (non-zero so that "0" never looks like a valid time).
@@ -157,6 +159,24 @@ pub enum Signal {
     },
     /// Sum of waveforms, clamped to [-1, 1].
     Mix(Vec<Signal>),
+    /// `signal` amplified by `gain` and cut at full scale like an overloaded microphone converter: every peak
+    /// beyond ±1 becomes a flat run of samples at exactly ±1 (microphone clipping, question 21).
+    Overdrive {
+        /// Linear gain before the cut.
+        gain: f32,
+        /// The overdriven waveform.
+        signal: Box<Signal>,
+    },
+    /// Isolated clicks: `amplitude` for `length` every `every` (from local time 0), silence between them. A
+    /// full-scale click of 3 samples or more is one clipped run; a click never makes clipping sustained.
+    Clicks {
+        /// Distance between two clicks.
+        every: Duration,
+        /// Length of one click.
+        length: Duration,
+        /// Level of a click (1.0 = full scale).
+        amplitude: f32,
+    },
 }
 
 impl Signal {
@@ -198,6 +218,15 @@ impl Signal {
                 }
             }
             Signal::Mix(parts) => parts.iter().map(|p| p.value(t, n)).sum::<f32>().clamp(-1.0, 1.0),
+            Signal::Overdrive { gain, signal } => (signal.value(t, n) * gain).clamp(-1.0, 1.0),
+            Signal::Clicks { every, length, amplitude } => {
+                let period = every.as_secs_f64();
+                if period > 0.0 && t >= 0.0 && t.rem_euclid(period) < length.as_secs_f64() {
+                    amplitude.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
         }
     }
 }
@@ -243,6 +272,10 @@ pub struct SourceScript {
     /// (like a loss) and `open` fails with it in between, unless [`Self::unavailable`] already refuses the open (a
     /// process that is gone); the reopened source delivers from the second time.
     pub service_down: Option<(Duration, Duration)>,
+    /// Output conditions reported by [`CaptureSource::conditions`] from a virtual time on (the latest one applies;
+    /// before the first, the default: nothing known), like a device-loopback source whose output is muted, turned
+    /// down or compensated (revision 2, questions 15 and 16).
+    pub conditions: Vec<(Duration, SourceConditions)>,
 }
 
 impl SourceScript {
@@ -264,7 +297,15 @@ impl SourceScript {
             chosen_device_gone: None,
             slow_chosen_open: None,
             service_down: None,
+            conditions: Vec::new(),
         }
+    }
+
+    /// Report output `conditions` from `t` on.
+    pub fn conditions_at(mut self, t: Duration, conditions: SourceConditions) -> Self {
+        self.conditions.push((t, conditions));
+        self.conditions.sort_by_key(|(t, _)| *t);
+        self
     }
 
     /// Opening the device chosen by id takes `d` of wall time (D76).
@@ -969,6 +1010,11 @@ impl CaptureSource for SyntheticSource {
         }
         self.script.health_events.iter().rev().find(|(t, _)| *t <= now).map(|(_, h)| h.clone()).unwrap_or(SourceHealth::Ok)
     }
+
+    fn conditions(&mut self) -> SourceConditions {
+        let now = Duration::from_nanos(self.cursor());
+        self.script.conditions.iter().rev().find(|(t, _)| *t <= now).map(|(_, c)| *c).unwrap_or_default()
+    }
 }
 
 impl Drop for SyntheticSource {
@@ -1086,5 +1132,32 @@ mod tests {
         let second = s.read(Duration::from_millis(5)).expect("read").expect("block");
         assert!(second.flags.silent && second.samples.iter().all(|v| *v == 0.0));
         assert_eq!(s.health(), SourceHealth::TargetExited);
+    }
+
+    #[test]
+    fn scripted_conditions_follow_the_source_position_and_clipping_signals_hit_full_scale() {
+        let muted =
+            SourceConditions { output_muted: Some(true), output_volume_db: Some(-20.0), compensation_gain_db: 6.0, tap_after_volume: None };
+        let p = SyntheticPlatform::builder()
+            .unpaced()
+            .system_output(SourceScript::new(Signal::Silence, 48_000, 2).conditions_at(Duration::from_millis(20), muted))
+            .build();
+        let mut s = p.open(&SyntheticPlatform::system_output_spec()).expect("open");
+        s.start().expect("start");
+        assert_eq!(s.conditions(), SourceConditions::default(), "nothing known before the first entry");
+        s.read(Duration::from_millis(5)).expect("read").expect("block");
+        assert_eq!(s.conditions(), SourceConditions::default(), "10 ms delivered");
+        s.read(Duration::from_millis(5)).expect("read").expect("block");
+        assert_eq!(s.conditions(), muted, "from 20 ms on");
+        // Overdrive: a flat top at exactly full scale; clicks: full scale for their length, silence between.
+        let overdriven = Signal::Overdrive { gain: 4.0, signal: Box::new(Signal::Sine { freq_hz: 1.0, amplitude: 0.5 }) };
+        assert_eq!(overdriven.value(0.25, 0), 1.0);
+        assert_eq!(overdriven.value(0.75, 0), -1.0);
+        assert!((overdriven.value(0.02, 0) - 4.0 * 0.5 * (2.0 * std::f32::consts::PI * 0.02).sin()).abs() < 1e-4, "below the cut");
+        let clicks = Signal::Clicks { every: Duration::from_millis(700), length: Duration::from_millis(2), amplitude: 1.0 };
+        assert_eq!(clicks.value(0.001, 0), 1.0);
+        assert_eq!(clicks.value(0.003, 0), 0.0);
+        assert_eq!(clicks.value(0.7005, 0), 1.0);
+        assert_eq!(clicks.value(0.5, 0), 0.0);
     }
 }
