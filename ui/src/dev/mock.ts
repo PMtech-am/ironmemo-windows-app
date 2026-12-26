@@ -1,8 +1,20 @@
-// IRONMEMO_DEV_MOCK — development mock of the backend for the click-through test.
+// IRONMEMO_DEV_MOCK — development mock of the backend for the click-through tests.
 // Loaded only by `vite build --mode mock` (dynamic import behind import.meta.env.MODE === 'mock'); the production
-// bundle never contains this module. It stands in for the 31 commands and scripts `app-event`s (status, levels at
-// ~15 Hz, warnings, upload progress) so every screen can be walked without the Rust shell. The levels here are
-// synthetic test data; the real app shows only measured audio.
+// bundle never contains this module. It stands in for the commands and scripts `app-event`s (status, levels at
+// ~15 Hz, warnings, upload progress, sign-in progress) so every screen can be walked without the Rust shell. The
+// levels here are synthetic test data; the real app shows only measured audio.
+//
+// URL: ?scenario=default|first-run|recording|no-engine|signed-out, and the flags expired=1 (the stored sign-in
+// expired; an upload it parked), remote=1 (a remote desktop session), shared=1 (a recordings folder other users of
+// the PC can read), methods=browser,emailCode,oauth (the sign-in methods offered, in order; empty: none) and
+// lang=ru|en.
+//
+// Sign-in with an e-mail code, by the part of the test address before "@": busy (too many code requests), closed
+// (no new accounts), off (the method is off), offline (no connection), odd (a reason this build does not know),
+// disabled (the account is disabled), web (finish a step on the website), totp (asks for the second factor); any
+// other address gets a code. Codes: 123456 is right, 000000 locks the step at once, 999999 has expired, any other is
+// wrong (5 tries). Second factor: 654321 or the backup code ABCD-1234 (999999: the challenge expired). These are
+// test values of this mock only.
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
@@ -12,7 +24,12 @@ import type {
   Bookmark,
   CommandName,
   IpcError,
+  Language,
   Levels,
+  LoginError,
+  LoginMethod,
+  LoginPhase,
+  LoginState,
   MicrophoneInfo,
   Phase,
   PlatformCapabilities,
@@ -34,16 +51,43 @@ const ENGINE_NOT_LINKED: IpcError = { code: 'unsupported', message: 'audio engin
 const LEVELS_MS = 66;
 const MINUTE = 60_000;
 
-type Scenario = 'default' | 'first-run' | 'recording' | 'no-engine';
+type Scenario = 'default' | 'first-run' | 'recording' | 'no-engine' | 'signed-out';
+
+/** What the browser does after start_login (browser confirmation or OAuth). */
+type BrowserOutcome = 'confirm' | 'declined' | 'deviceMismatch' | 'guestAccount' | 'expire' | 'network' | 'wait';
+
+interface MockOptions {
+  scenario: Scenario;
+  expired: boolean;
+  remote: boolean;
+  shared: boolean;
+  methods: LoginMethod[] | null;
+  lang: Language | null;
+}
+
+interface LogEntry {
+  command: string;
+  args: Record<string, unknown>;
+}
 
 interface MockControls {
   marker: string;
   scenario: Scenario;
   calls: string[];
+  /** Every command with its arguments, in order (test data only). */
+  log: LogEntry[];
   raise(code: WarningCode): void;
   clear(code: WarningCode): void;
   /** The engine stops the running recording after an error (D103): kept as `interrupted` with `keptMs` of audio. */
   failRecording(message: string, keptMs: number): void;
+  /** The server refuses the stored sign-in: signed out with `sessionExpired`, running uploads parked (answer 30 А). */
+  expireSession(): void;
+  /** What the browser does after the next start_login. */
+  browserOutcome: BrowserOutcome;
+  /** How long after a code is sent a new one may be requested (ms). */
+  resendCooldown: number;
+  /** The microphone self-test hears nothing. */
+  failMicTest: boolean;
 }
 
 declare global {
@@ -71,13 +115,16 @@ function dayAt(daysAgo: number, hour: number, minute: number): number {
   return d.getTime();
 }
 
+const DEFAULT_METHODS: LoginMethod[] = ['browser', 'emailCode'];
+const SIGN_IN_EMAIL = 'alex@example.com';
+
 const SIGNED_IN: Account = {
   signedIn: true,
   localMode: false,
   loginAvailable: true,
-  loginMethods: ['browser', 'emailCode', 'oauth'],
+  loginMethods: DEFAULT_METHODS,
   sessionExpired: false,
-  email: 'alex@example.com',
+  email: SIGN_IN_EMAIL,
   plan: 'Pro',
   creditsBalance: 1240,
   freeCapSeconds: null,
@@ -89,7 +136,7 @@ const SIGNED_OUT: Account = {
   signedIn: false,
   localMode: false,
   loginAvailable: true,
-  loginMethods: ['browser', 'emailCode', 'oauth'],
+  loginMethods: DEFAULT_METHODS,
   sessionExpired: false,
   email: null,
   plan: null,
@@ -98,6 +145,51 @@ const SIGNED_OUT: Account = {
   creditsPerMinute: null,
   checkedAtMs: null,
 };
+
+// The sign-in test values (see the top of the file).
+const CODE_LENGTH = 6;
+const CODE_TRIES = 5;
+const RIGHT_CODE = '123456';
+const LOCKING_CODE = '000000';
+const EXPIRED_CODE = '999999';
+const SECOND_FACTOR_CODES = ['654321', 'ABCD-1234'];
+const BROWSER_MS = 5 * MINUTE;
+const CODE_MS = 10 * MINUTE;
+const LOCK_MS = 5 * MINUTE;
+const RATE_LIMIT_MS = 2 * MINUTE;
+// The upload engine's text for an upload parked by an expired sign-in (uploader.rs SESSION_EXPIRED_MESSAGE).
+const SESSION_EXPIRED_UPLOAD = 'Your session has expired. Sign in and press Upload to send this recording.';
+// A folder other users of the PC can read, as the shell's access-list check would find it (founder answer 33).
+const SHARED_DIR = 'C:\\Users\\Public\\IronMemo';
+
+function loginState(method: LoginMethod, phase: LoginPhase, extra: Partial<LoginState> = {}): LoginState {
+  return {
+    method,
+    phase,
+    expiresAtMs: null,
+    email: null,
+    retryAfterMs: null,
+    message: null,
+    error: null,
+    attemptsRemaining: null,
+    codeLength: null,
+    ...extra,
+  };
+}
+
+/** The address as the server shows it back: the first letter and the domain. */
+function maskEmail(email: string): string {
+  const at = email.indexOf('@');
+  return at > 1 ? `${email[0]}***${email.slice(at)}` : email;
+}
+
+function localPart(email: string): string {
+  return email.slice(0, Math.max(0, email.indexOf('@'))).toLowerCase();
+}
+
+function sharedFolder(dir: string): boolean {
+  return /^c:\\users\\public(?:\\|$)/i.test(dir);
+}
 
 function defaultSettings(): Settings {
   return {
@@ -137,6 +229,8 @@ const SOURCES: AppSource[] = [
   app(9932, 'slack.exe', 'Slack', 'slack', 3, false),
 ];
 
+// Both Windows default microphones are marked (founder answer 20): the built-in one is the communications default,
+// the headset the console default.
 const MICROPHONES: MicrophoneInfo[] = [
   { deviceId: 'mic-realtek', name: 'Микрофон (Realtek Audio)', isDefault: false, isCommunicationsDefault: true, isBuiltin: true, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 2 },
   { deviceId: 'mic-airpods', name: 'Гарнитура AirPods Pro', isDefault: true, isCommunicationsDefault: false, isBuiltin: false, isBluetooth: true, isHandsFree: true, sampleRate: 16000, channels: 1 },
@@ -190,9 +284,11 @@ function fail(err: IpcError): never {
 class MockBackend {
   scenario: Scenario;
   settings: Settings;
+  caps: PlatformCapabilities;
   account: Account;
   recordings: RecordingInfo[];
   calls: string[] = [];
+  log: LogEntry[] = [];
   phase: Phase = 'idle';
   current: RecordingInfo | null = null;
   source: SourceSpec | null = null;
@@ -203,12 +299,23 @@ class MockBackend {
   warnings = new Map<WarningCode, Warning>();
   levelTimer: ReturnType<typeof setInterval> | undefined;
   statusTimer: ReturnType<typeof setInterval> | undefined;
+  uploadTimers = new Map<string, ReturnType<typeof setInterval>>();
   random = prng(20261223);
   tick = 0;
+  // Sign-in: the attempt the shell holds open, the full address of an e-mail attempt, tries left for its code.
+  login: LoginState | null = null;
+  loginEmail = '';
+  triesLeft = CODE_TRIES;
+  loginTimers: ReturnType<typeof setTimeout>[] = [];
+  browserOutcome: BrowserOutcome = 'confirm';
+  resendCooldownMs = 30_000;
+  failMicTest = false;
 
-  constructor(scenario: Scenario) {
+  constructor(options: MockOptions) {
+    const scenario = options.scenario;
     this.scenario = scenario;
     this.settings = defaultSettings();
+    this.caps = { ...CAPABILITIES, remoteSession: options.remote };
     this.account = { ...SIGNED_IN, checkedAtMs: Date.now() };
     this.recordings = initialRecordings();
     if (scenario === 'first-run') {
@@ -216,9 +323,24 @@ class MockBackend {
       this.account = { ...SIGNED_OUT };
       this.recordings = [];
     }
-    if (scenario === 'no-engine') {
-      this.account = { ...SIGNED_OUT, loginAvailable: false };
+    if (scenario === 'signed-out') {
+      this.account = { ...SIGNED_OUT };
     }
+    if (scenario === 'no-engine') {
+      this.account = { ...SIGNED_OUT, loginAvailable: false, loginMethods: [] };
+    }
+    if (options.methods) {
+      this.account = { ...this.account, loginMethods: options.methods, loginAvailable: options.methods.length > 0 };
+    }
+    if (options.expired) {
+      // The refresh token was refused: signed out, and the upload that was running is parked with the engine's text.
+      this.account = { ...this.signedOut(), sessionExpired: true };
+      this.recordings.unshift(rec('rec-expired', 'Созвон с юристом', dayAt(0, 9, 40), 1_212_000, 'Zoom', 'failed', { lastError: SESSION_EXPIRED_UPLOAD }));
+      this.warnings.set('uploadFailed', { code: 'uploadFailed', message: SESSION_EXPIRED_UPLOAD, atMs: Date.now(), active: true });
+    }
+    if (options.shared) this.settings.recordingsDir = SHARED_DIR;
+    this.settings.recordingsDirShared = sharedFolder(this.settings.recordingsDir);
+    if (options.lang) this.settings.language = options.lang;
     if (scenario === 'recording') {
       this.begin({ kind: 'processTree', rootPid: 4120, rootStartedAtMs: null, exeName: 'Zoom.exe', label: 'Zoom' }, 754_000);
     }
@@ -383,8 +505,9 @@ class MockBackend {
   }
 
   runUpload(id: string) {
+    this.stopUpload(id);
     const total = this.find(id).bytes;
-    this.setState(id, 'queued', 0, total);
+    this.setState(id, 'queued', 0, total, { lastError: null });
     let step = 0;
     const steps = 8;
     const timer = setInterval(() => {
@@ -393,10 +516,16 @@ class MockBackend {
         this.setState(id, 'uploading', Math.round((total * step) / (steps + 1)), total);
         return;
       }
-      clearInterval(timer);
+      this.stopUpload(id);
       this.setState(id, 'uploaded', total, total, { remoteId: `r${id.slice(-6)}` });
       this.send({ type: 'recordingsChanged' });
     }, 250);
+    this.uploadTimers.set(id, timer);
+  }
+
+  stopUpload(id: string) {
+    clearInterval(this.uploadTimers.get(id));
+    this.uploadTimers.delete(id);
   }
 
   upload(id: string): RecordingInfo {
@@ -419,28 +548,31 @@ class MockBackend {
     this.requireEngine();
     if (this.phase !== 'idle') fail({ code: 'invalidState', message: 'self-tests cannot run during a recording' });
     const mic = kind === 'microphone';
-    const duration = mic ? 5000 : 2500;
+    const deaf = mic && this.failMicTest;
+    const duration = deaf ? 1500 : mic ? 5000 : 2500;
     const started = Date.now();
     return new Promise((resolve) => {
       const timer = setInterval(() => {
         const l = this.levels();
         this.send({
           type: 'levels',
-          data: mic
-            ? { meRmsDb: l.meRmsDb, mePeakDb: l.mePeakDb, themRmsDb: -120, themPeakDb: -120 }
-            : { meRmsDb: -120, mePeakDb: -120, themRmsDb: -14 - 4 * this.random(), themPeakDb: -10.5 },
+          data: deaf
+            ? { meRmsDb: -120, mePeakDb: -120, themRmsDb: -120, themPeakDb: -120 }
+            : mic
+              ? { meRmsDb: l.meRmsDb, mePeakDb: l.mePeakDb, themRmsDb: -120, themPeakDb: -120 }
+              : { meRmsDb: -120, mePeakDb: -120, themRmsDb: -14 - 4 * this.random(), themPeakDb: -10.5 },
         });
         if (Date.now() - started >= duration) {
           clearInterval(timer);
           resolve({
             kind,
-            ok: true,
-            rmsDb: mic ? -27.5 : -13.1,
-            peakDb: mic ? -8.9 : -10.5,
+            ok: !deaf,
+            rmsDb: deaf ? -120 : mic ? -27.5 : -13.1,
+            peakDb: deaf ? -120 : mic ? -8.9 : -10.5,
             peakHz: mic ? null : 1000,
             durationMs: duration,
             clipPath: mic ? 'D:\\IronMemo Data\\self-test\\microphone-test.wav' : null,
-            message: mic ? 'microphone works' : 'application audio capture works',
+            message: deaf ? 'no sound from the microphone' : mic ? 'microphone works' : 'application audio capture works',
           });
         }
       }, LEVELS_MS);
@@ -458,9 +590,212 @@ class MockBackend {
     for (const [key, value] of Object.entries(patch) as [keyof Settings, never][]) {
       if (value !== undefined) next[key] = value;
     }
+    // The shell reads the folder's access list on every read (founder answer 33).
+    next.recordingsDirShared = sharedFolder(next.recordingsDir);
     if (patch.localMode === true) this.account = { ...this.account, localMode: true };
     this.settings = next;
     return { ...next };
+  }
+
+  // ---- sign-in (founder answer 13) ----
+
+  signedOut(): Account {
+    return { ...SIGNED_OUT, loginMethods: this.account.loginMethods, loginAvailable: this.account.loginAvailable };
+  }
+
+  sendLogin(state: LoginState) {
+    this.send({ type: 'login', data: { ...state } });
+  }
+
+  later(ms: number, run: () => void) {
+    this.loginTimers.push(setTimeout(run, Math.max(0, ms)));
+  }
+
+  clearLoginTimers() {
+    for (const id of this.loginTimers) clearTimeout(id);
+    this.loginTimers = [];
+  }
+
+  /** The attempt stays open in a new state; every change is announced (AppEvent::Login) and answered. */
+  update(state: LoginState): LoginState {
+    this.login = state;
+    this.sendLogin(state);
+    return { ...state };
+  }
+
+  /** The attempt ends in a state the person reads (failed or expired). */
+  end(state: LoginState): LoginState {
+    this.clearLoginTimers();
+    this.login = null;
+    this.sendLogin(state);
+    return { ...state };
+  }
+
+  /** A new sign-in, cancel_login or sign-out stops the attempt in progress (LoginPhase::Cancelled). */
+  cancelLogin() {
+    this.clearLoginTimers();
+    const open = this.login;
+    this.login = null;
+    if (open) this.sendLogin({ ...open, phase: 'cancelled', error: null });
+  }
+
+  /** Signed in: the state, then the account (LoginPhase::Succeeded: an AppEvent::Account follows). */
+  succeed(method: LoginMethod, email: string): LoginState {
+    const state = this.end(loginState(method, 'succeeded', { email }));
+    this.account = { ...SIGNED_IN, loginMethods: this.account.loginMethods, loginAvailable: this.account.loginAvailable, email, checkedAtMs: Date.now() };
+    this.settings.localMode = false;
+    this.send({ type: 'account', data: { ...this.account } });
+    if (this.warnings.has('uploadFailed')) {
+      this.raise('uploadFailed', false);
+      this.pushStatus();
+    }
+    return state;
+  }
+
+  requireMethod(method: LoginMethod) {
+    if (!this.account.loginMethods.includes(method)) fail({ code: 'unsupported', message: 'this sign-in method is not available in this build' });
+  }
+
+  startLogin(method: LoginMethod): LoginState {
+    if (method === 'emailCode') fail({ code: 'invalidArgument', message: 'an e-mail code is requested with request_login_code' });
+    this.requireMethod(method);
+    this.cancelLogin();
+    const outcome = this.browserOutcome;
+    const waiting = loginState(method, 'waitingForBrowser', { expiresAtMs: Date.now() + (outcome === 'expire' ? 4000 : BROWSER_MS) });
+    const state = this.update(waiting);
+    switch (outcome) {
+      case 'confirm':
+        this.later(1500, () => this.succeed(method, SIGN_IN_EMAIL));
+        break;
+      case 'declined':
+      case 'deviceMismatch':
+      case 'guestAccount':
+        this.later(1500, () => this.end({ ...waiting, phase: 'failed', error: outcome }));
+        break;
+      case 'network':
+        // The connection drops for a while; the request keeps waiting, then the confirmation arrives.
+        this.later(800, () => this.update({ ...waiting, error: 'network' }));
+        this.later(4000, () => this.succeed(method, SIGN_IN_EMAIL));
+        break;
+      case 'expire':
+      case 'wait':
+        break;
+    }
+    // The confirmation stops working at its deadline.
+    this.later((waiting.expiresAtMs ?? 0) - Date.now(), () => this.end({ ...waiting, phase: 'expired', error: 'linkExpired' }));
+    return state;
+  }
+
+  requestCode(raw: string): LoginState {
+    this.requireMethod('emailCode');
+    const email = raw.trim();
+    if (!email) fail({ code: 'invalidArgument', message: 'email is empty' });
+    const now = Date.now();
+    const open = this.login;
+    // The same address again before the wait is over: refused, the code sent before still works.
+    if (
+      open?.method === 'emailCode' &&
+      open.phase === 'codeSent' &&
+      email.toLowerCase() === this.loginEmail.toLowerCase() &&
+      open.retryAfterMs !== null &&
+      open.retryAfterMs > now
+    ) {
+      return this.update({ ...open, error: open.error === 'tooManyAttempts' ? open.error : 'rateLimited' });
+    }
+    this.cancelLogin();
+    const refused = (error: LoginError, extra: Partial<LoginState> = {}) => this.end(loginState('emailCode', 'failed', { error, ...extra }));
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return refused('invalidEmail');
+    switch (localPart(email)) {
+      case 'busy':
+        return refused('rateLimited', { retryAfterMs: now + RATE_LIMIT_MS });
+      case 'closed':
+        return refused('registrationClosed');
+      case 'off':
+        return refused('unavailable');
+      case 'offline':
+        return refused('network');
+      case 'disabled':
+        return refused('accountDisabled');
+      case 'odd':
+        // A reason added to the contract after this build: the window shows the English fallback.
+        return refused('serverMaintenance' as unknown as LoginError, { message: 'Sign-in is paused for maintenance. Try again in an hour.' });
+    }
+    this.loginEmail = email;
+    this.triesLeft = CODE_TRIES;
+    return this.update(
+      loginState('emailCode', 'codeSent', {
+        email: maskEmail(email),
+        expiresAtMs: now + CODE_MS,
+        retryAfterMs: now + this.resendCooldownMs,
+        attemptsRemaining: CODE_TRIES,
+        codeLength: CODE_LENGTH,
+      }),
+    );
+  }
+
+  lock(open: LoginState): LoginState {
+    this.triesLeft = 0;
+    return this.update({ ...open, error: 'tooManyAttempts', attemptsRemaining: 0, retryAfterMs: Date.now() + LOCK_MS });
+  }
+
+  wrongCode(open: LoginState): LoginState {
+    this.triesLeft -= 1;
+    if (this.triesLeft > 0) return this.update({ ...open, error: 'invalidCode', attemptsRemaining: this.triesLeft });
+    // The second factor ends the attempt; an e-mail code locks the step for a while.
+    if (open.phase === 'twoFactorRequired') {
+      return this.end({ ...open, phase: 'failed', error: 'tooManyAttempts', attemptsRemaining: 0, retryAfterMs: Date.now() + LOCK_MS });
+    }
+    return this.lock(open);
+  }
+
+  submitCode(raw: string): LoginState {
+    const code = raw.trim();
+    if (!code) fail({ code: 'invalidArgument', message: 'code is empty' });
+    const open = this.login;
+    if (!open || open.method !== 'emailCode' || (open.phase !== 'codeSent' && open.phase !== 'twoFactorRequired')) {
+      return fail({ code: 'invalidState', message: 'no sign-in code was requested' });
+    }
+    const now = Date.now();
+    if (open.error === 'tooManyAttempts') {
+      if (open.retryAfterMs !== null && open.retryAfterMs > now) return this.update({ ...open });
+      this.triesLeft = CODE_TRIES;
+    }
+    if (open.phase === 'twoFactorRequired') {
+      // An expired challenge ends the attempt: the person starts again (research F.5 point 4).
+      if (code === EXPIRED_CODE) return this.end({ ...open, phase: 'expired', error: 'codeExpired', attemptsRemaining: null });
+      return SECOND_FACTOR_CODES.includes(code.toUpperCase()) ? this.succeed('emailCode', this.loginEmail) : this.wrongCode(open);
+    }
+    // An expired e-mail code: the step stays and a new code may be requested at once (F.5 point 3).
+    if (code === EXPIRED_CODE) return this.update({ ...open, error: 'codeExpired', retryAfterMs: now });
+    if (code === LOCKING_CODE) return this.lock(open);
+    if (code !== RIGHT_CODE) return this.wrongCode(open);
+    switch (localPart(this.loginEmail)) {
+      case 'totp':
+        this.triesLeft = CODE_TRIES;
+        return this.update(
+          loginState('emailCode', 'twoFactorRequired', { email: open.email, codeLength: CODE_LENGTH, attemptsRemaining: CODE_TRIES }),
+        );
+      case 'web':
+        return this.end(loginState('emailCode', 'failed', { email: open.email, error: 'finishOnWeb' }));
+      default:
+        return this.succeed('emailCode', this.loginEmail);
+    }
+  }
+
+  /** The server refuses the stored sign-in: signed out, the uploads in progress parked with the engine's text. */
+  expireSession() {
+    this.cancelLogin();
+    this.account = { ...this.signedOut(), sessionExpired: true };
+    this.send({ type: 'account', data: { ...this.account } });
+    for (const r of this.recordings) {
+      if (r.state === 'queued' || r.state === 'uploading') {
+        this.stopUpload(r.id);
+        this.setState(r.id, 'failed', 0, r.bytes, { lastError: SESSION_EXPIRED_UPLOAD });
+      }
+    }
+    this.raise('uploadFailed', true);
+    this.pushStatus();
+    this.send({ type: 'recordingsChanged' });
   }
 
   handle(command: CommandName, args: Record<string, unknown>): unknown {
@@ -469,7 +804,7 @@ class MockBackend {
         return { appVersion: '0.1.0', ipcVersion: 1, osBuild: 26300, distribution: 'dev' };
       case 'get_capabilities':
         this.requireEngine();
-        return CAPABILITIES;
+        return { ...this.caps };
       case 'get_status':
         return this.status();
       case 'list_sources':
@@ -489,9 +824,9 @@ class MockBackend {
       case 'switch_source': {
         this.requireLive();
         this.source = args.source as SourceSpec;
-        this.warnings.delete('sourceSilentWhilePlaying');
-        this.warnings.delete('silenceFromSource');
+        // The new source starts without the old one's silence.
         this.raise('sourceSilentWhilePlaying', false);
+        this.raise('silenceFromSource', false);
         this.pushStatus();
         return this.status();
       }
@@ -520,6 +855,7 @@ class MockBackend {
         return this.upload(args.id as string);
       case 'cancel_upload': {
         this.requireEngine();
+        this.stopUpload(args.id as string);
         const r = this.find(args.id as string);
         r.state = 'savedLocal';
         return { ...r };
@@ -551,15 +887,22 @@ class MockBackend {
       case 'get_account':
         return { ...this.account };
       case 'login':
+        // The earlier command (browser sign-in, the account follows as an event); the window now uses start_login.
         if (!this.account.loginAvailable) fail({ code: 'unsupported', message: 'sign-in is not configured in this build' });
-        setTimeout(() => {
-          this.account = { ...SIGNED_IN, checkedAtMs: Date.now() };
-          this.settings.localMode = false;
-          this.send({ type: 'account', data: { ...this.account } });
-        }, 1200);
+        this.later(1200, () => this.succeed('oauth', SIGN_IN_EMAIL));
+        return null;
+      case 'start_login':
+        return this.startLogin(args.method as LoginMethod);
+      case 'request_login_code':
+        return this.requestCode(String(args.email ?? ''));
+      case 'submit_login_code':
+        return this.submitCode(String(args.code ?? ''));
+      case 'cancel_login':
+        this.cancelLogin();
         return null;
       case 'logout':
-        this.account = { ...SIGNED_OUT };
+        this.cancelLogin();
+        this.account = this.signedOut();
         this.send({ type: 'account', data: { ...this.account } });
         return { ...this.account };
       case 'copy_consent_notice':
@@ -578,30 +921,47 @@ class MockBackend {
   }
 }
 
-function scenarioFromUrl(label: 'main' | 'indicator'): Scenario {
-  const value = new URLSearchParams(window.location.search).get('scenario');
-  if (value === 'first-run' || value === 'recording' || value === 'no-engine' || value === 'default') return value;
-  return label === 'indicator' ? 'recording' : 'default';
+const SCENARIOS: readonly Scenario[] = ['default', 'first-run', 'recording', 'no-engine', 'signed-out'];
+const METHODS: readonly LoginMethod[] = ['browser', 'emailCode', 'oauth'];
+
+function optionsFromUrl(label: 'main' | 'indicator'): MockOptions {
+  const query = new URLSearchParams(window.location.search);
+  const value = query.get('scenario');
+  const scenario = SCENARIOS.find((s) => s === value) ?? (label === 'indicator' ? 'recording' : 'default');
+  const flag = (name: string) => query.get(name) === '1';
+  const methods = query.get('methods');
+  const lang = query.get('lang');
+  return {
+    scenario,
+    expired: flag('expired'),
+    remote: flag('remote'),
+    shared: flag('shared'),
+    methods: methods === null ? null : methods.split(',').flatMap((m) => METHODS.filter((known) => known === m.trim())),
+    lang: lang === 'ru' || lang === 'en' ? lang : null,
+  };
 }
 
 /** Install the mock before the app renders. */
 export function install(label: 'main' | 'indicator') {
   document.documentElement.setAttribute('data-ironmemo-mock', MOCK_MARKER);
   mockWindows(label, label === 'main' ? 'indicator' : 'main');
-  const scenario = scenarioFromUrl(label);
-  const backend = new MockBackend(scenario);
+  const options = optionsFromUrl(label);
+  const backend = new MockBackend(options);
   mockIPC(
     (command, payload) => {
       if (command.startsWith('plugin:window|')) return null;
+      const args = (payload ?? {}) as Record<string, unknown>;
       backend.calls.push(command);
-      return backend.handle(command as CommandName, (payload ?? {}) as Record<string, unknown>);
+      backend.log.push({ command, args });
+      return backend.handle(command as CommandName, args);
     },
     { shouldMockEvents: true },
   );
   window.__IRONMEMO_MOCK__ = {
     marker: MOCK_MARKER,
-    scenario,
+    scenario: options.scenario,
     calls: backend.calls,
+    log: backend.log,
     raise: (code) => {
       backend.raise(code, true);
       backend.pushStatus();
@@ -611,5 +971,24 @@ export function install(label: 'main' | 'indicator') {
       backend.pushStatus();
     },
     failRecording: (message, keptMs) => backend.failRecording(message, keptMs),
+    expireSession: () => backend.expireSession(),
+    get browserOutcome() {
+      return backend.browserOutcome;
+    },
+    set browserOutcome(value: BrowserOutcome) {
+      backend.browserOutcome = value;
+    },
+    get resendCooldown() {
+      return backend.resendCooldownMs;
+    },
+    set resendCooldown(value: number) {
+      backend.resendCooldownMs = value;
+    },
+    get failMicTest() {
+      return backend.failMicTest;
+    },
+    set failMicTest(value: boolean) {
+      backend.failMicTest = value;
+    },
   };
 }

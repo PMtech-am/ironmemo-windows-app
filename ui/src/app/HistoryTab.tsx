@@ -2,12 +2,14 @@
 import { useEffect, useState } from 'react';
 import type { RecordingInfo } from '../contract/ipc';
 import { Banner, MoreIcon } from './components';
-import { stoppedByError } from './displayRules';
+import { stoppedByError, uploadErrorText } from './displayRules';
 import { stopError, stopErrorText } from './endOfRecording';
 import { hms, when } from './format';
 import { call, isEngineMissing } from './ipc';
 import { useModel } from './model';
 import { exportRecording, retryQueued, statusPill, uploadPercent, uploadRecording } from './RecordTab';
+import { SessionExpiredBanner } from './SignIn';
+import { canSignIn, sessionExpired } from './signInRules';
 
 function HistoryItem({ r }: { r: RecordingInfo }) {
   const m = useModel();
@@ -19,14 +21,17 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
   // A recording without audio (an engine error before anything was sealed) has nothing to upload or export (D103).
   const uploadable = r.durationMs > 0;
   const canSend = uploadable && (r.state === 'savedLocal' || r.state === 'interrupted' || r.state === 'queued');
-  // The cause of a failed upload, or of the engine error that stopped an `interrupted` recording (D103). A recording
-  // repaired after a crash carries the repair text instead, which its pill already says (WP2a2).
+  // The cause of a failed upload (a sign-in change in the window's words, founder answer 30 А), or of the engine error
+  // that stopped an `interrupted` recording (D103). A recording repaired after a crash carries the repair text
+  // instead, which its pill already says (WP2a2).
   const stopped = stoppedByError(r) ? stopError(r) : null;
-  const errorText = stopped ? stopErrorText(t, stopped) : r.state === 'failed' ? r.lastError : null;
+  const errorText = stopped ? stopErrorText(t, stopped) : r.state === 'failed' ? uploadErrorText(t, r.lastError) : null;
 
   const send = async () => {
     if (!m.account?.signedIn) {
-      m.notify(t.errors.authRequired, 4000);
+      // Signed out: the sign-in sheet, where the build offers a way to sign in.
+      if (canSignIn(m.account)) m.openSignIn();
+      else m.notify(t.errors.authRequired, 4000);
       return;
     }
     if (r.state === 'failed') m.notify(t.history.retrying);
@@ -141,10 +146,13 @@ export function HistoryTab() {
   useEffect(() => {
     refreshRecordings();
   }, [refreshRecordings]);
-  const offline = m.warnings.find((w) => w.code === 'offline' || w.code === 'uploadFailed') ?? null;
+  // While the sign-in has expired its own banner says why uploads stop (founder answer 30 А), not "upload failed".
+  const expired = sessionExpired(m.account);
+  const offline = m.warnings.find((w) => w.code === 'offline' || (w.code === 'uploadFailed' && !expired)) ?? null;
   return (
     <main className="content" id="view">
       <p className="sec-title">{t.history.title}</p>
+      <SessionExpiredBanner />
       {offline && (
         <Banner kind={offline.code === 'offline' ? 'info' : 'err'} actions={[{ label: t.warnings.retryNow, onClick: () => void retryQueued(m) }]}>
           {offline.code === 'offline' ? t.warnings.offline : t.warnings.uploadFailed}

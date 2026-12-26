@@ -8,7 +8,6 @@ import type {
   PlatformCapabilities,
   RecordingInfo,
   Settings,
-  SourceKind,
   SourceSpec,
   StartRequest,
   Warning,
@@ -16,11 +15,15 @@ import type {
 import type { Dict } from '../i18n';
 import { en } from '../i18n/en';
 import { Banner, PlayingIcon, Timer, useElapsed, VuMeters, type BannerAction } from './components';
-import { interruptedText } from './displayRules';
+import { interruptedText, remoteSessionHint, uploadErrorText } from './displayRules';
 import { stopError, stopErrorText } from './endOfRecording';
 import { fileName, hms, megabytes } from './format';
 import { call } from './ipc';
+import { defaultMicrophone, micOptions, microphoneRole, offersMicrophonePrivacy, openMicrophonePrivacy } from './microphones';
 import { isActive, useModel, type Model } from './model';
+import { SessionExpiredBanner } from './SignIn';
+import { canSignIn, sessionExpired } from './signInRules';
+import { warningKind, warningText, wholePcAlternatives } from './warnings';
 
 // ---------------------------------------------------------------------------------------------
 // Sources
@@ -165,18 +168,16 @@ export function initialMic(settings: Settings | null, mics: MicrophoneInfo[]): s
   return '';
 }
 
-export function micLabel(t: Dict, mic: MicrophoneInfo): string {
-  return mic.name + (mic.isBluetooth ? t.mic.bluetoothSuffix : '') + (mic.isDefault ? t.mic.defaultSuffix : '');
-}
-
 function MicSelect({ value }: { value: string }) {
   const m = useModel();
   const { t, microphones } = m;
-  const device = value === '' ? microphones.find((x) => x.isDefault) : microphones.find((x) => x.deviceId === value);
+  const role = microphoneRole(m.settings);
+  const device = value === '' ? defaultMicrophone(microphones, role) : microphones.find((x) => x.deviceId === value);
   const builtin = microphones.find((x) => x.isBuiltin && !x.isBluetooth);
   const keptKey = value || 'default';
   // The HFP warning is for a headset in hands-free mode; Bluetooth LE Audio keeps the headphones' quality (D77).
   const showBt = device?.isHandsFree === true && m.btKept !== keptKey;
+  const remote = remoteSessionHint(t, m.caps);
   const banner = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (showBt) banner.current?.scrollIntoView({ block: 'nearest' });
@@ -185,13 +186,17 @@ function MicSelect({ value }: { value: string }) {
     <div>
       <p className="sec-title">{t.mic.title}</p>
       <select id="micSel" aria-label={t.mic.title} value={value} onChange={(e) => m.setSelectedMic(e.target.value)}>
-        <option value="">{t.mic.systemDefault}</option>
-        {microphones.map((mic) => (
-          <option key={mic.deviceId} value={mic.deviceId}>
-            {micLabel(t, mic)}
+        {micOptions(t, microphones, role).map((option) => (
+          <option key={option.value || 'default'} value={option.value}>
+            {option.label}
           </option>
         ))}
       </select>
+      {remote && (
+        <p className="muted hint" id="remoteHint">
+          {remote}
+        </p>
+      )}
       {showBt && (
         <div style={{ marginTop: 8 }} ref={banner}>
           <Banner
@@ -295,9 +300,12 @@ function linkKey(action: () => void) {
 function persistentBanner(m: Model): Warning | null {
   // The build note under the source list already explains missing single-app capture.
   const buildNote = m.caps?.processCapture === 'unavailable';
+  // While the sign-in has expired its own banner says why uploads stop (founder answer 30 А), not "upload failed".
+  const expired = sessionExpired(m.account);
   return (
     m.warnings.find(
-      (w) => w.code === 'offline' || w.code === 'uploadFailed' || (w.code === 'processCaptureUnavailable' && !buildNote),
+      (w) =>
+        w.code === 'offline' || (w.code === 'uploadFailed' && !expired) || (w.code === 'processCaptureUnavailable' && !buildNote),
     ) ?? null
   );
 }
@@ -325,6 +333,7 @@ function Setup({ rows, source, mic }: { rows: SourceRow[]; source: SourceRow; mi
   if (m.engineMissing) {
     return (
       <>
+        <SessionExpiredBanner />
         <Banner kind="info">{t.engine.missing}</Banner>
         <VuMeters />
         <CreditsLine />
@@ -334,6 +343,7 @@ function Setup({ rows, source, mic }: { rows: SourceRow[]; source: SourceRow; mi
   const apps = m.caps?.processCapture;
   return (
     <>
+      <SessionExpiredBanner />
       {persistent && (
         <WarningBanner
           warning={persistent}
@@ -370,7 +380,7 @@ export function ConsentFooter({ source, mic }: { source: SourceRow; mic: string 
       source: source.spec,
       microphoneId: mic === '' ? null : mic,
       // The shell replaces it with the saved setting (revision 2, question 20).
-      microphoneRole: m.settings?.defaultMicrophoneRole ?? 'communications',
+      microphoneRole: microphoneRole(m.settings),
       recordMicrophone: true,
       consentConfirmed: m.consent,
       noticeCopied: m.noticeCopied,
@@ -432,75 +442,11 @@ export function ConsentFooter({ source, mic }: { source: SourceRow; mic: string 
 // Warnings during the recording (docs/05 3.2 and 7)
 // ---------------------------------------------------------------------------------------------
 
-function warningText(t: Dict, w: Warning, app: string, kind: SourceKind | null): string {
-  const x = t.warnings;
-  switch (w.code) {
-    case 'silenceFromSource':
-      return x.silenceFromSource(app);
-    case 'sourceSilentWhilePlaying':
-      return x.sourceSilentWhilePlaying(app);
-    case 'sourceExited':
-      // For "All PC audio" the engine raises it while the output device is gone and being retried.
-      return kind === 'systemOutput' ? x.outputLost : x.sourceExited(app);
-    case 'deviceChanged':
-      return x.deviceChanged;
-    case 'microphoneLost':
-      return x.microphoneLost;
-    case 'microphoneSilent':
-      return x.microphoneSilent;
-    case 'lowDisk':
-      return x.lowDisk;
-    case 'lowCredits':
-      return x.lowCredits;
-    case 'exclusiveMode':
-      return x.exclusiveMode;
-    case 'bluetoothMic':
-      return x.bluetoothMic;
-    case 'durationLimitSoon':
-      return x.durationLimitSoon;
-    case 'durationLimitReached':
-      return x.durationLimitReached;
-    case 'speakerEcho':
-      return x.speakerEcho;
-    case 'offline':
-      return x.offline;
-    case 'uploadFailed':
-      return x.uploadFailed;
-    case 'processCaptureUnavailable':
-      return x.processCaptureUnavailable;
-    case 'outputMuted':
-      return x.outputMuted;
-    case 'lowOutputVolume':
-      return x.lowOutputVolume;
-    case 'microphoneClipping':
-      return x.microphoneClipping;
-    case 'diskNotResponding':
-      return x.diskNotResponding;
-  }
-}
-
-function warningKind(w: Warning): 'warn' | 'err' | 'info' {
-  switch (w.code) {
-    case 'sourceExited':
-    case 'exclusiveMode':
-    case 'microphoneLost':
-    case 'durationLimitReached':
-    case 'uploadFailed':
-      return 'err';
-    case 'deviceChanged':
-    case 'offline':
-    case 'processCaptureUnavailable':
-      return 'info';
-    default:
-      return 'warn';
-  }
-}
-
 function WarningBanner({ warning, actions }: { warning: Warning; actions: BannerAction[] }) {
   const m = useModel();
   const app = m.status.sourceLabel ?? m.t.sources.wholePc;
   return (
-    <Banner kind={warningKind(warning)} actions={actions}>
+    <Banner kind={warningKind(warning.code)} actions={actions} testId={`warning-${warning.code}`}>
       {warningText(m.t, warning, app, m.status.sourceKind)}
     </Banner>
   );
@@ -510,6 +456,20 @@ async function switchToWholePc(m: Model) {
   try {
     m.applyStatus(await call('switch_source', { source: wholePcSpec(m.t) }));
     m.notify(m.t.recording.switched(m.t.sources.wholePc));
+  } catch (err) {
+    m.fail(err);
+  }
+}
+
+/** «Весь звук ПК» records silence while `app` plays: record the app itself (founder answer 19). */
+async function switchToApp(m: Model, app: AppSource) {
+  try {
+    m.applyStatus(
+      await call('switch_source', {
+        source: { kind: 'processTree', rootPid: app.rootPid, rootStartedAtMs: app.rootStartedAtMs, exeName: app.exeName, label: app.label },
+      }),
+    );
+    m.notify(m.t.recording.switched(app.label));
   } catch (err) {
     m.fail(err);
   }
@@ -548,9 +508,22 @@ async function stopRecording(m: Model) {
 function recordingActions(m: Model, w: Warning): BannerAction[] {
   const { t } = m;
   const hide = { label: t.common.hide, onClick: () => m.dismissWarning(w) };
+  if (offersMicrophonePrivacy(w.code)) {
+    // The microphone cannot be opened or gives no sound: Windows may keep it from desktop apps (founder answer 10).
+    return [
+      { label: t.mic.privacySettings, onClick: () => void openMicrophonePrivacy(call).catch(m.fail) },
+      { label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.microphoneHelp, 16000) },
+      hide,
+    ];
+  }
   switch (w.code) {
     case 'silenceFromSource':
     case 'sourceSilentWhilePlaying':
+      if (m.status.sourceKind === 'systemOutput') {
+        // Already «Весь звук ПК»: the sound plays on another output, so record the app that plays it (answer 19).
+        const apps = appsAllowed(m.caps, m.settings) ? wholePcAlternatives(m.sources) : [];
+        return [...apps.map((app) => ({ label: t.warnings.recordApp(app.label), onClick: () => void switchToApp(m, app) })), hide];
+      }
       return [{ label: t.warnings.switchToWholePc, onClick: () => void switchToWholePc(m) }, hide];
     case 'sourceExited':
       if (m.status.sourceKind === 'systemOutput') {
@@ -560,9 +533,6 @@ function recordingActions(m: Model, w: Warning): BannerAction[] {
         { label: t.common.yes, onClick: () => void continueWithNewWindow(m) },
         { label: t.recording.stop, onClick: () => void stopRecording(m) },
       ];
-    case 'microphoneLost':
-    case 'microphoneSilent':
-      return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.microphoneHelp, 16000) }, hide];
     case 'exclusiveMode':
       return [{ label: t.warnings.howToFix, onClick: () => m.notify(t.warnings.exclusiveHelp, 9000) }, hide];
     case 'lowCredits':
@@ -722,6 +692,8 @@ function Saved({ info }: { info: RecordingInfo }) {
   const errorText = error && stopErrorText(t, error);
   const uploadable = info.durationMs > 0;
   const canUpload = info.state === 'savedLocal' || info.state === 'failed' || info.state === 'interrupted';
+  // Why the upload failed: a sign-in change in the window's words (the session expired, founder answer 30 А).
+  const uploadError = info.state === 'failed' && !error ? uploadErrorText(t, info.lastError) : null;
 
   const rename = async () => {
     const next = title.trim();
@@ -790,11 +762,20 @@ function Saved({ info }: { info: RecordingInfo }) {
             {t.saved.lowSpeech}
           </Banner>
         )}
+        {uploadError && (
+          <p className="err-text" id="savedUploadError">
+            {uploadError}
+          </p>
+        )}
         {!uploadable ? null : !m.account?.signedIn ? (
           <>
-            <span className="muted">{t.saved.signInToUpload}</span>
-            {m.account?.loginAvailable && (
-              <button type="button" className="btn primary" onClick={() => void call('login').catch(m.fail)}>
+            {!uploadError && (
+              <span className="muted" id="savedSignInText">
+                {sessionExpired(m.account) ? t.session.expired : t.saved.signInToUpload}
+              </span>
+            )}
+            {canSignIn(m.account) && (
+              <button type="button" className="btn primary" id="savedSignIn" onClick={m.openSignIn}>
                 {t.saved.signIn}
               </button>
             )}

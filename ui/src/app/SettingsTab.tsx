@@ -1,11 +1,15 @@
 // "Настройки" tab (docs/05 3.5). Every change goes through update_settings (only the changed field).
 import { useState } from 'react';
-import type { Language, LinkTarget } from '../contract/ipc';
+import type { Language, LinkTarget, MicrophoneRole } from '../contract/ipc';
 import { Switch } from './components';
+import { remoteSessionHint, sharedFolderWarning } from './displayRules';
 import { fileName } from './format';
 import { call } from './ipc';
+import { micOptions } from './microphones';
 import { isActive, useModel } from './model';
-import { micLabel } from './RecordTab';
+import { canSignIn, sessionExpired } from './signInRules';
+
+const MIC_ROLES: readonly MicrophoneRole[] = ['communications', 'console'];
 
 const DURATION_HOURS = [1, 2, 3, 4, 6, 8];
 
@@ -51,22 +55,48 @@ export function SettingsTab() {
   };
   const open = (target: LinkTarget) => void call('open_link', { target }).catch(m.fail);
   const hours = Math.round(settings.maxDurationMinutes / 60);
+  const remote = remoteSessionHint(t, m.caps);
+  const shared = sharedFolderWarning(t, settings);
+  const expired = sessionExpired(account);
+  const accountState = account?.signedIn
+    ? t.settings.signedInAs(account.email ?? account.plan ?? t.header.signedIn)
+    : expired
+      ? t.session.expired
+      : t.settings.notSignedIn;
 
   return (
     <main className="content" id="view">
       <p className="sec-title">{t.settings.title}</p>
       <div className="settings">
-        <label className="set column">
-          <span>{t.settings.microphone}</span>
+        <div className="set column">
+          <label htmlFor="micSelSettings">{t.settings.microphone}</label>
+          <select id="micSelSettings" value={settings.microphoneId} onChange={(e) => void m.updateSettings({ microphoneId: e.target.value })}>
+            {micOptions(t, m.microphones, settings.defaultMicrophoneRole).map((option) => (
+              <option key={option.value || 'default'} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          {remote && (
+            <small className="muted" id="remoteHintSettings">
+              {remote}
+            </small>
+          )}
+        </div>
+        <label className="set">
+          <span>
+            {t.settings.micRole}
+            <small className="muted block">{t.settings.micRoleHint}</small>
+          </span>
           <select
-            value={settings.microphoneId}
-            onChange={(e) => void m.updateSettings({ microphoneId: e.target.value })}
-            aria-label={t.settings.microphone}
+            className="compact"
+            id="micRoleSel"
+            value={settings.defaultMicrophoneRole}
+            onChange={(e) => void m.updateSettings({ defaultMicrophoneRole: e.target.value as MicrophoneRole })}
           >
-            <option value="">{t.mic.systemDefault}</option>
-            {m.microphones.map((mic) => (
-              <option key={mic.deviceId} value={mic.deviceId}>
-                {micLabel(t, mic)}
+            {MIC_ROLES.map((role) => (
+              <option key={role} value={role}>
+                {t.mic.roles[role]}
               </option>
             ))}
           </select>
@@ -114,6 +144,11 @@ export function SettingsTab() {
             <span className="muted path" title={settings.recordingsDir}>
               {settings.recordingsDir}
             </span>
+          )}
+          {shared && (
+            <p className="warn-note" id="folderShared" role="note">
+              {shared}
+            </p>
           )}
         </div>
         <Switch label={t.settings.launchAtLogin} checked={settings.launchAtLogin} onChange={(v) => void m.updateSettings({ launchAtLogin: v })} />
@@ -177,16 +212,23 @@ export function SettingsTab() {
           </button>
         </div>
         <div className="set column">
+          {/* Windows lowers other sounds for calls when a recording opens the microphone (founder answer 18). */}
+          <details id="duckingHelp">
+            <summary>{t.settings.duckingTitle}</summary>
+            <p className="muted">{t.settings.duckingText}</p>
+          </details>
+        </div>
+        <div className="set column">
           <span>{t.settings.account}</span>
-          <span className="muted">
-            {account?.signedIn ? t.settings.signedInAs(account.email ?? account.plan ?? t.header.signedIn) : t.settings.notSignedIn}
+          <span className={expired ? 'err-text' : 'muted'} id="accountState">
+            {accountState}
           </span>
           {account?.signedIn ? (
             <button type="button" className="btn" id="logoutBtn" onClick={() => void signOut()}>
               {t.settings.signOut}
             </button>
-          ) : account?.loginAvailable ? (
-            <button type="button" className="btn primary" id="loginBtn" onClick={() => void call('login').catch(m.fail)}>
+          ) : canSignIn(account) ? (
+            <button type="button" className="btn primary" id="loginBtn" onClick={m.openSignIn}>
               {t.settings.signIn}
             </button>
           ) : (

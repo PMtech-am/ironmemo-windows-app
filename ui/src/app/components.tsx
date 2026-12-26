@@ -97,14 +97,24 @@ export interface BannerAction {
   onClick: () => void;
 }
 
-export function Banner({ kind, children, actions = [] }: { kind: 'warn' | 'err' | 'info'; children: ReactNode; actions?: BannerAction[] }) {
+export function Banner({
+  kind,
+  children,
+  actions = [],
+  testId,
+}: {
+  kind: 'warn' | 'err' | 'info';
+  children: ReactNode;
+  actions?: BannerAction[];
+  testId?: string;
+}) {
   return (
-    <div className={`banner ${kind}`} role="alert">
+    <div className={`banner ${kind}`} role="alert" data-testid={testId}>
       <div>{children}</div>
       {actions.length > 0 && (
         <div className="acts">
           {actions.map((a, i) => (
-            <button key={a.label} type="button" className={`btn${i === 0 ? ' primary' : ''}`} onClick={a.onClick}>
+            <button key={`${i}:${a.label}`} type="button" className={`btn${i === 0 ? ' primary' : ''}`} onClick={a.onClick}>
               {a.label}
             </button>
           ))}
@@ -144,6 +154,20 @@ export function useNow(ms: number, active: boolean): number {
     return () => clearInterval(id);
   }, [ms, active]);
   return now;
+}
+
+/**
+ * Wall-clock time (Unix ms) for countdowns to deadlines the shell gives in Unix ms: read at every render, and the
+ * component re-renders every `ms` while `active`.
+ */
+export function useClock(active: boolean, ms = 500): number {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!active) return undefined;
+    const id = setInterval(() => setTick((n) => n + 1), ms);
+    return () => clearInterval(id);
+  }, [ms, active]);
+  return Date.now();
 }
 
 /** Elapsed recording time, interpolated between status snapshots while recording. */

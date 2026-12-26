@@ -1,4 +1,5 @@
 // Russian UI strings (docs/05 sections 3-7). Keys are shared with en.ts through the Dict type.
+import type { MicrophoneRole } from '../contract/ipc';
 
 export function pluralRu(n: number, one: string, few: string, many: string): string {
   const a = Math.abs(n) % 10;
@@ -9,6 +10,8 @@ export function pluralRu(n: number, one: string, few: string, many: string): str
 }
 
 const num = (n: number) => n.toLocaleString('ru-RU');
+
+const micRoles: Record<MicrophoneRole, string> = { communications: 'для связи', console: 'основной' };
 
 export const ru = {
   locale: 'ru-RU',
@@ -63,9 +66,15 @@ export const ru = {
   },
   mic: {
     title: 'Микрофон',
-    systemDefault: 'Микрофон Windows по умолчанию',
+    // Windows has two default microphones: the main one and the one for calls (founder answer 20).
+    roles: micRoles,
+    systemDefault: (role: MicrophoneRole) => `Микрофон Windows по умолчанию (${micRoles[role]})`,
     defaultSuffix: ' · по умолчанию',
+    communicationsSuffix: ' · для связи',
     bluetoothSuffix: ' (Bluetooth)',
+    privacySettings: 'Открыть настройки микрофона Windows',
+    remoteHint:
+      'Это сеанс удалённого рабочего стола: микрофон в нём может не передаваться. Проверьте перенаправление микрофона в настройках подключения.',
     btWarning:
       'Микрофон Bluetooth-гарнитуры переключит её в режим HFP: звук в наушниках станет телефонного качества. Если звонок уже идёт через микрофон гарнитуры — вреда нет.',
     useBuiltin: 'Встроенный микрофон',
@@ -144,7 +153,7 @@ export const ru = {
     openInWeb: 'Открыть в IronMemo',
     newRecording: 'Новая запись',
     signInToUpload: 'Чтобы отправить в IronMemo, войдите в аккаунт.',
-    signIn: 'Войти через браузер',
+    signIn: 'Войти',
     lowSpeech: 'Речи в записи меньше 10 секунд. Отправить всё равно?',
     sendAnyway: 'Отправить всё равно',
     tooShort: 'Слишком короткая запись (меньше 5 с) удалена.',
@@ -180,13 +189,20 @@ export const ru = {
   },
   settings: {
     title: 'Настройки',
-    microphone: 'Микрофон по умолчанию',
+    microphone: 'Микрофон',
+    micRole: 'Микрофон по умолчанию',
+    micRoleHint: 'какой из двух микрофонов Windows записывать',
     preferBuiltin: 'Предпочитать встроенный микрофон',
     vadCompaction: 'Сжимать паузы при отправке',
     folder: 'Папка записей',
     folderOpen: 'Открыть',
     folderChange: 'Изменить',
     folderHint: 'Полный путь к папке на этом компьютере, например D:\\IronMemo',
+    folderShared:
+      'Записи в этой папке могут читать другие пользователи этого ПК. Лучше выбрать личную папку, например в «Документах».',
+    duckingTitle: 'Другие звуки стихают во время записи?',
+    duckingText:
+      'Если при начале записи другие звуки становятся тише, это Windows приглушает их на время звонка. Отключить: Панель управления → Звук → вкладка «Связь» → «Действие не требуется».',
     launchAtLogin: 'Запускать вместе с Windows',
     autoUpload: 'Отправлять автоматически после «Стоп»',
     maxDuration: 'Лимит длительности',
@@ -207,7 +223,7 @@ export const ru = {
     soundCheckButton: 'Проверить',
     diagnosticsDone: (file: string) => `Диагностика сохранена: ${file}`,
     account: 'Аккаунт',
-    signIn: 'Войти через браузер',
+    signIn: 'Войти',
     signOut: 'Выйти из аккаунта',
     signedOut: 'Вы вышли из аккаунта',
     loginUnavailable: 'Вход недоступен в этой сборке — запись и экспорт работают локально.',
@@ -223,10 +239,9 @@ export const ru = {
     dialog: 'Первый запуск',
     step: (n: number) => `Шаг ${n} из 3`,
     step1Title: 'Шаг 1. Вход',
-    step1Text: 'Войдите, чтобы отправлять записи в IronMemo. Вход идёт в вашем браузере, пароль приложение не видит.',
-    login: 'Войти через браузер',
+    step1Text:
+      'Войдите, чтобы отправлять записи в IronMemo: подтвердите вход в браузере или введите код из письма. Пароль приложение не видит.',
     continueLocal: 'Продолжить без аккаунта',
-    waitingLogin: 'Завершите вход в открывшемся браузере…',
     loginUnavailable: 'Вход пока недоступен в этой сборке — можно работать локально.',
     signedIn: 'Вход выполнен',
     step2Title: 'Шаг 2. Проверка звука',
@@ -256,8 +271,12 @@ export const ru = {
   },
   warnings: {
     silenceFromSource: (app: string) => `Нет звука от ${app} уже 20 с. Возможно, звонок идёт в другом приложении.`,
+    silenceFromSourcePc: '«Весь звук ПК» не слышит звука уже 20 с. Возможно, звонок играет на другом устройстве вывода.',
     sourceSilentWhilePlaying: (app: string) =>
       `${app} играет звук, но захват приложения молчит. Выберите другое приложение или «Весь звук ПК».`,
+    sourceSilentWhilePlayingPc:
+      'Звук играет на другом устройстве вывода, а «Весь звук ПК» записывает тишину. Выберите это устройство вывода в настройках звука Windows или запишите само приложение звонка.',
+    recordApp: (app: string) => `Записывать ${app}`,
     sourceExited: (app: string) => `${app} закрыт. Продолжить запись с новым окном ${app}?`,
     outputLost: 'Устройство вывода звука пропало. Микрофон пишется дальше, а звук собеседников вернётся сам, когда устройство появится.',
     deviceChanged: 'Устройство звука переключено, запись идёт.',
@@ -282,7 +301,8 @@ export const ru = {
     lowOutputVolume: 'Громкость Windows очень низкая — собеседники могут записаться слишком тихо. Прибавьте громкость.',
     microphoneClipping:
       'Микрофон перегружен — голос может хрипеть. Уменьшите уровень микрофона в настройках звука Windows.',
-    diskNotResponding: 'Диск с записями не отвечает. Проверьте диск или папку с записями.',
+    diskNotResponding:
+      'Диск с записями не отвечает: пока он молчит, часть звука может не сохраниться. Проверьте диск или папку с записями.',
     switchToWholePc: 'Весь звук ПК',
     howToFix: 'Как исправить',
     retryNow: 'Повторить сейчас',
@@ -330,6 +350,88 @@ export const ru = {
     selfTestRunning: 'Проверка уже идёт. Дождитесь её окончания.',
     selfTestCooldown: 'Эта проверка только что прошла. Повторить её можно через несколько секунд.',
   },
+  // Sign-in (founder answer 13; research F.4-F.6). Plain words: the person never reads the protocol names.
+  signIn: {
+    title: 'Вход в IronMemo',
+    close: 'Закрыть',
+    choose: 'Способ входа',
+    methods: {
+      browser: 'Подтвердить в браузере',
+      emailCode: 'Войти по коду из письма',
+      oauth: 'Войти на сайте IronMemo',
+    },
+    starting: 'Открываю браузер…',
+    browserTitle: 'Подтвердите вход в браузере',
+    browserHint: 'В браузере открылась страница IronMemo: войдите там в свой аккаунт, если она попросит, и подтвердите вход.',
+    browserStuck: 'Страница не просит подтвердить вход? Войдите на app.ironmemo.com и нажмите «Открыть браузер ещё раз».',
+    oauthTitle: 'Завершите вход в браузере',
+    oauthHint: 'Войдите на открывшейся странице IronMemo и вернитесь сюда.',
+    expiresIn: (clock: string) => `Запрос действует ещё ${clock}`,
+    connectionLost: 'Связь с IronMemo прервалась. Жду подтверждения дальше.',
+    openAgain: 'Открыть браузер ещё раз',
+    useEmail: 'Войти по коду из письма',
+    cancel: 'Отмена',
+    tryAgain: 'Попробовать снова',
+    back: 'Назад',
+    emailLabel: 'E-mail',
+    newAccount: 'Нет аккаунта? Он будет создан для этого e-mail.',
+    terms: 'Условия использования',
+    privacy: 'Политика конфиденциальности',
+    sendCode: 'Получить код',
+    codeSentTo: (email: string) => `Код отправлен на ${email}.`,
+    noEmail: 'Письма нет? Проверьте папку «Спам».',
+    codeLabel: (digits: number | null) =>
+      digits === null ? 'Код из письма' : `Код из письма (${digits} ${pluralRu(digits, 'цифра', 'цифры', 'цифр')})`,
+    submit: 'Войти',
+    resend: 'Отправить код ещё раз',
+    resendIn: (clock: string) => `Отправить код ещё раз через ${clock}`,
+    sendNew: 'Отправить новый код',
+    changeEmail: 'Изменить e-mail',
+    startAgain: 'Начать заново',
+    secondFactor: 'Введите код из приложения-аутентификатора или резервный код',
+    signedInAs: (email: string) => `Вход выполнен: ${email}`,
+    signedIn: 'Вход выполнен',
+    openWebApp: 'Открыть app.ironmemo.com',
+    noAttempt: 'Этот вход уже закончился или отменён. Начните заново.',
+    errors: {
+      invalidEmail: 'Введите корректный адрес e-mail.',
+      invalidCode: 'Код не подходит. Проверьте последнее письмо.',
+      invalidSecondFactor: 'Код не подходит. Проверьте код в приложении-аутентификаторе или введите резервный код.',
+      attemptsLeft: (n: number) => `Осталось попыток: ${n}.`,
+      codeExpired: 'Срок действия кода истёк. Отправьте новый.',
+      tooManyAttempts: (time: string) => `Слишком много попыток. Повторите через ${time}.`,
+      tooManyAttemptsLater: 'Слишком много попыток. Повторите позже.',
+      tooManyAttemptsNow: 'Слишком много попыток. Теперь можно повторить.',
+      rateLimited: (time: string) => `Слишком много запросов кода. Повторите через ${time}.`,
+      rateLimitedLater: 'Слишком много запросов кода. Повторите позже.',
+      rateLimitedNow: 'Слишком много запросов кода. Теперь можно запросить новый.',
+      declined: 'Вход отклонён в браузере.',
+      linkExpired: 'Запрос на вход устарел. Начните заново.',
+      deviceMismatch: 'Подтверждение из браузера не дошло до приложения. Попробуйте снова или войдите по коду из письма.',
+      guestAccount: 'Войдите в браузере в свой аккаунт IronMemo (не как гость) и попробуйте снова.',
+      accountDisabled: 'Этот аккаунт отключён. Обратитесь в поддержку IronMemo.',
+      registrationClosed: 'Создать новый аккаунт сейчас нельзя.',
+      finishOnWeb: 'Завершите настройку аккаунта на app.ironmemo.com и войдите здесь.',
+      unavailable: 'Этот способ входа сейчас недоступен. Попробуйте другой.',
+      network: 'Нет связи с IronMemo. Проверьте интернет и попробуйте снова.',
+      unexpected: 'Не удалось войти. Попробуйте снова.',
+    },
+  },
+  // The sign-in expired (founder answer 30 А).
+  session: {
+    expired: 'Сессия истекла. Войдите снова, чтобы отправлять записи.',
+    signIn: 'Войти',
+  },
+  // Uploads parked by a sign-in change (`lastError`, displayRules.ts uploadErrorText).
+  uploadErrors: {
+    sessionExpired: 'Сессия истекла. Войдите и нажмите «Отправить в IronMemo», чтобы отправить эту запись.',
+    accountChanged:
+      'Вход в аккаунт сменился во время отправки. Проверьте, какой аккаунт открыт, и нажмите «Отправить в IronMemo», чтобы отправить запись.',
+    signedOut: 'Вы вышли из аккаунта. Войдите и нажмите «Отправить в IronMemo», чтобы отправить запись.',
+    signedIn: 'Вы вошли в аккаунт. Нажмите «Отправить в IronMemo», чтобы отправить запись в аккаунт, который открыт сейчас.',
+  },
+  // Units of a wait ("Повторите через 4 мин 30 с").
+  units: { hours: 'ч', minutes: 'мин', seconds: 'с' },
   indicator: {
     label: 'Индикатор записи',
     rec: 'REC',

@@ -1,8 +1,11 @@
 // English UI strings; same keys as ru.ts.
+import type { MicrophoneRole } from '../contract/ipc';
 import type { Dict } from './ru';
 
 const num = (n: number) => n.toLocaleString('en-US');
 const s = (n: number, one: string, many: string) => (Math.abs(n) === 1 ? one : many);
+
+const micRoles: Record<MicrophoneRole, string> = { communications: 'for calls', console: 'main' };
 
 export const en: Dict = {
   locale: 'en-US',
@@ -56,9 +59,14 @@ export const en: Dict = {
   },
   mic: {
     title: 'Microphone',
-    systemDefault: 'Windows default microphone',
+    roles: micRoles,
+    systemDefault: (role: MicrophoneRole) => `Windows default microphone (${micRoles[role]})`,
     defaultSuffix: ' · default',
+    communicationsSuffix: ' · for calls',
     bluetoothSuffix: ' (Bluetooth)',
+    privacySettings: 'Open Windows microphone settings',
+    remoteHint:
+      'This is a remote desktop session: the microphone may not be passed through. Check microphone redirection in the connection’s settings.',
     btWarning:
       'Using the Bluetooth headset microphone switches the headset to HFP: audio in the headphones becomes phone quality. If the call already uses the headset microphone, nothing changes.',
     useBuiltin: 'Built-in microphone',
@@ -137,7 +145,7 @@ export const en: Dict = {
     openInWeb: 'Open in IronMemo',
     newRecording: 'New recording',
     signInToUpload: 'Sign in to upload to IronMemo.',
-    signIn: 'Sign in with the browser',
+    signIn: 'Sign in',
     lowSpeech: 'The recording has less than 10 seconds of speech. Upload anyway?',
     sendAnyway: 'Upload anyway',
     tooShort: 'Recording too short (under 5 s) — deleted.',
@@ -173,13 +181,20 @@ export const en: Dict = {
   },
   settings: {
     title: 'Settings',
-    microphone: 'Default microphone',
+    microphone: 'Microphone',
+    micRole: 'Default microphone',
+    micRoleHint: 'which of the two Windows default microphones to record',
     preferBuiltin: 'Prefer the built-in microphone',
     vadCompaction: 'Compress pauses when uploading',
     folder: 'Recordings folder',
     folderOpen: 'Open',
     folderChange: 'Change',
     folderHint: 'Full path to a folder on this computer, for example D:\\IronMemo',
+    folderShared:
+      'Other users of this PC can read the recordings in this folder. Better choose a private folder, for example in Documents.',
+    duckingTitle: 'Other sounds get quieter during a recording?',
+    duckingText:
+      'If other sounds get quieter when a recording starts, Windows is lowering them for calls. To turn that off: Control Panel → Sound → Communications tab → “Do nothing”.',
     launchAtLogin: 'Start with Windows',
     autoUpload: 'Upload automatically after “Stop”',
     maxDuration: 'Duration limit',
@@ -200,7 +215,7 @@ export const en: Dict = {
     soundCheckButton: 'Check',
     diagnosticsDone: (file: string) => `Diagnostics saved: ${file}`,
     account: 'Account',
-    signIn: 'Sign in with the browser',
+    signIn: 'Sign in',
     signOut: 'Sign out',
     signedOut: 'Signed out',
     loginUnavailable: 'Sign-in is not available in this build — recording and export work locally.',
@@ -216,10 +231,9 @@ export const en: Dict = {
     dialog: 'First run',
     step: (n: number) => `Step ${n} of 3`,
     step1Title: 'Step 1. Sign in',
-    step1Text: 'Sign in to upload recordings to IronMemo. Sign-in happens in your browser; the app never sees your password.',
-    login: 'Sign in with the browser',
+    step1Text:
+      'Sign in to upload recordings to IronMemo: confirm in your browser or enter a code from an e-mail. The app never sees your password.',
     continueLocal: 'Continue without an account',
-    waitingLogin: 'Finish signing in in the browser…',
     loginUnavailable: 'Sign-in is not available in this build yet — you can work locally.',
     signedIn: 'Signed in',
     step2Title: 'Step 2. Sound check',
@@ -249,8 +263,12 @@ export const en: Dict = {
   },
   warnings: {
     silenceFromSource: (app: string) => `No sound from ${app} for 20 s. The call may be running in another app.`,
+    silenceFromSourcePc: '“All PC audio” has heard no sound for 20 s. The call may be playing on another output device.',
     sourceSilentWhilePlaying: (app: string) =>
       `${app} is playing sound but its capture is silent. Choose another app or “All PC audio”.`,
+    sourceSilentWhilePlayingPc:
+      'Sound is playing on another output device while “All PC audio” records silence. Choose that output in the Windows sound settings, or record the call app itself.',
+    recordApp: (app: string) => `Record ${app}`,
     sourceExited: (app: string) => `${app} closed. Continue recording with the new ${app} window?`,
     outputLost: 'The sound output device disappeared. The microphone is still recorded; the others come back by themselves when the device returns.',
     deviceChanged: 'The audio device switched; recording continues.',
@@ -275,7 +293,8 @@ export const en: Dict = {
     lowOutputVolume: 'The Windows volume is very low, so the other side may be recorded too quietly. Turn the volume up.',
     microphoneClipping:
       'The microphone is overloaded and your voice may distort. Lower the microphone level in the Windows sound settings.',
-    diskNotResponding: 'The recordings drive is not responding. Check the drive or the recordings folder.',
+    diskNotResponding:
+      'The recordings drive is not responding: some sound may be lost until it answers. Check the drive or the recordings folder.',
     switchToWholePc: 'All PC audio',
     howToFix: 'How to fix',
     retryNow: 'Retry now',
@@ -323,6 +342,84 @@ export const en: Dict = {
     selfTestRunning: 'A test is already running. Wait for it to finish.',
     selfTestCooldown: 'This test ran a moment ago. Try again in a few seconds.',
   },
+  signIn: {
+    title: 'Sign in to IronMemo',
+    close: 'Close',
+    choose: 'How to sign in',
+    methods: {
+      browser: 'Confirm in the browser',
+      emailCode: 'Sign in with an e-mail code',
+      oauth: 'Sign in on the IronMemo website',
+    },
+    starting: 'Opening the browser…',
+    browserTitle: 'Confirm the sign-in in your browser',
+    browserHint: 'Your browser opened an IronMemo page: sign in to your account there if it asks, then confirm the sign-in.',
+    browserStuck: 'The page does not ask you to confirm? Sign in at app.ironmemo.com, then press “Open the browser again”.',
+    oauthTitle: 'Finish signing in in the browser',
+    oauthHint: 'Sign in on the IronMemo page that opened, then come back here.',
+    expiresIn: (clock: string) => `The request is valid for ${clock} more`,
+    connectionLost: 'The connection to IronMemo was lost. Still waiting for the confirmation.',
+    openAgain: 'Open the browser again',
+    useEmail: 'Use an e-mail code instead',
+    cancel: 'Cancel',
+    tryAgain: 'Try again',
+    back: 'Back',
+    emailLabel: 'E-mail',
+    newAccount: 'No account yet? One will be created for this e-mail.',
+    terms: 'Terms of Service',
+    privacy: 'Privacy Policy',
+    sendCode: 'Send the code',
+    codeSentTo: (email: string) => `We sent a code to ${email}.`,
+    noEmail: 'No e-mail? Check the spam folder.',
+    codeLabel: (digits: number | null) => (digits === null ? 'Code from the e-mail' : `Code from the e-mail (${digits} ${s(digits, 'digit', 'digits')})`),
+    submit: 'Sign in',
+    resend: 'Send the code again',
+    resendIn: (clock: string) => `Send the code again in ${clock}`,
+    sendNew: 'Send a new code',
+    changeEmail: 'Change e-mail',
+    startAgain: 'Start again',
+    secondFactor: 'Enter the code from your authenticator app, or a backup code',
+    signedInAs: (email: string) => `Signed in as ${email}`,
+    signedIn: 'Signed in',
+    openWebApp: 'Open app.ironmemo.com',
+    noAttempt: 'This sign-in has ended or was cancelled. Start again.',
+    errors: {
+      invalidEmail: 'Enter a valid e-mail address.',
+      invalidCode: 'That code is not right. Check the latest e-mail.',
+      invalidSecondFactor: 'That code is not right. Check the code in your authenticator app, or enter a backup code.',
+      attemptsLeft: (n: number) => `${n} ${s(n, 'attempt', 'attempts')} left.`,
+      codeExpired: 'The code has expired. Send a new one.',
+      tooManyAttempts: (time: string) => `Too many attempts. Try again in ${time}.`,
+      tooManyAttemptsLater: 'Too many attempts. Try again later.',
+      tooManyAttemptsNow: 'Too many attempts. You can try again now.',
+      rateLimited: (time: string) => `Too many codes requested. Try again in ${time}.`,
+      rateLimitedLater: 'Too many codes requested. Try again later.',
+      rateLimitedNow: 'Too many codes requested. You can request a new one now.',
+      declined: 'Sign-in was declined in the browser.',
+      linkExpired: 'The sign-in request has expired. Start again.',
+      deviceMismatch: 'The browser confirmation did not reach this app. Try again or use an e-mail code.',
+      guestAccount: 'Sign in to your IronMemo account in the browser (not as a guest), then try again.',
+      accountDisabled: 'This account is disabled. Contact IronMemo support.',
+      registrationClosed: 'New accounts cannot be created right now.',
+      finishOnWeb: 'Finish setting up your account at app.ironmemo.com, then sign in here.',
+      unavailable: 'This sign-in method is unavailable right now. Try the other one.',
+      network: 'No connection to IronMemo. Check the internet and try again.',
+      unexpected: 'Sign-in failed. Try again.',
+    },
+  },
+  session: {
+    expired: 'Your session has expired. Sign in again to upload.',
+    signIn: 'Sign in',
+  },
+  uploadErrors: {
+    // The engine's texts say "Upload"; the window names its button, as the Russian texts do.
+    sessionExpired: 'Your session has expired. Sign in and press “Upload to IronMemo” to send this recording.',
+    accountChanged:
+      'The sign-in changed during the upload. Check which account is signed in and press “Upload to IronMemo” to send this recording.',
+    signedOut: 'Signed out. Sign in and press “Upload to IronMemo” to send this recording.',
+    signedIn: 'You signed in. Press “Upload to IronMemo” to send this recording to the account that is signed in now.',
+  },
+  units: { hours: 'h', minutes: 'min', seconds: 's' },
   indicator: {
     label: 'Recording indicator',
     rec: 'REC',

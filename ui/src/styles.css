@@ -857,6 +857,107 @@ kbd {
   cursor: pointer;
 }
 
+/* ---- sign-in (founder answer 13): the sheet, and the same steps inside the first-run dialog ---- */
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sheet-head .gear {
+  font-size: 20px;
+  line-height: 1;
+}
+
+/* The sheet takes keyboard focus when it opens; the ring belongs to its controls. */
+.sheet:focus {
+  outline: none;
+}
+
+.si {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.si h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--fg-strong);
+}
+
+.si .acts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* The methods side by side; one alone, or a third one, takes the whole row. */
+.si-methods {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.si-method {
+  height: auto;
+  min-height: 48px;
+  padding: 6px 8px;
+  line-height: 1.25;
+  white-space: normal;
+  /* Even lines: "Sign in with an / e-mail code" rather than a break inside "e-mail". */
+  text-wrap: balance;
+}
+
+.si-method:only-child,
+.si-method:nth-child(3):last-child {
+  grid-column: 1 / -1;
+}
+
+.si-countdown,
+.si-sent {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.input.code {
+  height: 38px;
+  font-family: var(--mono);
+  font-size: 18px;
+  letter-spacing: 0.18em;
+  text-align: center;
+}
+
+/* ---- notes in Settings: the shared recordings folder (33), the ducking help (18) ---- */
+.warn-note {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--warn-fg);
+  background: var(--warn-bg);
+  border: 1px solid #fcd34d;
+  border-radius: var(--r-md);
+}
+
+details summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+
+details summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+details p {
+  margin: 6px 0 0;
+  line-height: 1.45;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bar i,
   .switch,
