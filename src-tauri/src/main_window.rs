@@ -87,7 +87,7 @@ pub fn show(app: &AppHandle, state: &AppState, view: Option<View>) -> Result<(),
         }
         return Ok(());
     }
-    let initial = view.unwrap_or(if state.settings.get().onboarding_completed { View::Home } else { View::Onboarding });
+    let initial = view.unwrap_or(if state.settings.snapshot().onboarding_completed { View::Home } else { View::Onboarding });
     let config = app
         .config()
         .app

@@ -210,7 +210,7 @@ pub async fn export_recording(state: State<'_, Shared>, request: ExportRequest) 
     blocking(move || {
         validate_id(&request.recording_id)?;
         let services = state.services()?;
-        let dir = crate::paths::exports_dir(Path::new(&state.settings.get().recordings_dir));
+        let dir = crate::paths::exports_dir(Path::new(&state.settings.snapshot().recordings_dir));
         Ok(services.exporter.export(&request.recording_id, request.format, &dir)?)
     })
     .await
@@ -271,8 +271,9 @@ pub async fn open_recordings_folder(app: AppHandle, state: State<'_, Shared>, id
                 state.services()?.history.recording_dir(&id)?.ok_or_else(|| not_found("recording folder not found"))?
             }
             None => {
-                let dir = PathBuf::from(state.settings.get().recordings_dir);
-                std::fs::create_dir_all(&dir).map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
+                let dir = PathBuf::from(state.settings.snapshot().recordings_dir);
+                crate::folder_acl::create_private_dir_all(&dir)
+                    .map_err(|e| crate::error::io("the recordings folder could not be created", &e))?;
                 dir
             }
         };
@@ -284,7 +285,10 @@ pub async fn open_recordings_folder(app: AppHandle, state: State<'_, Shared>, id
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, Shared>) -> Result<Settings, IpcError> {
-    Ok(state.settings.get())
+    // Reading the settings reads the recordings folder's permissions (recordingsDirShared): file system work, so it
+    // runs off the async runtime like the other commands that touch the disk.
+    let state = state.inner().clone();
+    blocking(move || Ok(state.settings.get())).await
 }
 
 #[tauri::command]

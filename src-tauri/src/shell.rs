@@ -81,7 +81,8 @@ pub fn run() {
 fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = paths::resolve_data_dir(std::env::var_os(paths::DATA_DIR_ENV), app.path().app_local_data_dir().ok())
         .ok_or("no folder for app data")?;
-    std::fs::create_dir_all(&data_dir)?;
+    // Missing folders are created owner-only; an existing one is left as it is (founder answer 33).
+    crate::folder_acl::create_private_dir_all(&data_dir)?;
     let paths = Paths::new(data_dir);
     let guard = logging::init(&paths.logs_dir());
     app.manage(LogGuard(Mutex::new(guard)));
@@ -298,7 +299,7 @@ pub(crate) fn sync_autostart_at_start(settings: &SettingsStore, autostart: &dyn 
         tracing::warn!("settings.json could not be read: start with Windows is left as it is in this run");
         return AutostartSync::SkippedSettingsUnread;
     }
-    sync_autostart_with(autostart, settings.get().launch_at_login)
+    sync_autostart_with(autostart, settings.snapshot().launch_at_login)
 }
 
 /// Make Windows match the setting at start-up. An elevated run touches nothing (D114): an entry written now would land
@@ -450,7 +451,7 @@ impl SettingsEffects for AppEffects<'_> {
     }
 
     fn create_folder(&self, dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)
+        crate::folder_acl::create_private_dir_all(dir)
     }
 }
 
@@ -563,7 +564,7 @@ pub(crate) fn run_self_test_with(
         return Err(invalid_state("self-tests cannot run during a recording"));
     }
     let pass = gate.try_begin(kind, Instant::now())?;
-    let microphone_role = state.settings.get().default_microphone_role;
+    let microphone_role = state.settings.snapshot().default_microphone_role;
     let outcome = self_test::run(services.platform.as_ref(), kind, device_id, microphone_role, state.events.as_ref())?;
     drop(pass);
     let result = outcome.result;
