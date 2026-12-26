@@ -6,7 +6,11 @@
 //!   runs the "plays but capture is silent" detector.
 //! - System output: loopback of a render endpoint in its shared-mode mix format; a surround layout is
 //!   folded into stereo by its channel mask. Without an endpoint id the worker records the output that
-//!   carries the call (see [`crate::output`]) and moves when the call audio moves.
+//!   carries the call (see [`crate::output`]: activity class, then audibility from the session meters) and
+//!   moves when the call audio moves. The worker reads the endpoint's mute and volume every 100 ms (polling;
+//!   no `IAudioEndpointVolumeCallback`, whose notifications would arrive on another thread), compensates the
+//!   volume ([`crate::compensation`]), reports both through `conditions()`, and flags "another output plays
+//!   while the recorded one is silent" ([`crate::detect::SilentOutputDetector`]) as protected audio.
 //! - Microphone: a capture endpoint in its shared-mode mix format (no autoconvert, never exclusive). A
 //!   microphone that stops delivering packets without an error is reported as lost, so it is reopened.
 //!
@@ -23,13 +27,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use audio_pipeline::{AudioBlock, BlockFlags, CaptureSource, PipelineError, Result, SourceHealth, SourceSpec, StreamFormat};
+use audio_pipeline::{
+    AudioBlock, BlockFlags, CaptureSource, PipelineError, Result, SourceConditions, SourceHealth, SourceSpec, StreamFormat,
+};
 use wasapi::{
     AudioCaptureClient, AudioClient, BufferInfo, Device, DeviceEnumerator, Direction, DisconnectReason, EventCallbacks, EventRegistration,
     Handle, Role, SampleType, StreamMode, WasapiError, WaveFormat,
 };
 use windows::core::w;
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
+use windows::Win32::Media::Audio::{ENDPOINT_HARDWARE_SUPPORT_METER, ENDPOINT_HARDWARE_SUPPORT_MUTE, ENDPOINT_HARDWARE_SUPPORT_VOLUME};
+use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
 
 use super::clock::qpc_now_ns;
@@ -38,10 +47,14 @@ use super::devices::{endpoint_muted, resolve_endpoint, wasapi_error, wasapi_fail
 use super::process::{process_snapshot, ProcessHandle};
 use super::sessions::{render_sessions, Session};
 use crate::apps::ProcessTable;
+use crate::compensation::{gain_to_db, peak, Compensator, EndpointReading};
 use crate::convert::{append_f32, downmix_to_stereo, stereo_downmix_gains, PcmLayout};
-use crate::detect::SilentCaptureDetector;
+use crate::detect::{SilentCaptureDetector, SilentOutputDetector, SESSION_PLAYING_PEAK};
 use crate::hresult::{AudioFailure, DisconnectCause};
-use crate::output::{activity_of_owner, choose_output, should_move, OutputActivity, OutputCandidate};
+use crate::output::{
+    activity_of_owner, audibility_matters, build_candidates, choose_output, should_move, OutputActivity, OutputCandidate, OutputEndpoint,
+    SessionObservation,
+};
 
 /// Blocks buffered between the worker and `read` (one WASAPI packet each, ~10 ms): about 2.5 s.
 const BLOCK_QUEUE: usize = 256;
@@ -82,10 +95,19 @@ const OUTPUT_CHECK: Duration = Duration::from_millis(1_500);
 const OUTPUT_MOVE_CONFIRMATIONS: u8 = 2;
 /// How often a source opened on the default device checks whether the default changed.
 const DEFAULT_DEVICE_CHECK: Duration = Duration::from_millis(500);
-/// Session meter sampling interval (process sources).
+/// Session meter sampling interval (process sources; all outputs' sessions for a system-output source).
 const METER_SAMPLE: Duration = Duration::from_millis(50);
-/// Detector evaluation window (process sources).
+/// Detector evaluation window (process sources and the silent-output detector of system-output sources).
 const DETECTOR_WINDOW: Duration = Duration::from_millis(250);
+/// How often a system-output source reads its endpoint's mute and volume (the brief's "at most every 100 ms";
+/// a volume change reaches the compensation within this plus its 20 ms ramp).
+const VOLUME_POLL: Duration = Duration::from_millis(100);
+/// How often a system-output source opened by id re-reads the sessions of all outputs for the silent-output
+/// detector (a source without an id does so at each [`OUTPUT_CHECK`]).
+const OUTPUT_SESSIONS_REFRESH: Duration = OUTPUT_CHECK;
+/// How long the session meters are read when a system output opens without an id while two or more outputs
+/// tie on the most call-like class (audibility then decides the first choice).
+const OPEN_LISTEN: Duration = Duration::from_millis(400);
 /// Re-enumeration of the target tree's sessions (the app may start playing or spawn children later). A
 /// refresh takes a process snapshot (tens of ms), so it is far rarer than the meter sampling.
 const SESSION_REFRESH: Duration = Duration::from_secs(3);
@@ -171,11 +193,13 @@ impl Fatal {
     }
 }
 
-/// State the worker publishes for `health()`.
+/// State the worker publishes for `health()` and `conditions()`.
 #[derive(Debug, Default)]
 struct Shared {
     fatal: Mutex<Option<Fatal>>,
     protected_audio: AtomicBool,
+    /// Mute, volume and compensation of a system-output source; `None` for other sources (the default).
+    conditions: Mutex<Option<SourceConditions>>,
 }
 
 impl Shared {
@@ -185,6 +209,14 @@ impl Shared {
 
     fn set_fatal(&self, fatal: Fatal) {
         *self.fatal.lock().unwrap_or_else(PoisonError::into_inner) = Some(fatal);
+    }
+
+    fn conditions(&self) -> Option<SourceConditions> {
+        *self.conditions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_conditions(&self, conditions: SourceConditions) {
+        *self.conditions.lock().unwrap_or_else(PoisonError::into_inner) = Some(conditions);
     }
 }
 
@@ -360,6 +392,12 @@ impl CaptureSource for WasapiSource {
         }
         SourceHealth::Ok
     }
+
+    /// A system-output source reports the recorded output's mute and volume and the compensation applied now
+    /// (published by the worker at open and then at least every 100 ms); other sources keep the default.
+    fn conditions(&mut self) -> SourceConditions {
+        self.shared.conditions().unwrap_or_default()
+    }
 }
 
 impl Drop for WasapiSource {
@@ -435,6 +473,8 @@ fn run_worker(
             return;
         }
     };
+    // The conditions are known from the open on (the engine may poll before the start).
+    stream.publish_conditions(shared);
     if ready.send(Ok(stream.format())).is_err() {
         return;
     }
@@ -582,6 +622,21 @@ impl Stream {
         Fatal::from_failure(self.resolve(wasapi_failure(error)), self.context)
     }
 
+    /// The output watch of a system-output stream (`None` for microphones and process loopback).
+    fn output_watch(&mut self) -> Option<&mut OutputWatch> {
+        match &mut self.monitor {
+            Monitor::Endpoint(monitor) => monitor.output.as_deref_mut(),
+            Monitor::Process(_) => None,
+        }
+    }
+
+    /// Hand the current conditions of a system-output stream to `conditions()`.
+    fn publish_conditions(&mut self, shared: &Shared) {
+        if let Some(output) = self.output_watch() {
+            output.publish(shared);
+        }
+    }
+
     fn capture_loop(
         &mut self,
         commands: &Receiver<Command>,
@@ -612,7 +667,7 @@ impl Stream {
                 self.check_stall(started, Instant::now())?;
             }
             match &mut self.monitor {
-                Monitor::Endpoint(monitor) => monitor.check()?,
+                Monitor::Endpoint(monitor) => monitor.check(shared)?,
                 Monitor::Process(monitor) => monitor.tick(shared),
             }
         }
@@ -646,6 +701,10 @@ impl Stream {
                     return true;
                 }
                 let duration_ns = frames as u64 * 1_000_000_000 / rate;
+                if let Some(output) = self.output_watch() {
+                    // Stream time passes for the compensation's ramp as well.
+                    output.advance(frames as u64);
+                }
                 let block = AudioBlock {
                     samples: vec![0.0; frames * usize::from(self.out_channels())],
                     channels: self.out_channels(),
@@ -713,6 +772,8 @@ impl Stream {
         let channels = self.out_channels();
         let sample_rate = self.layout.sample_rate;
         let mut samples = Vec::with_capacity(frames * usize::from(channels));
+        // Peak of the device's own channels (before a surround fold), for the compensation's proof.
+        let mut raw_peak = 0.0;
         if info.flags.silent {
             // WASAPI says to ignore the data of a silent packet; zeros (not raw 0x00 bytes, which would be
             // -1.0 for unsigned 8-bit PCM) are written instead.
@@ -720,9 +781,15 @@ impl Stream {
         } else if let Some(gains) = &self.downmix {
             let mut interleaved = Vec::with_capacity(frames * usize::from(self.layout.channels));
             append_f32(&self.layout, &self.raw[..frames * self.layout.block_align], &mut interleaved);
+            raw_peak = peak(&interleaved);
             downmix_to_stereo(&interleaved, gains, &mut samples);
         } else {
             append_f32(&self.layout, &self.raw[..frames * self.layout.block_align], &mut samples);
+            raw_peak = peak(&samples);
+        }
+        let context = self.context;
+        if let Some(output) = self.output_watch() {
+            output.compensate(&mut samples, channels, raw_peak, context);
         }
         let duration_ns = frames as u64 * 1_000_000_000 / u64::from(sample_rate);
         let qpc_valid = !info.flags.timestamp_error && info.timestamp != 0;
@@ -865,14 +932,14 @@ fn open_endpoint_client(
         Follow::CallOutput { .. } => pick_call_output(&enumerator, context)?,
         _ => resolve_endpoint(&enumerator, flow, device_id, role)?,
     };
-    if flow == Direction::Render && endpoint_muted(&device) == Some(true) {
-        // Not an error (the user may unmute at any time), but the recording stays silent until then.
-        tracing::warn!("{context}: the output device is muted, its loopback is digital silence until it is unmuted");
-    }
     let opened_id = device.get_id().map_err(|e| wasapi_error(context, &e))?;
     let mut client = device.get_iaudioclient().map_err(|e| wasapi_error(context, &e))?;
     let mix = client.get_mixformat().map_err(|e| wasapi_error(context, &e))?;
     let layout = layout_of(&mix)?;
+    let output = (flow == Direction::Render).then(|| {
+        let ranks = matches!(follow, Follow::CallOutput { .. });
+        Box::new(OutputWatch::new(&device, &enumerator, layout.sample_rate, ranks, context))
+    });
     let disconnect = Arc::new(AtomicU8::new(0));
     let monitor = EndpointMonitor {
         context,
@@ -885,6 +952,7 @@ fn open_endpoint_client(
         disconnect,
         events: None,
         last_default_check: Instant::now(),
+        output,
     };
     // A render endpoint initialised for capture gets AUDCLNT_STREAMFLAGS_LOOPBACK from wasapi.
     let mode = StreamMode::EventsShared { autoconvert: false, buffer_duration_hns: BUFFER_HNS };
@@ -941,55 +1009,180 @@ struct EndpointMonitor {
     disconnect: Arc<AtomicU8>,
     events: Option<EventRegistration>,
     last_default_check: Instant,
+    /// Loopback of an output: its mute, volume and compensation, and the meters of all outputs (`None` for a
+    /// microphone).
+    output: Option<Box<OutputWatch>>,
 }
 
-/// Every active render endpoint with its default roles and the most call-like active session on it.
-fn output_candidates(enumerator: &DeviceEnumerator) -> Vec<OutputCandidate> {
+/// An active session of another process on a render endpoint: its owner's class and its peak meter.
+struct MeteredSession {
+    endpoint_id: String,
+    activity: OutputActivity,
+    meter: Option<IAudioMeterInformation>,
+    /// The meter showed sound (above [`SESSION_PLAYING_PEAK`]) since the window was last taken.
+    audible: bool,
+}
+
+/// Class of the application that owns the session of `pid`: its root process's executable (`Other` when the
+/// process table could not be read).
+fn owner_activity(table: Option<&ProcessTable>, pid: u32) -> OutputActivity {
+    let Some(table) = table else { return OutputActivity::Other };
+    let root = table.find_root(pid);
+    match table.get(root).or_else(|| table.get(pid)) {
+        Some(entry) => activity_of_owner(&entry.exe_name, entry.package_family.as_deref()),
+        None => OutputActivity::Other,
+    }
+}
+
+/// Active sessions of other processes on every render endpoint, with their meters. With `classify` the owners'
+/// root executables give the class (a process snapshot, tens of ms, taken only when something plays); without,
+/// every session counts as [`OutputActivity::Other`].
+fn metered_sessions(enumerator: &DeviceEnumerator, classify: bool) -> Vec<MeteredSession> {
+    let own_pid = std::process::id();
+    let sessions: Vec<Session> =
+        render_sessions(enumerator, true).into_iter().filter(|s| s.active && s.pid != 0 && s.pid != own_pid).collect();
+    let table = if classify && !sessions.is_empty() { process_snapshot(false).ok().map(ProcessTable::new) } else { None };
+    sessions
+        .into_iter()
+        .filter_map(|session| {
+            let activity = if classify { owner_activity(table.as_ref(), session.pid) } else { OutputActivity::Other };
+            Some(MeteredSession { endpoint_id: session.endpoint_id?, activity, meter: session.meter, audible: false })
+        })
+        .collect()
+}
+
+/// Every active render endpoint with its default roles and its mute.
+fn render_endpoints(enumerator: &DeviceEnumerator) -> Vec<OutputEndpoint> {
     let default_id = |role| enumerator.get_default_device_for_role(Direction::Render, role).ok().and_then(|d| d.get_id().ok());
     let console = default_id(Role::Console);
     let communications = default_id(Role::Communications);
-    let own_pid = std::process::id();
-    let sessions: Vec<Session> =
-        render_sessions(enumerator, false).into_iter().filter(|s| s.active && s.pid != 0 && s.pid != own_pid).collect();
-    // The owners' executables are needed only when something plays.
-    let table = if sessions.is_empty() { None } else { process_snapshot(false).ok().map(ProcessTable::new) };
-    let owner_activity = |pid: u32| -> OutputActivity {
-        let Some(table) = table.as_ref() else { return OutputActivity::Other };
-        let root = table.find_root(pid);
-        match table.get(root).or_else(|| table.get(pid)) {
-            Some(entry) => activity_of_owner(&entry.exe_name, entry.package_family.as_deref()),
-            None => OutputActivity::Other,
-        }
-    };
     let Ok(collection) = enumerator.get_device_collection(Direction::Render) else { return Vec::new() };
-    let mut out = Vec::new();
-    for device in (&collection).into_iter().flatten() {
-        let Ok(id) = device.get_id() else { continue };
-        let activity = sessions
-            .iter()
-            .filter(|s| s.endpoint_id.as_deref() == Some(id.as_str()))
-            .map(|s| owner_activity(s.pid))
-            .max()
-            .unwrap_or(OutputActivity::Silent);
-        out.push(OutputCandidate {
-            is_console_default: console.as_deref() == Some(id.as_str()),
-            is_communications_default: communications.as_deref() == Some(id.as_str()),
-            activity,
-            id,
-        });
+    (&collection)
+        .into_iter()
+        .flatten()
+        .filter_map(|device| {
+            let id = device.get_id().ok()?;
+            Some(OutputEndpoint {
+                is_console_default: console.as_deref() == Some(id.as_str()),
+                is_communications_default: communications.as_deref() == Some(id.as_str()),
+                muted: endpoint_muted(&device) == Some(true),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// The sessions of every output and their meters, read every [`METER_SAMPLE`]: which sessions were audible since
+/// the window was last taken, and the highest peak on the unmuted outputs other than the recorded one.
+struct OutputMeters {
+    classify: bool,
+    endpoints: Vec<OutputEndpoint>,
+    sessions: Vec<MeteredSession>,
+    last_refresh: Instant,
+    last_sample: Instant,
+    other_peak: Option<f32>,
+}
+
+impl OutputMeters {
+    fn new(enumerator: &DeviceEnumerator, classify: bool) -> Self {
+        let now = Instant::now();
+        let mut meters =
+            Self { classify, endpoints: Vec::new(), sessions: Vec::new(), last_refresh: now, last_sample: now, other_peak: None };
+        meters.refresh(enumerator);
+        meters
     }
-    out
+
+    /// A fresh look at the endpoints and their sessions (audibility starts over).
+    fn refresh(&mut self, enumerator: &DeviceEnumerator) {
+        self.endpoints = render_endpoints(enumerator);
+        self.sessions = metered_sessions(enumerator, self.classify);
+        self.last_refresh = Instant::now();
+    }
+
+    /// Read every session meter once. The peaks of sessions on unmuted endpoints other than `recorded` count for
+    /// the silent-output detector.
+    fn sample(&mut self, recorded: Option<&str>) {
+        let endpoints = &self.endpoints;
+        let mut other_peak = self.other_peak;
+        for session in &mut self.sessions {
+            let Some(meter) = session.meter.as_ref() else { continue };
+            // SAFETY: a read on a meter created on this thread's apartment.
+            let Ok(peak) = (unsafe { meter.GetPeakValue() }) else { continue };
+            if peak > SESSION_PLAYING_PEAK {
+                session.audible = true;
+            }
+            let elsewhere = recorded.is_some_and(|id| session.endpoint_id != id);
+            let muted = endpoints.iter().any(|e| e.id == session.endpoint_id && e.muted);
+            if elsewhere && !muted {
+                other_peak = Some(other_peak.map_or(peak, |p| p.max(peak)));
+            }
+        }
+        self.other_peak = other_peak;
+    }
+
+    /// The highest peak on the other outputs since the previous call.
+    fn take_other_peak(&mut self) -> Option<f32> {
+        self.other_peak.take()
+    }
+
+    /// The candidates as heard since the last refresh.
+    fn candidates(&self) -> Vec<OutputCandidate> {
+        let observations: Vec<SessionObservation> = self
+            .sessions
+            .iter()
+            .map(|s| SessionObservation { endpoint_id: s.endpoint_id.clone(), activity: s.activity, audible: s.audible })
+            .collect();
+        build_candidates(&self.endpoints, &observations)
+    }
+
+    /// The candidates of a running ranking: the classes from a fresh look at the sessions, the audibility from what
+    /// the meters showed since the previous take (by endpoint and class); the next window starts with it.
+    fn take_window(&mut self, enumerator: &DeviceEnumerator) -> Vec<OutputCandidate> {
+        let heard: HashSet<(String, OutputActivity)> =
+            self.sessions.iter().filter(|s| s.audible).map(|s| (s.endpoint_id.clone(), s.activity)).collect();
+        self.refresh(enumerator);
+        let observations: Vec<SessionObservation> = self
+            .sessions
+            .iter()
+            .map(|s| SessionObservation {
+                audible: heard.contains(&(s.endpoint_id.clone(), s.activity)),
+                endpoint_id: s.endpoint_id.clone(),
+                activity: s.activity,
+            })
+            .collect();
+        build_candidates(&self.endpoints, &observations)
+    }
+}
+
+/// The candidates a fresh choice sees: every output with the classes of its sessions; their meters are read
+/// every [`METER_SAMPLE`] for `listen` when audibility could change the answer ([`audibility_matters`]), or in
+/// any case with `always_listen`. Must run in an MTA.
+pub(crate) fn sample_candidates(enumerator: &DeviceEnumerator, listen: Duration, always_listen: bool) -> Vec<OutputCandidate> {
+    let mut meters = OutputMeters::new(enumerator, true);
+    if !always_listen && !audibility_matters(&meters.candidates()) {
+        return meters.candidates();
+    }
+    let started = Instant::now();
+    loop {
+        meters.sample(None);
+        if started.elapsed() + METER_SAMPLE > listen {
+            break;
+        }
+        std::thread::sleep(METER_SAMPLE);
+    }
+    meters.candidates()
 }
 
 /// The render endpoint "Весь звук ПК" records when no id is given: the one that carries the call
 /// ([`choose_output`]); the console default when the list cannot be read.
 fn pick_call_output(enumerator: &DeviceEnumerator, context: &str) -> Result<Device> {
-    let candidates = output_candidates(enumerator);
+    let candidates = sample_candidates(enumerator, OPEN_LISTEN, false);
     if let Some(chosen) = choose_output(&candidates).map(|i| &candidates[i]) {
         if !chosen.is_console_default {
             tracing::info!(
-                "{context}: recording the output that carries the call ({:?}, communications default: {})",
+                "{context}: recording the output that carries the call ({:?}, audible: {}, communications default: {})",
                 chosen.activity,
+                chosen.audible,
                 chosen.is_communications_default
             );
         }
@@ -998,6 +1191,152 @@ fn pick_call_output(enumerator: &DeviceEnumerator, context: &str) -> Result<Devi
         }
     }
     resolve_endpoint(enumerator, Direction::Render, None, Role::Console)
+}
+
+/// Loopback of an output endpoint ("Весь звук ПК"): the endpoint's mute and volume, their compensation, the
+/// sessions and meters of every output, and the "another output plays, the recorded one is silent" detector.
+/// Lives on the worker thread with the stream's other COM objects.
+struct OutputWatch {
+    /// The recorded endpoint's volume interface; only `Get*` calls (the source never changes a setting, D18).
+    volume: Option<IAudioEndpointVolume>,
+    last_volume_read: Instant,
+    compensator: Compensator,
+    meters: OutputMeters,
+    /// The ranking of a source without an id takes the meters' windows; otherwise they are refreshed here.
+    ranks: bool,
+    detector: SilentOutputDetector,
+    window_start: Instant,
+    window_sum_squares: f64,
+    window_samples: u64,
+    published: Option<SourceConditions>,
+}
+
+impl OutputWatch {
+    fn new(device: &Device, enumerator: &DeviceEnumerator, sample_rate: u32, ranks: bool, context: &str) -> Self {
+        // SAFETY: activation on an endpoint owned by this thread's apartment; the interface stays on this thread
+        // and is released with the watch.
+        let volume: Option<IAudioEndpointVolume> = match unsafe { device.as_immdevice().Activate(CLSCTX_ALL, None) } {
+            Ok(volume) => Some(volume),
+            Err(error) => {
+                tracing::warn!("{context}: the output's volume cannot be read ({error}); its loopback is not compensated");
+                None
+            }
+        };
+        if let Some(volume) = &volume {
+            // SAFETY: a read on the interface activated above.
+            match unsafe { volume.QueryHardwareSupport() } {
+                Ok(mask) => tracing::info!(
+                    "{context}: the output reports hardware support {mask:#x} (volume {}, mute {}, meter {}); the compensation \
+                     follows the reported volume either way",
+                    mask & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0,
+                    mask & ENDPOINT_HARDWARE_SUPPORT_MUTE != 0,
+                    mask & ENDPOINT_HARDWARE_SUPPORT_METER != 0
+                ),
+                Err(error) => tracing::debug!("{context}: QueryHardwareSupport failed: {error}"),
+            }
+        }
+        let now = Instant::now();
+        let mut watch = Self {
+            volume,
+            last_volume_read: now,
+            compensator: Compensator::new(sample_rate),
+            meters: OutputMeters::new(enumerator, ranks),
+            ranks,
+            detector: SilentOutputDetector::new(),
+            window_start: now,
+            window_sum_squares: 0.0,
+            window_samples: 0,
+            published: None,
+        };
+        watch.read_endpoint(context);
+        let reading = watch.compensator.reading();
+        if reading.muted == Some(true) {
+            // Not an error (the user may unmute at any time), but the recording stays silent until then.
+            tracing::warn!("{context}: the output device is muted, its loopback is digital silence until it is unmuted");
+        }
+        tracing::info!(
+            "{context}: output volume {:?} dB, compensated by {:.2} dB",
+            reading.volume_db,
+            gain_to_db(watch.compensator.target())
+        );
+        watch
+    }
+
+    /// Read the recorded endpoint's mute and volume.
+    fn read_endpoint(&mut self, context: &str) {
+        self.last_volume_read = Instant::now();
+        let Some(volume) = &self.volume else { return };
+        // SAFETY: reads on an interface activated on this thread.
+        let reading = unsafe {
+            EndpointReading { muted: volume.GetMute().ok().map(|muted| muted.as_bool()), volume_db: volume.GetMasterVolumeLevel().ok() }
+        };
+        let before = self.compensator.reading();
+        if reading != before && before != EndpointReading::default() {
+            tracing::debug!("{context}: output {before:?} -> {reading:?}");
+        }
+        self.compensator.set_reading(reading);
+    }
+
+    /// Compensate one block ([`Compensator::process`]) and add it to the detector's window.
+    fn compensate(&mut self, samples: &mut [f32], channels: u16, raw_peak: f32, context: &str) {
+        if self.compensator.proof_threshold().is_some_and(|threshold| raw_peak > threshold) {
+            // A peak the known volume cannot explain: read the endpoint again first (the volume may just have gone
+            // up) before the block counts as proof that the tap sits before the volume.
+            self.read_endpoint(context);
+        }
+        if let Some(factor) = self.compensator.process(samples, usize::from(channels), raw_peak) {
+            tracing::info!(
+                "{context}: a raw peak of {raw_peak:.4} is more than the output volume (factor {factor:.4}) lets through: \
+                 the loopback tap sits before the volume, no compensation for the rest of this stream"
+            );
+        }
+        self.window_sum_squares += samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>();
+        self.window_samples += samples.len() as u64;
+    }
+
+    /// Stream time without packets (the silence the loopback hands out).
+    fn advance(&mut self, frames: u64) {
+        self.compensator.advance(frames);
+    }
+
+    /// Periodic work: the endpoint reading, the meters, the detector window and the published conditions.
+    fn tick(&mut self, now: Instant, enumerator: &DeviceEnumerator, recorded: &str, shared: &Shared, context: &str) {
+        if now.saturating_duration_since(self.last_volume_read) >= VOLUME_POLL {
+            self.read_endpoint(context);
+            self.publish(shared);
+        }
+        if !self.ranks && now.saturating_duration_since(self.meters.last_refresh) >= OUTPUT_SESSIONS_REFRESH {
+            self.meters.refresh(enumerator);
+        }
+        if now.saturating_duration_since(self.meters.last_sample) >= METER_SAMPLE {
+            self.meters.last_sample = now;
+            self.meters.sample(Some(recorded));
+        }
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed >= DETECTOR_WINDOW {
+            let rms = if self.window_samples == 0 { 0.0 } else { (self.window_sum_squares / self.window_samples as f64).sqrt() as f32 };
+            let was = self.detector.flagged();
+            let flagged = self.detector.update(elapsed, rms, self.meters.take_other_peak());
+            if flagged && !was {
+                tracing::warn!("{context}: another output plays while the recorded one has been silent for 5 s");
+            } else if was && !flagged {
+                tracing::info!("{context}: the recorded output has sound again, or the other output fell silent");
+            }
+            shared.protected_audio.store(flagged, Ordering::Relaxed);
+            self.window_start = now;
+            self.window_sum_squares = 0.0;
+            self.window_samples = 0;
+        }
+    }
+
+    /// Hand the current conditions to `conditions()` when they changed.
+    fn publish(&mut self, shared: &Shared) {
+        let conditions = self.compensator.conditions();
+        if self.published != Some(conditions) {
+            shared.set_conditions(conditions);
+            self.published = Some(conditions);
+        }
+    }
 }
 
 impl EndpointMonitor {
@@ -1038,11 +1377,14 @@ impl EndpointMonitor {
     }
 
     /// Periodic checks while running.
-    fn check(&mut self) -> std::result::Result<(), Fatal> {
+    fn check(&mut self, shared: &Shared) -> std::result::Result<(), Fatal> {
         if let Some(cause) = self.disconnect_cause() {
             // The session is gone: a lost device unless the reason says exclusive-mode override.
             let failure = AudioFailure::DeviceLost.refined_by(Some(cause));
             return Err(Fatal::from_failure(failure, self.context));
+        }
+        if let Some(output) = self.output.as_deref_mut() {
+            output.tick(Instant::now(), &self.enumerator, &self.device_id, shared, self.context);
         }
         match self.follow {
             Follow::Fixed => {}
@@ -1069,17 +1411,31 @@ impl EndpointMonitor {
         Ok(())
     }
 
-    /// Another output now carries the call better than the one being recorded ([`should_move`]).
-    fn better_output_exists(&self) -> bool {
-        let candidates = output_candidates(&self.enumerator);
+    /// Another output now carries the call better than the one being recorded ([`should_move`]): the classes
+    /// of a fresh look at the sessions, the audibility heard by the meters since the previous check.
+    fn better_output_exists(&mut self) -> bool {
+        let Some(output) = self.output.as_deref_mut() else { return false };
+        let candidates = output.meters.take_window(&self.enumerator);
         let Some(best) = choose_output(&candidates).map(|i| &candidates[i]) else { return false };
         let current = candidates.iter().find(|c| c.id == self.device_id).cloned().unwrap_or(OutputCandidate {
             id: self.device_id.clone(),
             is_console_default: false,
             is_communications_default: false,
             activity: OutputActivity::Silent,
+            audible: false,
         });
-        should_move(&current, best)
+        let moving = should_move(&current, best);
+        if moving {
+            tracing::debug!(
+                "{}: {:?} (audible: {}) elsewhere beats {:?} (audible: {}) here",
+                self.context,
+                best.activity,
+                best.audible,
+                current.activity,
+                current.audible
+            );
+        }
+        moving
     }
 }
 

@@ -7,6 +7,10 @@
 //! tone-player exclusive --secs N                    holds the default output in exclusive mode (plays silence)
 //! ```
 //!
+//! `play` and `idle` take `--device <endpoint id>` to render on that active output instead of the default one,
+//! or `--role communications` to render on the Windows communications default the way a meeting app does
+//! (`--role console`, the default, is the default output).
+//!
 //! stdout, one line each: `PLAYING pid=<pid>` / `IDLE pid=<pid>` / `EXCLUSIVE-OK pid=<pid> ...` once the
 //! stream runs, then `DONE`. When the device refuses exclusive mode the helper prints a line starting with
 //! `EXCLUSIVE-REFUSED` and exits with code 3. Usage errors exit with 2, other failures with 1.
@@ -30,9 +34,9 @@ mod helper {
     use std::time::{Duration, Instant};
 
     use capture_win::hresult::{hresult_hex, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED};
-    use capture_win::render::{render_tone, ToneSpec, MAX_TONE};
+    use capture_win::render::{render_tone_on, ToneSpec, MAX_TONE};
     use wasapi::{
-        calculate_period_100ns, initialize_mta, Device, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
+        calculate_period_100ns, initialize_mta, Device, DeviceEnumerator, Direction, Role, SampleType, StreamMode, WasapiError, WaveFormat,
     };
     use windows::Win32::Media::Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED;
 
@@ -41,21 +45,45 @@ mod helper {
     const EXIT_USAGE: i32 = 2;
     const EXIT_REFUSED: i32 = 3;
 
-    const USAGE: &str = "usage: tone-player play [--freq HZ] [--amp 0..1] [--secs S] | idle [--secs S] | exclusive [--secs S]";
+    const USAGE: &str = "usage: tone-player play [--freq HZ] [--amp 0..1] [--secs S] [--device ID | --role console|communications] \
+                         | idle [--secs S] [--device ID | --role console|communications] | exclusive [--secs S]";
 
     struct Args {
         mode: String,
         frequency_hz: f32,
         amplitude: f32,
         duration: Duration,
+        /// Output endpoint to render on (`None` = the Windows default output for `role`).
+        device_id: Option<String>,
+        role: Role,
     }
 
     fn parse(args: Vec<String>) -> Result<Args, String> {
         let mut iter = args.into_iter();
         let mode = iter.next().ok_or_else(|| USAGE.to_string())?;
-        let mut parsed = Args { mode, frequency_hz: 1_000.0, amplitude: 0.1, duration: Duration::from_secs(10) };
+        let mut parsed =
+            Args { mode, frequency_hz: 1_000.0, amplitude: 0.1, duration: Duration::from_secs(10), device_id: None, role: Role::Console };
         while let Some(flag) = iter.next() {
             let value = iter.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            if matches!(flag.as_str(), "--device" | "--role") && parsed.mode == "exclusive" {
+                return Err(format!("{flag} is for play and idle\n{USAGE}"));
+            }
+            match (flag.as_str(), value.as_str()) {
+                ("--device", _) => {
+                    parsed.device_id = Some(value);
+                    continue;
+                }
+                ("--role", "console") => {
+                    parsed.role = Role::Console;
+                    continue;
+                }
+                ("--role", "communications") => {
+                    parsed.role = Role::Communications;
+                    continue;
+                }
+                ("--role", other) => return Err(format!("--role: '{other}' is neither console nor communications")),
+                _ => {}
+            }
             let number: f64 = value.parse().map_err(|_| format!("{flag}: '{value}' is not a number"))?;
             match flag.as_str() {
                 "--freq" => parsed.frequency_hz = number as f32,
@@ -92,12 +120,14 @@ mod helper {
             return EXIT_FAILED;
         }
         let pid = std::process::id();
+        let output = (args.device_id.as_deref(), args.role);
         match args.mode.as_str() {
             "play" => tone(
+                output,
                 &ToneSpec { frequency_hz: args.frequency_hz, amplitude: args.amplitude, duration: args.duration },
                 &format!("PLAYING pid={pid}"),
             ),
-            "idle" => tone(&ToneSpec { frequency_hz: 0.0, amplitude: 0.0, duration: args.duration }, &format!("IDLE pid={pid}")),
+            "idle" => tone(output, &ToneSpec { frequency_hz: 0.0, amplitude: 0.0, duration: args.duration }, &format!("IDLE pid={pid}")),
             "exclusive" => exclusive(args.duration),
             other => {
                 eprintln!("unknown mode {other}\n{USAGE}");
@@ -106,8 +136,8 @@ mod helper {
         }
     }
 
-    fn tone(spec: &ToneSpec, ready_line: &str) -> i32 {
-        match render_tone(spec, &mut || say(ready_line)) {
+    fn tone((device_id, role): (Option<&str>, Role), spec: &ToneSpec, ready_line: &str) -> i32 {
+        match render_tone_on(device_id, role, spec, &mut || say(ready_line)) {
             Ok(()) => {
                 say("DONE");
                 EXIT_OK

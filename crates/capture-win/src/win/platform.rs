@@ -1,5 +1,5 @@
 //! `AudioPlatform` for Windows: capability probe, source enumeration, opening of capture sources and the
-//! small OS services the engine needs (clock, free disk space, keep-awake, test tone).
+//! small OS services the engine needs (clock, free disk space, keep-awake, test tone, the default output's id).
 //!
 //! Calls that touch COM run on a short-lived helper thread with its own MTA (`run_in_mta`), so the caller
 //! (possibly a UI thread in an STA) never shares an apartment with a WASAPI object.
@@ -10,17 +10,19 @@ use std::time::Duration;
 
 use audio_pipeline::ipc::{AppSource, MicrophoneInfo, MicrophoneRole, PlatformCapabilities, ProcessCaptureSupport, SourceSpec};
 use audio_pipeline::{AudioPlatform, CaptureSource, PipelineError, Result, PROCESS_CAPTURE_MIN_BUILD_EXPERIMENTAL};
-use wasapi::DeviceEnumerator;
+use wasapi::{DeviceEnumerator, Direction, Role};
 
 use super::clock::qpc_now_ns;
 use super::com::run_in_mta;
-use super::devices::{list_microphones, system_output_available, wasapi_error};
+use super::devices::{list_microphones, system_output_available, wasapi_error, wasapi_failure};
 use super::power::{self, HighQos, PowerRequest};
 use super::process::{file_description, file_name, process_snapshot, OpenProcessError, ProcessHandle};
 use super::render::{render_tone, ToneSpec};
 use super::sessions::render_sessions;
-use super::source::{Plan, WasapiSource};
+use super::source::{sample_candidates, Plan, WasapiSource};
 use crate::apps::{exe_stem, filetime_to_unix_ms, group_sources, known_app_label, ProcessTable, SessionEntry};
+use crate::hresult::AudioFailure;
+use crate::output::OutputCandidate;
 use crate::{os, process_capture_support};
 
 /// The WASAPI implementation of [`AudioPlatform`].
@@ -213,6 +215,33 @@ impl AudioPlatform for WindowsAudioPlatform {
         let spec = ToneSpec { frequency_hz, amplitude, duration };
         spec.validate()?;
         run_in_mta("capture-win-tone", || render_tone(&spec, &mut || {}))
+    }
+
+    fn default_output_id(&self) -> Result<Option<String>> {
+        run_in_mta("capture-win-default-output", default_output_id)
+    }
+}
+
+/// Endpoint id of the console default render endpoint: the device [`render_tone`] (and so `play_test_tone`)
+/// plays on. `Ok(None)` when Windows has no default output (no active render endpoint). Must run in an MTA.
+fn default_output_id() -> Result<Option<String>> {
+    let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error("audio device enumerator", &e))?;
+    match enumerator.get_default_device_for_role(Direction::Render, Role::Console) {
+        Ok(device) => device.get_id().map(Some).map_err(|e| wasapi_error("default output id", &e)),
+        Err(error) if wasapi_failure(&error) == AudioFailure::NotFound => Ok(None),
+        Err(error) => Err(wasapi_error("default output device", &error)),
+    }
+}
+
+impl WindowsAudioPlatform {
+    /// The candidates «Весь звук ПК» without an endpoint id chooses from ([`crate::output::choose_output`]):
+    /// every active output with its default roles and mute, the most call-like class of its sessions, and whether
+    /// one of those sessions was audible while their meters were read every 50 ms for `listen`.
+    pub fn output_candidates(&self, listen: Duration) -> Result<Vec<OutputCandidate>> {
+        run_in_mta("capture-win-outputs", move || {
+            let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error("audio device enumerator", &e))?;
+            Ok(sample_candidates(&enumerator, listen, true))
+        })
     }
 }
 

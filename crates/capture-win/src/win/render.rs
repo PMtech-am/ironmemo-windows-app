@@ -1,13 +1,14 @@
-//! Shared-mode rendering of a test tone (or digital silence) on the default output device. Used by
-//! `AudioPlatform::play_test_tone` (onboarding self-test) and by the `tone-player` test helper.
+//! Shared-mode rendering of a test tone (or digital silence) on the default output device or an output named by
+//! its endpoint id. Used by `AudioPlatform::play_test_tone` (onboarding self-test) and by the `tone-player` test
+//! helper.
 
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
 use audio_pipeline::{PipelineError, Result};
-use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{DeviceEnumerator, Direction, Role, SampleType, StreamMode, WaveFormat};
 
-use super::devices::wasapi_error;
+use super::devices::{resolve_endpoint, wasapi_error};
 
 /// Render rate; the audio engine converts to the device rate (autoconvert).
 const RATE: u32 = 48_000;
@@ -102,10 +103,17 @@ impl SineSource {
 /// heard. `on_started` runs once, right after the stream started. COM (MTA) must be initialised on the
 /// calling thread, and every object created here stays on it.
 pub fn render_tone(spec: &ToneSpec, on_started: &mut dyn FnMut()) -> Result<()> {
+    render_tone_on(None, Role::Console, spec, on_started)
+}
+
+/// [`render_tone`] on the active output endpoint `device_id` names, or without an id on the Windows default
+/// output for `role` (`Role::Console`: the endpoint `AudioPlatform::default_output_id` names;
+/// `Role::Communications`: the stream a meeting app opens).
+pub fn render_tone_on(device_id: Option<&str>, role: Role, spec: &ToneSpec, on_started: &mut dyn FnMut()) -> Result<()> {
     spec.validate()?;
     let context = "test tone";
     let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error(context, &e))?;
-    let device = enumerator.get_default_device(Direction::Render).map_err(|e| wasapi_error(context, &e))?;
+    let device = resolve_endpoint(&enumerator, Direction::Render, device_id, role)?;
     let mut client = device.get_iaudioclient().map_err(|e| wasapi_error(context, &e))?;
     let format = WaveFormat::new(32, 32, SampleType::Float, RATE as usize, CHANNELS, None);
     client

@@ -1,16 +1,20 @@
 //! capture-win — Windows (WASAPI) implementation of `audio_pipeline::AudioPlatform` / `CaptureSource`.
 //!
 //! - [`WindowsAudioPlatform`]: per-process loopback by root PID tree (build-gated, PID-reuse checked),
-//!   device loopback of an output device ("system output"), microphones with Bluetooth / built-in flags
-//!   read from device properties, session meters for the "plays but capture is silent" detector, explicit
-//!   exclusive-mode and device-lost errors, keep-awake, free disk space and a test tone.
+//!   device loopback of an output device ("system output") that reports the output's mute and volume and
+//!   compensates the volume, microphones with both Windows default marks and Bluetooth / built-in flags read
+//!   from device properties, session meters for the "plays but capture is silent" detectors and the
+//!   audibility of each output, explicit exclusive-mode and device-lost errors, keep-awake, free disk space,
+//!   the default output's id and a test tone.
 //! - Pure, OS-independent logic (unit-tested without audio hardware): [`apps`] (root-process grouping),
-//!   [`classify`] (microphone classes), [`convert`] (sample formats, surround-to-stereo fold), [`detect`]
-//!   (silent-capture detector), [`hresult`] (HRESULT to error mapping), [`output`] (which output
-//!   endpoint "Весь звук ПК" records).
+//!   [`classify`] (microphone classes), [`compensation`] (volume compensation of device loopback),
+//!   [`convert`] (sample formats, surround-to-stereo fold), [`detect`] (silent-capture and silent-output
+//!   detectors), [`hresult`] (HRESULT to error mapping), [`output`] (which output endpoint "Весь звук ПК"
+//!   records).
 
 pub mod apps;
 pub mod classify;
+pub mod compensation;
 pub mod convert;
 pub mod detect;
 pub mod hresult;
