@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use audio_pipeline::ipc::{
-    AppEvent, Hotkeys, IpcError, LoginMethod, LoginPhase, LoginState, Phase, ProcessCaptureSupport, SelfTestKind, SelfTestResult, Settings,
+    AppEvent, Hotkeys, IpcError, LoginMethod, LoginState, Phase, ProcessCaptureSupport, SelfTestKind, SelfTestResult, Settings,
     SettingsPatch,
 };
 use audio_pipeline::EventSink;
@@ -18,10 +18,13 @@ use tauri_plugin_opener::OpenerExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::auth::http::{TokenEndpoint, TokenGrant, UreqTokenEndpoint};
-use crate::auth::token_store::{platform_backend, TokenStore};
-use crate::auth::{AuthError, AuthManager, DeepLinkOutcome, OAuthConfig};
+use crate::auth::login::SignInServices;
+use crate::auth::signin::{self, LoginHost};
+use crate::auth::stapel::{StapelApi, StapelClient};
+use crate::auth::token_store::{platform_backend, RefreshRoutes, TokenStore};
+use crate::auth::{auth_base_from_environment, AuthError, AuthManager, OAuthConfig, TokenKind};
 use crate::credits::CreditsWatch;
-use crate::error::{internal, invalid_argument, invalid_state, unsupported};
+use crate::error::{internal, invalid_argument, invalid_state};
 use crate::events::{EventMemory, RememberingSink, TauriEventSink};
 use crate::os::MACHINE_RUN_KEY;
 use crate::paths::{self, Paths};
@@ -101,10 +104,13 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let store = SettingsStore::open(paths.settings_file(), &settings::default_settings(&recordings_default));
     let current = store.get();
 
+    // Founder answer 35: a release build reads only the sign-in values baked in at build time.
     let oauth = OAuthConfig::from_environment();
     let endpoint = oauth.as_ref().map(|c| Arc::new(UreqTokenEndpoint::new(&c.token_url, &c.client_id)) as Arc<dyn TokenEndpoint>);
-    let tokens = Arc::new(TokenStore::new(platform_backend(), endpoint));
-    tracing::info!(sign_in_available = oauth.is_some(), "sign-in configuration loaded");
+    let stapel = auth_base_from_environment().map(|base| Arc::new(StapelClient::new(base)) as Arc<dyn StapelApi>);
+    let routes = RefreshRoutes { stapel: stapel.clone(), oauth: endpoint.clone() };
+    let tokens = Arc::new(TokenStore::new(platform_backend(), Some(Arc::new(routes))));
+    tracing::info!(sign_in_server = stapel.is_some(), oauth = oauth.is_some(), "sign-in configuration loaded");
 
     let (reactor, reactor_rx) = ReactorHandle::channel();
     let memory = Arc::new(EventMemory::default());
@@ -133,6 +139,15 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         quitting: AtomicBool::new(false),
         auto_upload: Mutex::default(),
     });
+    state.auth.configure(SignInServices { stapel, oauth: endpoint });
+    // A renewal the server refused removed the sign-in: the window shows "signed out", or "session expired" (founder
+    // answer 30). The store holds the state weakly, so neither keeps the other alive.
+    let weak = Arc::downgrade(&state);
+    state.tokens.set_session_notifier(Arc::new(move || {
+        if let Some(state) = weak.upgrade() {
+            state.events.emit(AppEvent::Account(account::snapshot(&state)));
+        }
+    }));
     app.manage(state.clone());
 
     let lang = i18n::resolve(current.language);
@@ -156,15 +171,14 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     sync_autostart_at_start(&state.settings, &PluginAutostart { app });
 
-    if state.tokens.is_signed_in() {
-        let background = state.clone();
-        let spawned = std::thread::Builder::new().name("account-refresh".to_string()).spawn(move || {
-            let snapshot = account::refresh(&background);
-            background.events.emit(AppEvent::Account(snapshot));
-        });
-        if let Err(err) = spawned {
-            tracing::warn!(error = %err, "account refresh thread could not start");
-        }
+    // The sign-in server's capabilities (the methods on offer) and, when signed in, the account numbers.
+    let background = state.clone();
+    let spawned = std::thread::Builder::new().name("account-refresh".to_string()).spawn(move || {
+        let snapshot = account::refresh(&background);
+        background.events.emit(AppEvent::Account(snapshot));
+    });
+    if let Err(err) = spawned {
+        tracing::warn!(error = %err, "account refresh thread could not start");
     }
 
     if !std::env::args().any(|a| a == AUTOSTART_ARG) {
@@ -330,58 +344,44 @@ pub fn handle_deep_link(app: &AppHandle, raw: &str) {
 }
 
 fn deep_link_worker(app: &AppHandle, raw: &str) {
-    let Some(state) = shared_state(app) else {
-        return;
-    };
-    match state.auth.handle_callback(raw, Instant::now()) {
-        DeepLinkOutcome::Ignored => tracing::info!("unsupported deep link"),
-        DeepLinkOutcome::NoPendingLogin => tracing::info!("sign-in callback ignored: no sign-in in progress"),
-        DeepLinkOutcome::StateMismatch => tracing::warn!("sign-in callback rejected: it does not belong to this sign-in"),
-        DeepLinkOutcome::Denied(reason) => {
-            tracing::info!(reason = %reason, "sign-in cancelled or refused by the server");
-            state.events.emit(AppEvent::Account(account::snapshot(&state)));
-        }
-        DeepLinkOutcome::Callback { code, verifier } => finish_login(app, &state, &code, &verifier),
+    if let Some(state) = shared_state(app) {
+        signin::handle_deep_link(&state, &login_host(app), raw);
     }
 }
 
-fn finish_login(app: &AppHandle, state: &AppState, code: &str, verifier: &str) {
-    let exchanged = state.tokens.endpoint().ok_or(AuthError::NotConfigured).and_then(|endpoint| {
-        let grant = endpoint.exchange_code(code, verifier)?;
-        keep_grant(state, &grant)
-    });
-    match exchanged {
-        Ok(()) => {
-            tracing::info!("signed in");
-            if state.settings.get().local_mode && state.tokens.is_signed_in() {
-                if let Err(err) = state.settings.update(|s| s.local_mode = false) {
-                    tracing::warn!(error = %err, "local mode could not be switched off after sign-in");
-                }
+/// The window side of a sign-in: the system browser through the opener, and the main window.
+struct AppLoginHost(AppHandle);
+
+impl LoginHost for AppLoginHost {
+    fn open_browser(&self, url: &str) -> Result<(), String> {
+        // The opener's error may quote the URL, which holds the QR key: it is not passed on.
+        self.0.opener().open_url(url, None::<&str>).map_err(|_| "the browser could not be opened".to_string())
+    }
+
+    fn show_main_window(&self) {
+        if let Some(state) = shared_state(&self.0) {
+            if let Err(err) = main_window::show(&self.0, &state, None) {
+                tracing::debug!(error = %err, "main window could not be shown after sign-in");
             }
-            let snapshot = account::refresh(state);
-            state.events.emit(AppEvent::Account(snapshot));
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "sign-in failed");
-            state.events.emit(AppEvent::Account(account::snapshot(state)));
-        }
-    }
-    if let Err(err) = main_window::show(app, state, None) {
-        tracing::debug!(error = %err, "main window could not be shown after sign-in");
     }
 }
 
-/// Keep a new sign-in (the code exchange now, a QR sign-in later). The uploads still waiting may have been meant for
-/// another account, so they are parked before the new credential is written and again after it, with no upload
-/// starting in between (decisions D47, D69); an upload in flight stops with the sign-in message once the store moves
-/// the account generation.
-pub(crate) fn keep_grant(state: &AppState, grant: &TokenGrant) -> Result<(), AuthError> {
+fn login_host(app: &AppHandle) -> Arc<dyn LoginHost> {
+    Arc::new(AppLoginHost(app.clone()))
+}
+
+/// Keep a new sign-in of `kind` (a browser confirmation, an e-mail code, an OAuth code exchange). The uploads still
+/// waiting may have been meant for another account, so they are parked before the new credential is written and again
+/// after it, with no upload starting in between (decisions D47, D69); an upload in flight stops with the sign-in message
+/// once the store moves the account generation.
+pub(crate) fn keep_grant(state: &AppState, kind: TokenKind, grant: &TokenGrant) -> Result<(), AuthError> {
     if grant.refresh_token.as_deref().is_none_or(str::is_empty) {
         // Without it the account would count as signed out at once (`is_signed_in` reads the stored one).
         return Err(AuthError::Protocol("the server returned no refresh credential".to_string()));
     }
     let mut stored = Ok(());
-    let mut write = || stored = state.tokens.store_grant(grant).map_err(|e| AuthError::Store(e.0));
+    let mut write = || stored = state.tokens.store_grant_as(kind, grant).map_err(|e| AuthError::Store(e.0));
     match state.services() {
         Ok(services) => services.uploads.account_change(crate::services::SIGNED_IN_MESSAGE, &mut write),
         Err(_) => write(),
@@ -389,50 +389,30 @@ pub(crate) fn keep_grant(state: &AppState, grant: &TokenGrant) -> Result<(), Aut
     stored
 }
 
-/// `login`: open the system browser on the authorization page.
-pub fn begin_login(app: &AppHandle, state: &AppState) -> Result<(), IpcError> {
-    let config = state.oauth.as_ref().ok_or_else(|| unsupported("sign-in is not configured in this build"))?;
-    let url = state.auth.begin(config, Instant::now()).map_err(|e| internal(e.to_string()))?;
-    app.opener().open_url(url.as_str(), None::<&str>).map_err(|_| {
-        state.auth.cancel();
-        internal("the browser could not be opened")
-    })
+/// `login`: the browser confirmation when it is offered, else the OAuth fallback (founder answer 13).
+pub fn begin_login(app: &AppHandle, state: &Arc<AppState>) -> Result<(), IpcError> {
+    signin::legacy_login(state, &login_host(app))
 }
 
-/// Start a sign-in with the method the person chose (revision 2, question 13). Only a method
-/// [`account::login_methods`] offers is accepted; an e-mail code is asked for with [`request_login_code`].
-pub fn start_login(app: &AppHandle, state: &AppState, method: LoginMethod) -> Result<LoginState, IpcError> {
-    if method == LoginMethod::EmailCode {
-        return Err(invalid_argument("an e-mail code is requested with request_login_code"));
-    }
-    if !account::login_methods(state).contains(&method) {
-        return Err(unsupported("this sign-in method is not available in this build"));
-    }
-    begin_login(app, state)?;
-    Ok(LoginState::new(method, LoginPhase::WaitingForBrowser))
+/// `start_login`: the method the person chose (founder answer 13); only a method [`account::login_methods`] offers is
+/// accepted, and an e-mail code is asked for with [`request_login_code`].
+pub fn start_login(app: &AppHandle, state: &Arc<AppState>, method: LoginMethod) -> Result<LoginState, IpcError> {
+    signin::start(state, &login_host(app), method)
 }
 
-/// Send a one-time sign-in code to an e-mail (revision 2, question 13). [`account::login_methods`] does not offer
-/// that method in this build, so the request is refused.
-pub fn request_login_code(email: &str) -> Result<LoginState, IpcError> {
-    if email.trim().is_empty() {
-        return Err(invalid_argument("email is empty"));
-    }
-    Err(unsupported("sign-in with an e-mail code is not available in this build"))
+/// `request_login_code`: send a one-time sign-in code to an e-mail.
+pub fn request_login_code(state: &Arc<AppState>, email: &str) -> Result<LoginState, IpcError> {
+    signin::request_code(state, email)
 }
 
-/// Check a one-time sign-in code (revision 3: the answer is the sign-in state). This build sends no codes, so there is
-/// none to check.
-pub fn submit_login_code(code: &str) -> Result<LoginState, IpcError> {
-    if code.trim().is_empty() {
-        return Err(invalid_argument("code is empty"));
-    }
-    Err(invalid_state("no sign-in code was requested"))
+/// `submit_login_code`: check the e-mail code, or the second factor after it (contract revision 3).
+pub fn submit_login_code(app: &AppHandle, state: &Arc<AppState>, code: &str) -> Result<LoginState, IpcError> {
+    signin::submit_code(state, &login_host(app), code)
 }
 
-/// Stop a pending sign-in of any method.
+/// `cancel_login`: stop a pending sign-in of any method.
 pub fn cancel_login(state: &AppState) {
-    state.auth.cancel();
+    signin::cancel(state);
 }
 
 /// What `update_settings` changes outside settings.json: the real app, or fakes in tests.
@@ -888,8 +868,13 @@ mod tests {
     fn a_new_sign_in_parks_the_waiting_uploads_first() {
         let harness = Harness::with_engine();
         let before = harness.state.tokens.generation();
-        assert!(keep_grant(&harness.state, &grant(Some("refresh-b"))).is_ok());
+        assert!(keep_grant(&harness.state, TokenKind::Stapel, &grant(Some("refresh-b"))).is_ok());
         assert!(harness.state.tokens.is_signed_in());
+        assert_eq!(
+            harness.state.tokens.load_credential().unwrap(),
+            Some((TokenKind::Stapel, "refresh-b".to_string())),
+            "kept with its kind"
+        );
         assert_ne!(harness.state.tokens.generation(), before, "the uploader sees the account change");
         // Parked before the credential write and again after it (the fake runs the write in between, D69).
         let calls = harness.calls();
@@ -903,7 +888,7 @@ mod tests {
         for refresh in [None, Some("")] {
             let harness = Harness::with_engine();
             let before = harness.state.tokens.generation();
-            assert!(matches!(keep_grant(&harness.state, &grant(refresh)), Err(AuthError::Protocol(_))));
+            assert!(matches!(keep_grant(&harness.state, TokenKind::Oauth, &grant(refresh)), Err(AuthError::Protocol(_))));
             assert!(!harness.state.tokens.is_signed_in());
             assert_eq!(harness.state.tokens.generation(), before);
             assert!(harness.calls().iter().all(|c| !c.starts_with("park_all")), "calls: {:?}", harness.calls());

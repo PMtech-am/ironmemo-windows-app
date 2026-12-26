@@ -17,6 +17,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 
+use crate::auth::signin;
 use crate::error::{auth_required, internal, invalid_argument, invalid_state, not_found, storage};
 use crate::recording::{self, validate_id};
 use crate::settings::FolderSource;
@@ -311,13 +312,15 @@ pub async fn start_login(app: AppHandle, state: State<'_, Shared>, method: Login
 }
 
 #[tauri::command]
-pub async fn request_login_code(email: String) -> Result<LoginState, IpcError> {
-    blocking(move || shell::request_login_code(&email)).await
+pub async fn request_login_code(state: State<'_, Shared>, email: String) -> Result<LoginState, IpcError> {
+    let state = state.inner().clone();
+    blocking(move || shell::request_login_code(&state, &email)).await
 }
 
 #[tauri::command]
-pub async fn submit_login_code(code: String) -> Result<LoginState, IpcError> {
-    blocking(move || shell::submit_login_code(&code)).await
+pub async fn submit_login_code(app: AppHandle, state: State<'_, Shared>, code: String) -> Result<LoginState, IpcError> {
+    let state = state.inner().clone();
+    blocking(move || shell::submit_login_code(&app, &state, &code)).await
 }
 
 #[tauri::command]
@@ -336,17 +339,20 @@ pub async fn logout(state: State<'_, Shared>) -> Result<Account, IpcError> {
     blocking(move || sign_out(&state)).await
 }
 
-/// Sign out: every upload still waiting is parked (nothing more is sent for it, decision D47) before the stored
-/// sign-in is removed and again after it, with no upload starting in between (D69); an upload in flight stops with
-/// the sign-out message once the removal moves the account generation.
+/// Sign out: a sign-in in progress is cancelled; every upload still waiting is parked (nothing more is sent for it,
+/// decision D47) before the stored sign-in is removed and again after it, with no upload starting in between (D69); an
+/// upload in flight stops with the sign-out message once the removal moves the account generation. A stapel sign-in is
+/// also ended at the server, in the background and best effort, even when the local removal failed (docs/14-sign-in.md).
 pub fn sign_out(state: &AppState) -> Result<Account, IpcError> {
-    state.auth.cancel();
+    signin::cancel(state);
+    let credential = state.tokens.current_credential();
     let mut cleared = Ok(());
     let mut remove = || cleared = state.tokens.clear();
     match state.services() {
         Ok(services) => services.uploads.account_change(crate::services::SIGNED_OUT_MESSAGE, &mut remove),
         Err(_) => remove(),
     }
+    signin::server_logout(state, credential);
     cleared.map_err(|e| storage(e.to_string()))?;
     account::clear(state);
     let snapshot = account::snapshot(state);
@@ -540,6 +546,51 @@ mod tests {
         let first = calls.iter().position(|c| *c == format!("park_all {}", crate::services::SIGNED_OUT_MESSAGE));
         let again = calls.iter().position(|c| *c == format!("park_all again {}", crate::services::SIGNED_OUT_MESSAGE));
         assert!(first.is_some() && again > first, "calls: {calls:?}");
+    }
+
+    #[test]
+    fn sign_out_sends_the_server_logout_in_the_background() {
+        use crate::auth::login::SignInServices;
+        use crate::auth::stapel::QrPoll;
+        use crate::auth::testing::FakeApi;
+        use crate::auth::TokenKind;
+        use crate::test_support::wait_until;
+        use audio_pipeline::ipc::LoginPhase;
+        use std::time::{Duration, Instant};
+
+        let api = Arc::new(FakeApi::new());
+        let harness = Harness::with_engine();
+        harness.state.auth.configure(SignInServices { stapel: Some(api.clone()), oauth: None });
+        let gate = api.hold("logout");
+
+        // A stapel sign-in: removed here at once, ended at the server in the background.
+        harness.state.tokens.save_credential(TokenKind::Stapel, "stapel-refresh").unwrap();
+        let started = Instant::now();
+        let account = sign_out(&harness.state).expect("signed out");
+        assert!(started.elapsed() < Duration::from_secs(2), "the sign-out does not wait for the server");
+        assert!(!account.signed_in && !harness.state.tokens.is_signed_in());
+        assert!(gate.wait_entered(Duration::from_secs(5)), "the server logout was sent");
+        assert_eq!(api.calls_of("logout"), vec!["logout stapel-refresh"], "with the refresh credential, as refresh_token");
+        gate.open();
+        let calls = harness.calls();
+        assert!(calls.iter().any(|c| c.starts_with("park_all again")), "the uploads were parked as before: {calls:?}");
+
+        // An OAuth sign-in has no server logout.
+        harness.state.tokens.save_refresh_token("oauth-refresh").unwrap();
+        sign_out(&harness.state).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(api.calls_of("logout").len(), 1);
+
+        // A sign-in in progress is cancelled first, its browser confirmation withdrawn.
+        api.on_generate(vec![Ok(("Qk7wXz2mNpR4sT6vY8aB1cD".into(), "device-cookie".into(), Duration::from_secs(300)))]);
+        api.on_status(vec![Ok(QrPoll::Pending)]);
+        let host: Arc<dyn signin::LoginHost> = Arc::new(crate::auth::testing::FakeHost::default());
+        signin::start(&harness.state, &host, LoginMethod::Browser).unwrap();
+        harness.state.tokens.save_credential(TokenKind::Stapel, "second-refresh").unwrap();
+        sign_out(&harness.state).unwrap();
+        let cancelled = harness.events().into_iter().any(|e| matches!(e, AppEvent::Login(s) if s.phase == LoginPhase::Cancelled));
+        assert!(cancelled, "the window hears the sign-in in progress ended");
+        assert!(wait_until(Duration::from_secs(5), || api.calls_of("qr_reject").len() == 1 && api.calls_of("logout").len() == 2));
     }
 
     #[test]

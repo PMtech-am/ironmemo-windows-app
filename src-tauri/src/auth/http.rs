@@ -14,7 +14,7 @@ use serde_json::Value;
 use ureq::config::{ConfigBuilder, RedirectAuthHeaders};
 use ureq::typestate::AgentScope;
 
-use super::{AuthError, REDIRECT_URI};
+use super::{AuthError, GrantRefusal, REDIRECT_URI};
 use crate::logging::redact;
 
 /// Largest token response the client reads.
@@ -32,7 +32,7 @@ pub struct TokenGrant {
     pub expires_in: Duration,
 }
 
-/// The token endpoint as the store sees it (a fake in tests).
+/// The OAuth token endpoint of the fallback sign-in (a fake in tests).
 pub trait TokenEndpoint: Send + Sync {
     /// `grant_type=authorization_code` with the PKCE verifier.
     fn exchange_code(&self, code: &str, verifier: &str) -> Result<TokenGrant, AuthError>;
@@ -48,7 +48,7 @@ pub fn token_agent() -> ureq::Agent {
 /// The configuration of [`token_agent`] (the mandatory TLS setup, kept verbatim). `max_redirects(0)` returns a 3xx
 /// answer as it is instead of following it, and `redirect_auth_headers` is pinned to `Never` so that a library update
 /// cannot start forwarding credentials. The tests build their loopback agent from it too.
-fn token_agent_config() -> ConfigBuilder<AgentScope> {
+pub(crate) fn token_agent_config() -> ConfigBuilder<AgentScope> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
@@ -124,7 +124,8 @@ pub fn interpret_response(status: u16, body: Option<Value>) -> Result<TokenGrant
         .map(|c| c.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_').take(64).collect::<String>())
         .unwrap_or_default();
     match (status, error_code.as_str()) {
-        (400 | 401, "invalid_grant") => Err(AuthError::InvalidGrant),
+        // OAuth does not say why a grant ended; "session expired, sign in again" is the honest reading for the person.
+        (400 | 401, "invalid_grant") => Err(AuthError::InvalidGrant(GrantRefusal::Expired)),
         (408 | 429, _) | (500..=599, _) => Err(AuthError::Network(format!("token endpoint answered HTTP {status}"))),
         (_, "") => Err(AuthError::Protocol(format!("HTTP {status}"))),
         (_, code) => Err(AuthError::Protocol(format!("HTTP {status}: {code}"))),
@@ -268,7 +269,7 @@ mod tests {
     fn refused_grants_and_server_errors_are_classified() {
         let (url, server) = serve_once("400 Bad Request", r#"{"error":"invalid_grant","error_description":"expired"}"#);
         let endpoint = UreqTokenEndpoint::with_agent(loopback_agent(), &url, "desktop-client");
-        assert!(matches!(endpoint.refresh("old-refresh"), Err(AuthError::InvalidGrant)));
+        assert!(matches!(endpoint.refresh("old-refresh"), Err(AuthError::InvalidGrant(GrantRefusal::Expired))));
         assert!(server.join().unwrap().contains("grant_type=refresh_token"));
 
         assert!(matches!(interpret_response(503, None), Err(AuthError::Network(_))));

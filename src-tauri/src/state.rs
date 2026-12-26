@@ -46,11 +46,11 @@ pub struct AppState {
     pub settings: SettingsStore,
     /// Audio engine services, or why they are unavailable ("audio engine not linked in this build").
     pub services: Result<Services, IpcError>,
-    /// Credentials.
+    /// Credentials: the refresh credential with its kind, the access credential, the session-expired flag.
     pub tokens: Arc<TokenStore>,
-    /// OAuth client (None = sign-in unavailable, local mode only).
+    /// OAuth client of the fallback sign-in (None = OAuth is not offered; founder answer 13).
     pub oauth: Option<OAuthConfig>,
-    /// Login attempt in progress.
+    /// The sign-in in progress, the sign-in services of this build and what the window may choose from.
     pub auth: AuthManager,
     /// Events to the UI and the tray.
     pub events: Arc<dyn EventSink>,
