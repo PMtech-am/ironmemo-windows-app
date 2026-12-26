@@ -1,8 +1,34 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-25 19:23 local (UTC-05:00).
+Updated: 2026-12-26 10:05 local (UTC-05:00).
 
 ## Last finished stage
+Founder-answers round, 2026-12-26 (the founder answered 30 of the 38 open questions; the answers verbatim and their
+reading: D:\CLAUDE PROJECT\Temp\ironmemo-win\CHECKPOINT-founder-answers.md and QUESTIONS.md; the outcome of every
+answer: docs/13-founder-answers.md; decisions D126-D137). Contract revision 2 (IPC v2, eccf6a6) and revision 3
+(sign-in errors travel in LoginState, 1554696 = the new Freeze SHA). Eight Claude Opus work packages in worktrees,
+each re-verified by the driver with gate-check and merged: wp-a (device-loopback compensation, output conditions,
+audibility ranking, silent-output detector), wp-e (four engine warnings, no wait on a stalled disk), wp-u (one PUT,
+multipart after a mid-body failure, Q22 client fixes, expired-session text, held staging copy), wp-f (owner-only
+folders, shared-folder flag, default-output self-test, release test mode), wp-ci (release pipeline, one signing job
+behind an environment), wp-n (network test tolerates the WebView2 runtime traffic, answer 29), wp-s (sign-in by
+browser and by e-mail code, second factor, refresh rotation, session expired, baked addresses in release), wp-ui
+(the round's screens). wp-a is 9/10: G5 needs a second audio output (founder step, docs/13 section 5.6). The installer
+network check on 08e0182 caught a regression of the round: signed out, the app asked the sign-in server for its
+methods at start-up (one connection to app.ironmemo.com). Fixed in 0ec9b2a (D136): NETWORK ALLOWLIST OK (remote=0, udp=0, samples=289, seconds=150, tolerated=0, hosts=none); idle own WS
+36.2 / 23.8 / 36.6 MB (window / tray / after close) against 41.0 / 28.8 / 41.2 MB before the fix. Full verification 09:02-09:08 on
+0ec9b2a (D:\CLAUDE PROJECT\Temp\ironmemo-win\full-verify-founder\summary.log): workspace 455 passed / 0 failed / 21 ignored
+over 22 targets, the shell without the engine 171, clippy clean, all gates, UI-OK, node 57/57, hardware 16 + 3 + 3
+with sound; only the two-output hardware test fails (one output on this PC). Measurements (fa-hw-measure.log):
+compensation at -17.26 dB volume = 17.26 dB gain, error 0.55 dB; our capture ducks other sound by 0.00 dB
+(control: 18.08 dB). Installers rebuilt 08:48-08:58 on 0ec9b2a (docs/08). Live attack ran once 09:00 on 0ec9b2a
+(answer 37): HACK-LIVE OK, no hole in the installed app; do not ship the bare exe (docs/12 item 9). Paid CI
+(answer 36): runs 51953031746 on 08e0182 and 51957842106 on 0ec9b2a, both success, no secret read, nothing
+published (D:\CLAUDE PROJECT\Temp\ironmemo-win\paid-ci-plan-founder-answers.md). F1 test note fix ce535e4 (test code). Docs
+commit 79bafe6, root run 11 (09:41-10:03 on 79bafe6, D:\CLAUDE PROJECT\Temp\ironmemo-win\root-run-11.log): ALL MET (7 met,
+reran 7, previously met reverified 6 (R5 was unmet after root run 10)); root run 10 on the same commit (09:14-09:36) was UNMET 1: R5, because leaves 1.3.1 and 1.4.1 G2 ran the new two-output hardware test, which fails by design on a one-output PC; both G2 now skip it by name like the full verification and wp-a G6 (approved and re-run before root run 11). Then this docs commit, pushed. Open: round gate G2 (second audio output) and
+G10 (release for Viktor: three founder answers).
+
 Review-hardening round, 2026-12-25 10:48 - 19:23 (autopilot; the founder: «делай со звуком все ок» - the test tones may
 play - then, verbatim in .unlazy/review-hardening/GATES.md: check words in different languages, the app must have its
 icon, a summary of how the app records sound, a review as an experienced security engineer and programmer of the
@@ -109,7 +135,8 @@ right after the app stopped caught InventorySvc PID 6664 at check 0, free at abo
 and setup exit 0. Trace: env IRONMEMO_NSIS_HOOK_LOG. Artifacts rebuilt 2026-12-24 10:13 (docs/08 table).
 
 ## Freeze SHA
-06afbad60da291e2386f51b3bbc2fa135291bebd (docs/06.5-contract-freeze.md); check-freeze passes on main.
+1554696ba7f401bc7de7f003bef3dc59d3915eaf (contract revision 3 of 2026-12-26, docs/06.5-contract-freeze.md section 10;
+revision 2: eccf6a6, section 9; the original freeze: 06afbad); check-freeze passes on main.
 
 ## Git
 main: ... 50b88b6 (integration) -> db25502 -> 780f1e5 (single-instance pre-checks) -> 58c858a (D21) -> c4dd80c
@@ -122,7 +149,9 @@ installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca78
 -> 8b2bf51 (backend review D36-D41) -> b851921 (D42-D48) -> a298bd9 (D49) -> fbbbf3a (D50) -> a316caa (D51)
 -> e7d61c2 (D52) -> 4fbe49d (D53-D59) -> 12580b0 (D60) -> aa8413c (D61-D64) -> 851576c (D65) -> 28dea50 (D66)
 -> 2992ea7 (D67, D68) -> 0276dc5 (D69-D75) -> 7593cd7 (docs/11) -> ba943b1 (D76-D81) -> 882da9d (round-2 docs)
--> ddc9936 (missed-items pass) -> 8e81310 (review round D82-D125) -> review-round docs (this commit).
+-> ddc9936 (missed-items pass) -> 8e81310 (review round D82-D125) -> bde201c (review-round docs)
+-> founder-answers round: eccf6a6 (contract revision 2) -> 78ccda0 -> 1554696 (revision 3, Freeze SHA) -> 3f1be9d -> 91a65d3 (merge wp-n) -> 45ee61f -> f485bf9 (wp-f) -> 89c9b20 (wp-a) -> 6848813 -> 9503e9b (wp-ui) -> a2bc443 -> 94568a3 (wp-ci) -> a6384e8 -> f3bad94 (wp-s) -> 6ef1f32 (wp-e) -> 87a5b2f -> e15ec5f (wp-u) -> 08e0182 -> 0ec9b2a (D136) -> ce535e4 (F1 note) -> 79bafe6 (round docs)
+-> founder-answers STATE and FINAL-REPORT (this commit).
 After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (private, account PMtech-am), created
 2026-12-24 at the founder's request; all five branches were pushed. After each commit on main,
@@ -138,27 +167,30 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 ## Ledgers (.unlazy/ironmemo-win/, PLAN rev 4)
 | Ledger | State |
 |---|---|
-| leaves 1.1.1-1.4.2 (13) | last full pass inside root R5 2026-12-25 18:54-19:23 on 8e81310 (root run 9, with sound); before: root run 8 2026-12-25 10:48-11:11 on ddc9936 |
+| leaves 1.1.1-1.4.2 (13) | last full pass inside root R5 2026-12-26 09:41-10:03 on 79bafe6 (root run 11, with sound); before: root run 9 2026-12-25 18:54-19:23 on 8e81310 |
 | node-1.1, node-1.2, node-1.3, node-1.4 | ALL MET 2/2, 2/2, 7/7, 3/3 |
 | node-1.5 | ALL MET 3/3, run by the founder: F1 device loopback + F2 MSIX packaged launch at 10:40 (normal shell), F3 elevated MSI install at 12:22 (elevated shell), on the 10:13 build; never executed by the driver; 2026-12-25 the driver ran the F1 command directly at 14 % volume after D125: TESTS VERIFIED (the ledger keeps the founder's run) |
-| GATES.md (root) | ALL MET 7/7 (2026-12-25 18:54-19:23 on 8e81310; root-run-9.log; reran 7, previously met reverified 7); before: ALL MET 7/7 (2026-12-25 10:48-11:11 on ddc9936, root run 8, the first with sound); root run 7 (2026-12-24 17:37-18:03 on 8b2bf51) UNMET 1 (network, open question 29); R6 reads node-1.5 with --status only |
+| GATES.md (root) | ALL MET 7/7 (2026-12-26 09:41-10:03 on 79bafe6; root-run-11.log; reran 7, previously met reverified 6 (R5 was unmet after root run 10)); root run 10 (09:14-09:36 on 79bafe6) UNMET 1 (R5: the two-output hardware test in leaves 1.3.1 and 1.4.1 G2, now skipped there by name); before: ALL MET 7/7 (2026-12-25 18:54-19:23 on 8e81310, root run 9) and ALL MET 7/7 (2026-12-25 10:48-11:11 on ddc9936, root run 8, the first with sound); root run 7 (2026-12-24 17:37-18:03 on 8b2bf51) UNMET 1 (network, open question 29); R6 reads node-1.5 with --status only |
 | .unlazy/backend-followup/GATES.md (round 2026-12-24/25) | G2-G5, G7, G8 met; G1 (root 7/7 on HEAD) and G6 (memory) close with gate-check after this commit is pushed |
 | .unlazy/review-hardening/GATES.md (round 2026-12-25) | G3 (30 languages), G4 (icons), G5 (triage) pass by command; G1, G2, G6-G9 close with gate-check after this commit is pushed |
+| .unlazy/founder-answers/GATES.md (round 2026-12-26) | G1, G3-G6, G8 pass by command; G7, G9, G11 manual with evidence (full verification, paid CI runs, live attack); G2 unmet (wp-a G5: a second audio output, founder step); G10 unmet (release for Viktor waits for the founder's three answers); G12-G14 close with gate-check after this commit is pushed |
 
 ## Next action
-1. Founder decisions in QUESTIONS.md, open questions 1-38. New in the review round: 31 the upload copy is held in memory
-   (about 150 MB for 4 h), 32 waits inside the recording threads on a stalled disk, 33 folder rights outside the profile,
-   34 the storage host list, 35 environment variables in release builds, 36 the signed CI build never ran on a real
-   runner, 37 the live attack runs (FINAL-REPORT step 11), 38 keep WebView2 alive after the close button. 16 (Windows
-   volume and "Весь звук ПК") now has a measurement (D125). Older: 7, 9, 10, 12, 13 (how the app signs in), 14, 15-28,
-   29 (WebView2 runtime traffic), 30.
-2. Founder steps 4-8 and 11 (optional) of docs/FINAL-REPORT.md section 6: publisher name, Partner Center and code
-   signing, the GitHub environment release-windows with the signing secrets, the sign-in decision with Viktor (open
-   question 13), five minutes of live calls (docs/manual-test-checklist.md), the live attack script. The installers in
-   artifacts/ are the 2026-12-25 17:37 build (all app changes up to D123).
-3. After any later change to code or installers: re-run the affected leaf, then the root ledger through
-   D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a mismatch).
-   R5 plays a 1 kHz tone and synthetic speech: the founder allowed it on 2026-12-25; in a later session ask first.
+1. Founder: three answers for the release to Viktor (answer 36; docs/13 section 5.4, FINAL-REPORT step 6): which
+   private repository (owner and name, new or existing), Viktor's GitHub login (read access), the GitHub plan of
+   the repository owner and who may push v* tags; then the environment release-windows with the signing secrets.
+   Creating a repository, inviting Viktor, creating an environment or secrets, pushing a v* tag and publishing a
+   release each need the founder's explicit yes (round gate G10).
+2. Founder: connect a second audio output and run the two-output test (docs/13 section 5.6; wp-a G5, round gate G2).
+3. Founder: the Kaspersky exclusion for cargo.exe (answer 9 B; docs/13 section 5.1). Lawyer: the Terms for other
+   markets (answer 3 B) and the consent line for a sign-up by e-mail code (question 41).
+4. Founder decisions: new questions 39-41 (QUESTIONS.md, docs/13 section 9), unanswered 6, 8, 11, 12, 25-28; the
+   questions for Viktor are ready as text in docs/13 section 4. Backlog: docs/13 section 8 (answer 31 and others).
+5. After any later change to code or installers: re-run the affected leaf, then the root ledger through
+   D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a
+   mismatch). Its log must start with `start HH:MM:SS on <sha>` and end with `ROOT_EXIT=<n> end HH:MM:SS`
+   (founder-check root-latest reads both). R5 plays a 1 kHz tone and synthetic speech: allowed for this round by
+   answers 16, 18 and 19; in a later session ask first.
 
 ## Decisions taken under autopilot since the freeze
 D16 MSIX MinVersion 10.0.22000.0; D17 data dir app_local_data_dir; D18 speakers stay muted (device-loopback tone ->
@@ -169,7 +201,7 @@ check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio r
 docs/09-audio-review.md); D36-D41 backend review (QUESTIONS.md, docs/10-backend-review.md); D42-D48 review of the
 backend fixes (G3); D49-D50 code style and the synthetic lockstep; D51-D68 second audio round
 (docs/11-audio-quality-review.md, AUDIO-POLICY.md); D69-D81 fixes from the second opinion G4 (uploads and the account
-D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125.
+D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137.
 
 ## Key facts
 - ureq 3.6: TlsProvider::NativeTls + RootCerts::PlatformVerifier (Rustls not compiled in).
@@ -191,7 +223,8 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
   PROCESS_TERMINATE on itself; on 2026-12-24 also an elevated Start-Process (UAC) launch of the F3 gate run, although
   the founder asked for it. Diagnostics therefore live inside the committed tests (silent-install-test.ps1: probe +
   positive control, hook trace). On 2026-12-25 it also refused the live hack script (hack-live-tests.ps1, open
-  question 37), a registry/file read of the WebView2 runtime version and a CPU-load query; none was retried.
+  question 37), a registry/file read of the WebView2 runtime version and a CPU-load query; none was retried. On
+  2026-12-26, after answer 37, the live attack script ran once (HACK-LIVE OK).
 - Every app start creates an empty %LOCALAPPDATA%\com.ironmemo.recorder even with IRONMEMO_DATA_DIR and
   WEBVIEW2_USER_DATA_FOLDER set (0 files, isolation holds); the launch tests remove it if it was absent before.
 - Thresholds: AUDIO-POLICY.md "Пороги и эвристики".
@@ -207,6 +240,8 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
   the Windows volume (D125, open question 16).
 - WebView2 window creation takes 6-8 s, now and then up to 33 s on this PC, at the first start and at a reopen alike,
   the same for the build before the review round (D124); measure-idle-ram.ps1 waits up to 60 s (-WindowWaitSeconds).
+  On the 2026-12-26 builds the window came back after 0.5 s (cause not investigated); the RAM negative control
+  therefore waits 0 s (D137).
 - Hung `cargo check --target aarch64-apple-darwin` processes of the macOS session (cargo 27048 and 63668 with rustc
   5444 and 34988, since 2026-12-23/24) are not this project's: never stop them.
   Python write_text on Windows writes CRLF: edit with read_bytes/write_bytes, or run
@@ -214,7 +249,8 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
 - On this PC WASAPI loopback delivers packets even in silence (282 blocks in 3.01 s, rms 0), so the D29 silence fill
   is covered by a unit test only. The device-loopback tone test needs the output unmuted (else SKIPPED).
 - Kaspersky flagged C:\Users\user\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe
-  (PDM:Trojan.Win32.Generic.nblk, behaviour-based) on 2026-12-24; nothing was pressed (open question 9).
+  (PDM:Trojan.Win32.Generic.nblk, behaviour-based) on 2026-12-24; nothing was pressed; answer 9 B: the exclusion is a
+  founder step (docs/13 section 5.1).
 - In Git Bash verify-doc with a "/compact" token needs MSYS_NO_PATHCONV=1 (else the token becomes a path).
 - Backend (docs/10): errors come as stapel {localizable_error, error, params}; workspaces at /workspaces/api/v1/,
   profile /auth/api/v1/me/, recordings at /recordings/api/. GitLab is readable only through the shared
@@ -222,9 +258,9 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
   on GitHub (usestapel/*). ironmemo.rs and tests/upload.rs are stored with CRLF.
 
 ## Open bugs
-none known on main (workspace 353 tests green on 8e81310, clippy clean, hardware suites green with sound; open
-questions 14-38 are product, backend or runtime decisions, not known bugs). Not changed in the audio round (open questions
-11-12): the resampler has no anti-aliasing filter for 96/192 kHz outputs; if microphone and output vanish together
+none known on main (2026-12-26: workspace 455 passed / 0 failed on 0ec9b2a, clippy clean, hardware suites green
+with sound; the two-output hardware test cannot run on this PC; open questions 39-41 and the unanswered ones are
+product, backend or legal decisions, not known bugs). Not changed (open questions 11-12, unanswered): the resampler has no anti-aliasing filter for 96/192 kHz outputs; if microphone and output vanish together
 and neither returns, the timeline waits (gaps over 120 s are cut). Residual risk after D23 (open question 7): a reader of
 the exe that holds it longer than 10 s, or appears in the milliseconds between the hook's last check and the stock
 check, still aborts a silent uninstall (Un.exe exit 2, nothing removed) or an update over the copy.
