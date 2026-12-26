@@ -326,9 +326,9 @@ fn zip_error(e: zip::result::ZipError) -> IpcError {
     crate::error::internal(format!("the diagnostics archive could not be written: {e}"))
 }
 
-/// Write the bundle into `dir`.
+/// Write the bundle into `dir` (missing folders are created owner-only, as the app's other folders: founder answer 33).
 pub fn write_bundle(dir: &Path, input: &BundleInput, created_at_ms: i64) -> Result<DiagnosticsResult, IpcError> {
-    std::fs::create_dir_all(dir).map_err(|e| crate::error::io("the exports folder could not be created", &e))?;
+    crate::folder_acl::create_private_dir_all(dir).map_err(|e| crate::error::io("the exports folder could not be created", &e))?;
     let suffix: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
     let path = dir.join(format!("ironmemo-diagnostics-{}-{suffix}.zip", file_stamp(created_at_ms)));
     let file = std::fs::File::create(&path).map_err(|e| crate::error::io("the diagnostics file could not be created", &e))?;
@@ -551,6 +551,33 @@ mod tests {
         assert!(entries["devices.json"].contains("microphone-1") && entries["devices.json"].contains("microphone-2"));
         assert!(entries["recordings.json"].contains("the microphone microphone-2 was lost"), "{}", entries["recordings.json"]);
         assert!(entries["manifest.json"].contains("the microphone microphone-1 could not be opened"), "{}", entries["manifest.json"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_exports_folder_is_created_owner_only() {
+        let dir = TestDir::new("diagnostics-private");
+        let me = crate::folder_acl::current_user_sid().expect("the account SID");
+        // A parent open to every user of the PC (Users may read, as under D:\), made by this test.
+        let open = std::path::absolute(dir.path()).expect("absolute path").join("open");
+        crate::folder_acl::create_dir_with_sddl(&open, &format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)")).unwrap();
+        assert!(crate::folder_acl::is_shared(&open));
+        let input = BundleInput {
+            app_info: crate::state::app_info(),
+            settings: default_settings(Path::new(r"C:\Users\Jane\Documents\IronMemo Recordings")),
+            capabilities: None,
+            microphones: None,
+            microphone_names: Vec::new(),
+            source_labels: Vec::new(),
+            recordings: None,
+            engine_problem: None,
+            log_files: Vec::new(),
+            profile_dir: None,
+        };
+        let exports = open.join("exports");
+        let out = write_bundle(&exports, &input, 1_798_056_930_000).unwrap();
+        assert!(Path::new(&out.path).starts_with(&exports));
+        assert!(!crate::folder_acl::is_shared(&exports), "the exports folder the bundle created is owner-only");
     }
 
     #[test]

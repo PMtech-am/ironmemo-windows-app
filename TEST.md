@@ -6,6 +6,12 @@
 
 - Тесты пишут только в `D:\CLAUDE PROJECT\Temp\ironmemo-win\` (переменная `IRONMEMO_DATA_DIR` для приложения
   и тестовых бинарников). Чужие `%APPDATA%`, `%LOCALAPPDATA%`, Credential Manager, куки и токены не читаем.
+- Выпускная (release) сборка берёт `IRONMEMO_DATA_DIR` и `IRONMEMO_LOG` только в явном тестовом режиме:
+  `IRONMEMO_TEST_MODE=1` и файл-метка `.ironmemo-test-data` в папке, которую называет `IRONMEMO_DATA_DIR`
+  (ответ основателя 35 А, D130). Без них переменные не действуют, а в журнал пишется только невыполненное
+  правило, без пути. Отладочная сборка берёт их как раньше. Запускатели тестов выпускного exe ставят и
+  переменную, и метку: `tests-e2e/app-under-test.ps1`, `packaging/tests/silent-install-test.ps1`,
+  `tests-e2e/install/msi-elevated-install-test.ps1`, `tests-e2e/install/msi-extract-launch.ps1`.
 - Процессы останавливаем только по сохранённому PID / дескриптору (`Child::kill`, Job Object). Никогда
   `taskkill /F /IM <имя>`.
 - Сеть в тестах — только локальный мок-сервер на `127.0.0.1` (через `apiBaseUrl`).

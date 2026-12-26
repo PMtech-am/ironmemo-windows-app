@@ -9,8 +9,10 @@
 //!   even for a moment. A folder that already exists is never changed: it is the person's choice. Should a file system
 //!   refuse the descriptor (some network redirectors and NAS devices do), the folder is created with its parent's
 //!   permissions and a warning is logged; [`is_shared`] then reports what it got.
-//! * [`is_shared`] reads a folder's DACL and tells whether Everyone (`S-1-1-0`), Users (`S-1-5-32-545`) or
-//!   Authenticated Users (`S-1-5-11`) may read or change the files in it ([`others_reach_files`]). The settings report
+//! * [`is_shared`] reads a folder's DACL and tells whether Everyone (`S-1-1-0`), Users (`S-1-5-32-545`),
+//!   Authenticated Users (`S-1-5-11`) or a group that holds every account of one kind (INTERACTIVE, LOCAL, CONSOLE
+//!   LOGON, Local account, Domain Users: [`is_wide_group`]) may read or change the files in it
+//!   ([`others_reach_files`]). A single named account is not "every user" and is not reported. The settings report
 //!   it as `recordingsDirShared`, computed on every read. Folders on network shares (UNC paths and mapped network
 //!   drives) are not checked and count as not shared: the share's own permissions, which also decide who reaches the
 //!   files, cannot be read from the client, and the check would wait for the network at every settings read.
@@ -36,8 +38,33 @@ pub const AUTHENTICATED_USERS: &str = "S-1-5-11";
 pub const LOCAL_SYSTEM: &str = "S-1-5-18";
 /// `BUILTIN\Administrators` (`BA`).
 pub const ADMINISTRATORS: &str = "S-1-5-32-544";
-/// The groups every other account signed in to this PC belongs to.
+/// INTERACTIVE (`IU`): every account signed in at the console or over Remote Desktop.
+pub const INTERACTIVE: &str = "S-1-5-4";
+/// LOCAL (no SDDL alias): every account signed in on this PC itself.
+pub const LOCAL: &str = "S-1-2-0";
+/// CONSOLE LOGON (no SDDL alias): every account signed in at the physical console.
+pub const CONSOLE_LOGON: &str = "S-1-2-1";
+/// Local account (no SDDL alias): every local account of this PC.
+pub const LOCAL_ACCOUNT: &str = "S-1-5-113";
+/// The groups every other account signed in to this PC belongs to: what they are allowed and what they are denied
+/// both count.
 pub const OTHER_USERS: [&str; 3] = [EVERYONE, USERS, AUTHENTICATED_USERS];
+/// Groups that hold every account of one kind (interactive, local, at the console, local accounts): what they are
+/// allowed is open to every user of that kind, so it counts; a deny for them does not close the folder, because other
+/// accounts (a domain account for Local account, a Remote Desktop user for CONSOLE LOGON) do not hold them. Domain
+/// Users counts the same way ([`is_wide_group`]).
+pub const WIDE_GROUPS: [&str; 4] = [INTERACTIVE, LOCAL, CONSOLE_LOGON, LOCAL_ACCOUNT];
+
+/// One of [`WIDE_GROUPS`], or Domain Users: RID 513 of an account domain (`S-1-5-21-<a>-<b>-<c>-513`), on a PC without
+/// a domain the PC's own "None" group, which every local account belongs to.
+pub fn is_wide_group(sid: &str) -> bool {
+    if WIDE_GROUPS.contains(&sid) {
+        return true;
+    }
+    let parts: Vec<&str> = sid.split('-').collect();
+    let number = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    parts.len() == 8 && parts[..4] == ["S", "1", "5", "21"] && parts[4..7].iter().all(number) && parts[7] == "513"
+}
 
 /// `ACCESS_ALLOWED_ACE_TYPE`.
 pub const ACCESS_ALLOWED: u8 = 0;
@@ -200,8 +227,10 @@ impl Grant {
 /// change the files in it: files created there get a read, write, append, delete, permission or ownership right
 /// (entries with [`OBJECT_INHERIT`]), or the folder or its subfolders let them delete any child or rewrite the
 /// permissions. Entries are weighed in order, deny against allow, as Windows does. A conditional allow counts (its
-/// condition may hold) and a conditional deny does not (it may not); entries for any other trustee are ignored.
-/// `None` stands for a NULL DACL, which lets everyone do everything.
+/// condition may hold) and a conditional deny does not (it may not). An allow for one of the wide groups
+/// ([`is_wide_group`]: INTERACTIVE, LOCAL, CONSOLE LOGON, Local account, Domain Users) counts as well, a deny for them
+/// does not (other accounts do not hold them); entries for any other trustee, a single named account included, are
+/// ignored. `None` stands for a NULL DACL, which lets everyone do everything.
 pub fn others_reach_files(dacl: Option<&[Ace]>) -> bool {
     let Some(aces) = dacl else {
         return true;
@@ -213,7 +242,10 @@ pub fn others_reach_files(dacl: Option<&[Ace]>) -> bool {
             ACCESS_DENIED => false,
             _ => continue,
         };
-        if !ace.sid.as_deref().is_some_and(|sid| OTHER_USERS.contains(&sid)) {
+        let Some(sid) = ace.sid.as_deref() else {
+            continue;
+        };
+        if !(OTHER_USERS.contains(&sid) || (allow && is_wide_group(sid))) {
             continue;
         }
         let rights = file_rights(ace.mask);
@@ -639,6 +671,8 @@ mod tests {
     /// Made-up account SIDs of one machine (the real ones of this PC are read where a test needs them).
     const ME: &str = "S-1-5-21-1111111111-2222222222-333333333-1001";
     const OTHER_ACCOUNT: &str = "S-1-5-21-1111111111-2222222222-333333333-1002";
+    /// Domain Users of the made-up domain above (on a PC without a domain: its "None" group).
+    const DOMAIN_USERS: &str = "S-1-5-21-1111111111-2222222222-333333333-513";
     const OICI: u8 = OBJECT_INHERIT | CONTAINER_INHERIT;
 
     /// Binary form of a SID written as `S-R-A-S1-...`.
@@ -766,6 +800,21 @@ mod tests {
         // NULL DACL: no access control at all. Empty DACL: no access for anybody.
         assert!(others_reach_files(None));
         assert!(!reach(&[]));
+        // The groups that hold every account of one kind: what they are allowed is open, listing the folder alone is
+        // not, and a deny for one of them leaves the accounts outside it (a grant to Users) open.
+        for group in [INTERACTIVE, LOCAL, CONSOLE_LOGON, LOCAL_ACCOUNT, DOMAIN_USERS] {
+            assert!(is_wide_group(group), "{group}");
+            assert!(reach(&[allow(OICI, FILE_GENERIC_READ, group)]), "{group}");
+            assert!(reach(&[allow(OBJECT_INHERIT | INHERIT_ONLY, FILE_GENERIC_WRITE, group)]), "{group}: files only");
+            assert!(!reach(&[allow(0, FILE_GENERIC_READ, group)]), "{group}: listing the folder alone");
+            assert!(reach(&[deny(OICI, FILE_ALL_ACCESS, group), allow(OICI, FILE_GENERIC_READ, USERS)]), "{group}: deny");
+        }
+        // A single account, an account whose RID only ends in 513, RID 513 outside an account domain and a cut-short
+        // domain SID are no such group.
+        for sid in [ME, OTHER_ACCOUNT, "S-1-5-21-1111111111-2222222222-333333333-1513", "S-1-5-32-513", "S-1-5-21-1-2-513"] {
+            assert!(!is_wide_group(sid), "{sid}");
+            assert!(!reach(&[allow(OICI, FILE_ALL_ACCESS, sid)]), "{sid}");
+        }
     }
 
     #[test]
@@ -885,8 +934,14 @@ mod tests {
         let dir = crate::test_support::TestDir::new("acl-shared");
         let base = absolute(&dir);
         let me = current_user_sid().expect("the account SID");
+        // The "None" group of this PC (RID 513 of the account's domain; Domain Users on a domain).
+        let none = format!("{}-513", me.rsplit_once('-').expect("a domain account SID").0);
         // Every folder here is made by this test with the user holding full control (so the test can remove it).
         let cases = [
+            ("interactive-reads", format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;IU)"), true),
+            ("local-accounts-read", format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;{LOCAL_ACCOUNT})"), true),
+            ("console-logon-reads", format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;{CONSOLE_LOGON})"), true),
+            ("none-group-reads", format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;{none})"), true),
             ("everyone-reads", format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;WD)"), true),
             ("users-read-and-run", format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)"), true),
             ("authenticated-modify-as-on-c", format!("D:P(A;OICI;FA;;;{me})(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)"), true),
