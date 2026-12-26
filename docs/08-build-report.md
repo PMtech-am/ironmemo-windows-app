@@ -1,15 +1,19 @@
 # 08 — Отчёт о сборке и установщиках (лист 1.4.2)
 
-Дата: 2026-12-25, 17:37 (UTC−05:00; пересборка после ревью безопасника и двух программистов и попытки взлома:
-решения D82–D124, отчёт `docs/12-security-and-logic-review.md`). Машина: этот ПК, Windows 11 Home build 26300.
-Исходники: рабочее дерево `main` поверх `ddc9936` со всеми правками раунда; оно же закоммичено следующим коммитом
-(код приложения после сборки не менялся). Все размеры и SHA256 ниже посчитаны командами (`Get-FileHash`,
-`scripts/collect-artifacts.ps1`), журналы — в `D:\CLAUDE PROJECT\Temp\ironmemo-win\build-review\`: `tauri-build.log`
-и `msix.log` (сборка 17:29–17:38), `collect.log` (таблица ниже), `icons-target.log`, `icons-artifacts.log`,
-`window.log`, `window-autostart-negctl.log`, `silent-install.log` и `msi-extract.log` (проверки 17:38–17:40 на этой
-сборке), `ram2-*.log` и `network.log` (память и сеть, §4 и `docs/07-test-report.md`); прежние сборки — в журналах
-`build-round2.log` (2026-12-25 02:53), `build-after-audio-round-claude.log` (2026-12-24 15:17), `b142-*.log` (01:02),
-`gate-leaf-1.3.4-hook.log` и `gate-leaf-1.4.2-hook.log` (хук D23) папки `D:\CLAUDE PROJECT\Temp\ironmemo-win\`.
+Дата: 2026-12-26, 08:51 (UTC−05:00; пересборка после раунда «ответы основателя»: решения D126–D137, отчёт
+`docs/13-founder-answers.md`). Машина: этот ПК, Windows 11 Home build 26300.
+Исходники: `main` на `0ec9b2a` (код раунда целиком; после сборки код приложения не менялся, следующие коммиты —
+только документы). Первая сборка раунда (08:16 на `08e0182`, журналы `build-founder-08e0182\`) не прошла сетевой
+замер: само приложение без входа открыло соединение с `152.53.3.211:443` (`mail.ironmemo.com`; это адрес
+`app.ironmemo.com`, сервер входа) — при старте оно спрашивало способы входа; исправлено решением D136, ниже —
+пересборка после исправления. Все размеры и SHA256 ниже посчитаны командами (`Get-FileHash`, `scripts/collect-artifacts.ps1`),
+журналы — в `D:\CLAUDE PROJECT\Temp\ironmemo-win\build-founder\`: `tauri-build.log` и `msix.log` (сборка
+08:48–08:51), `collect.log` (таблица ниже), `icons-target.log`, `icons-artifacts.log`, `window.log`,
+`window-autostart-negctl.log`, `silent-install.log` и `msi-extract.log` (проверки 08:51–08:53 на этой сборке),
+`ram-*.log` и `network.log` (память и сеть, §4 и `docs/07-test-report.md`); прежние сборки — в
+`build-review\` (2026-12-25 17:37), `build-round2.log` (2026-12-25 02:53), `build-after-audio-round-claude.log`
+(2026-12-24 15:17), `b142-*.log` (01:02), `gate-leaf-1.3.4-hook.log` и `gate-leaf-1.4.2-hook.log` (хук D23) папки
+`D:\CLAUDE PROJECT\Temp\ironmemo-win\`.
 
 ## 1. Поставляемые артефакты
 
@@ -20,13 +24,13 @@
 
 | File | Bytes | SHA256 | What it is | Built |
 |---|---|---|---|---|
-| `IronMemo Recorder_0.1.0_x64-setup.exe` | 6772806 | `92ACEBB11003E746C0147E34A20BC362A1C8E64E731E15A404AFD39BF82CECAA` | NSIS installer, per-user (`/S` silent) | 2026-12-25 17:37 |
-| `IronMemo Recorder_0.1.0_x64_en-US.msi` | 8949760 | `CA19D56E10BCB289E2A2DA43A15EA5454FB9BD5E9CEB49A828D40611F36CEE3E` | MSI, per-machine (`msiexec /i ... /quiet`, needs an elevated shell) | 2026-12-25 17:37 |
-| `IronMemoRecorder_0.1.0.0_x64_test.msix` | 7128644 | `1455ACBF8B2DA443114807BABD1455B48CAAAEAB37B09DAA1F2AD569DBADFA95` | test MSIX, self-signed (Publisher CN=Oxford Construction LLC TEST) | 2026-12-25 17:37 |
-| `IronMemoRecorder_0.1.0.0_x64_test.cer` | 1072 | `71D36EBBEF69537D4679807918A2BEA28F341D6EA2A2979D5F75FB327E3DD6A2` | public certificate of the test MSIX (no private key) | 2026-12-25 17:37 |
-| `ironmemo-recorder.exe` | 17450496 | `FB03B06CAC8867C801E9AD1E5C9EDBF5AC218C4E25B0D4E9A11BC11C1E79AFE1` | the application binary inside the installers (listed for its size) | 2026-12-25 17:37 |
+| `IronMemo Recorder_0.1.0_x64-setup.exe` | 6946284 | `55ACE6F01C446A479B48CCBF5FC44FD7F8BFEC1090D95A70D08F5D5AFF0CA0B5` | NSIS installer, per-user (`/S` silent) | 2026-12-26 08:51 |
+| `IronMemo Recorder_0.1.0_x64_en-US.msi` | 9199616 | `9E7B2154FBBAABAEBF1339E6942C4F6C76CCEFF67037DFCE9F27C06AE2CF4D01` | MSI, per-machine (`msiexec /i ... /quiet`, needs an elevated shell) | 2026-12-26 08:51 |
+| `IronMemoRecorder_0.1.0.0_x64_test.msix` | 7394389 | `659797EE4136A2991247345B8C73BD4669AB6EBD94A8832A811A09406EA8DCF2` | test MSIX, self-signed (Publisher CN=Oxford Construction LLC TEST) | 2026-12-26 08:51 |
+| `IronMemoRecorder_0.1.0.0_x64_test.cer` | 1072 | `D91AABE0EE02C6C4582B0EE077E1428851B598B227FC8EFAF5AD728F35318C93` | public certificate of the test MSIX (no private key) | 2026-12-26 08:51 |
+| `ironmemo-recorder.exe` | 18077184 | `6B249B87AB678C4AEC38BA85BD5814AB12734A022E4F6725715E96E70D7FA05F` | the application binary inside the installers (listed for its size) | 2026-12-26 08:51 |
 
-Размеры для людей: NSIS 6,46 МиБ, MSI 8,54 МиБ, MSIX 6,80 МиБ, сам exe 16,6 МиБ (17 450 496 bytes; release-профиль
+Размеры для людей: NSIS 6,62 МиБ, MSI 8,77 МиБ, MSIX 7,05 МиБ, сам exe 17,2 МиБ (18 077 184 bytes; release-профиль
 `opt-level 3`, LTO, `codegen-units 1`, `strip`). Exe в таблице — копия из `target\release` после шага MSI: Tauri
 вписывает в бинарник тип пакета перед каждым бандлом, поэтому exe внутри NSIS отличается от этого файла несколькими
 байтами при том же размере.
@@ -35,8 +39,8 @@
 
 | Шаг | Команда | Результат |
 |---|---|---|
-| NSIS + MSI | `npm run tauri build` (tauri-cli 2.13.1; NSIS 3.13 и WiX 3.14.1 из кэша tauri-cli) | `Finished 2 bundles`: `...\bundle\nsis\IronMemo Recorder_0.1.0_x64-setup.exe (6.46 MiB)`, `...\bundle\msi\IronMemo Recorder_0.1.0_x64_en-US.msi (8.54 MiB)` (release-профиль за 7 мин 12 с) |
-| MSIX (канал Test) | `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps1 -OutDir "D:\CLAUDE PROJECT\Temp\ironmemo-win\msix-out"` | `MSIX BUILT ...IronMemoRecorder_0.1.0.0_x64_test.msix 7128644 bytes` |
+| NSIS + MSI | `npm run tauri build` (tauri-cli 2.13.1; NSIS 3.13 и WiX 3.14.1 из кэша tauri-cli) | `Finished 2 bundles`: `...\bundle\nsis\IronMemo Recorder_0.1.0_x64-setup.exe (6.62 MiB)`, `...\bundle\msi\IronMemo Recorder_0.1.0_x64_en-US.msi (8.77 MiB)` (release-профиль: `3m 12s`) |
+| MSIX (канал Test) | `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps1 -OutDir "D:\CLAUDE PROJECT\Temp\ironmemo-win\msix-out"` | `MSIX BUILT ...IronMemoRecorder_0.1.0.0_x64_test.msix 7394389 bytes` |
 
 Детали шага MSIX (из журнала `b142-msix.log` сборки 01:02; скрипт и раскладка с тех пор не менялись): раскладка из 25 картинок, `makepri` собрал `resources.pri`
 (7 именованных ресурсов, 27 кандидатов), `makeappx` 10.0.26100.9457 упаковал 28 файлов (`Package creation succeeded`,
@@ -59,17 +63,17 @@ release-сборки проходят без исключений в антив�
 ### NSIS: тихая установка, запуск, тихое удаление
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/silent-install-test.ps1` → `SILENT INSTALL OK`
-(прогон 2026-12-25 17:39 на сборке из §1).
+(прогон 2026-12-26 08:52 на сборке из §1).
 
 | Шаг | Измерено |
 |---|---|
 | До установки | установки нет, ключей и ярлыков нет (иначе тест прерывается, ничего не меняя) |
-| `setup.exe /S` в Job Object | код 0 за 5,2 с; exe в `%LOCALAPPDATA%\IronMemo Recorder\` (17 450 496 bytes), DisplayVersion 0.1.0, Publisher Oxford Construction LLC |
+| `setup.exe /S` в Job Object | код 0 за 1,5 с; exe в `%LOCALAPPDATA%\IronMemo Recorder\` (18 077 184 bytes), DisplayVersion 0.1.0, Publisher Oxford Construction LLC |
 | Протокол | `HKCU:\Software\Classes\ironmemo` → `"...\ironmemo-recorder.exe" "%1"` |
 | Иконки (D82) | синих пикселей IronMemo из 1024 в значке 32×32, который показывает Проводник: установщик 579, установленный деинсталлятор 579, установленное приложение 579 (порог 300; у стандартной иконки NSIS — 12) |
-| Запуск с тестовой папкой данных | PID жив через 10 с, в задании 7 процессов, Working Set главного процесса 37 863 424 bytes (36,1 МБ) |
+| Запуск с тестовой папкой данных | PID жив через 10 с, в задании 7 процессов, Working Set главного процесса 38 113 280 bytes (36,3 МБ) |
 | Остановка | `TerminateProcess` по сохранённому дескриптору; дочерних процессов не осталось |
-| `uninstall.exe /S` | код 0, задание пустое через 2,5 с, копия `Un.exe` — код 0 за 1,29 с; папка установки, ключ удаления, ключ протокола и ярлыки удалены |
+| `uninstall.exe /S` | код 0, задание пустое через 0,8 с, копия `Un.exe` — код 0 за 0,44 с; папка установки, ключ удаления, ключ протокола и ярлыки удалены |
 | Хук установщика (D23) | журнал `IRONMEMO_NSIS_HOOK_LOG`: при установке `install ... does not exist, nothing to wait for`; при удалении `uninstall check 0: RmGetList 0, users 0, reboot reasons 0`; `uninstall done after 0 pauses: free, the stock check runs` |
 | Уборка | удалён `HKCU:\Software\Oxford Construction LLC\IronMemo Recorder` (NSIS оставляет его по замыслу), тестовые папки удалены |
 
@@ -168,13 +172,13 @@ MSI собран per-machine (`ALLUSERS = 1`, Program Files), поэтому `ms
 у сессии его нет, и получать его через подтверждение UAC она не вправе (D20). Без повышения проверено всё остальное:
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests-e2e/install/msi-extract-launch.ps1` →
 `MSI EXTRACT LAUNCH OK version=0.1.0 scope=perMachine exe=PFiles\IronMemo Recorder\ironmemo-recorder.exe alive=10s processes=7`
-(прогон 2026-12-25 17:40 на сборке из §1).
+(прогон 2026-12-26 08:52 на сборке из §1).
 
 | Шаг | Измерено |
 |---|---|
 | Таблица Property | ProductName IronMemo Recorder, ProductVersion 0.1.0, Manufacturer Oxford Construction LLC, UpgradeCode `{DA8D0CC5-81FD-5381-BB63-BD07E8006E7B}`, ALLUSERS 1 |
 | `msiexec /a "<msi>" /qn TARGETDIR=<папка> /l*v <журнал>` | код 0 (административный образ: файлы распакованы, в системе ничего не зарегистрировано) |
-| Содержимое | 1 файл: `PFiles\IronMemo Recorder\ironmemo-recorder.exe`, 17 450 496 bytes, версия файла 0.1.0 |
+| Содержимое | 1 файл: `PFiles\IronMemo Recorder\ironmemo-recorder.exe`, 18 077 184 bytes, версия файла 0.1.0 |
 | Подпись Authenticode | `NotSigned`: локальные сборки не подписаны; CI подписывает, когда в окружении `release-windows` заданы секреты сертификата |
 | Запуск exe из образа | жив через 10 с, 7 процессов в задании; остановлен по дескриптору, папка удалена |
 
@@ -193,7 +197,7 @@ MSI собран per-machine (`ALLUSERS = 1`, Program Files), поэтому `ms
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/check-icons.ps1` берёт значок 32×32, который
 показывает Проводник, и считает синие пиксели IronMemo (`packaging/tests/brand-icon.ps1`, порог 300 из 1024):
-`ironmemo-recorder.exe` — 579, `IronMemo Recorder_0.1.0_x64-setup.exe` — 579, `ICONS OK files=2` (17:38, и для
+`ironmemo-recorder.exe` — 579, `IronMemo Recorder_0.1.0_x64-setup.exe` — 579, `ICONS OK files=2` (08:51, и для
 `target\release`, и для копий в `artifacts\`). Отрицательный контроль: установщик прежней сборки со стандартной иконкой
 NSIS давал 12 синих пикселей и `ICONS FAILED bad=1`. MSI и MSIX в Проводнике всегда показывают значок установщика
 Windows; иконка продукта MSI (`ARPPRODUCTICON`) и логотипы MSIX лежат внутри пакетов. Значок в трее в простое — иконка
@@ -205,7 +209,7 @@ Windows; иконка продукта MSI (`ARPPRODUCTICON`) и логотип�
 осталось бы пустым, а юнит-тесты этого не видят. Поэтому release-сборку запускает
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests-e2e/check-window-renders.ps1 -Exe target\release\ironmemo-recorder.exe`:
 приложение стартует в своём Job Object с новой папкой данных, UI Automation читает содержимое WebView2 его окон и ищет
-текст первого запуска. Результат: `WINDOW RENDERS OK chrome_names=34`, найдено «Шаг 1. Вход» (17:38). Отрицательный
+текст первого запуска. Результат: `WINDOW RENDERS OK chrome_names=35`, найдено «Шаг 1. Вход» (08:51). Отрицательный
 контроль с `-Autostart` (только трей, окна нет): `WINDOW RENDER FAILED chrome_names=0`, код 1.
 
 ## 4. Память: Working Set
@@ -214,17 +218,18 @@ Windows; иконка продукта MSI (`ARPPRODUCTICON`) и логотип�
 
 | Режим | Собственный процесс, Working Set | Дерево процессов, Private Bytes |
 |---|---|---|
-| окно открыто | 38,1 МБ | 161,7 МБ (7 процессов) |
-| только трей (`--autostart`) | 23,4 МБ | 7,8 МБ (1 процесс) |
-| трей после крестика окна | 36,3 МБ | 10,5 МБ (1 процесс) |
+| окно открыто | 36,2 МБ | 155,4 МБ (7 процессов) |
+| только трей (`--autostart`) | 23,8 МБ | 7,7 МБ (1 процесс) |
+| трей после крестика окна | 36,6 МБ | 10,6 МБ (1 процесс) |
 
-Установленная из NSIS копия в тесте установки (2026-12-25 17:39, сборка из §1): 36,1 МБ Working Set главного
+Установленная из NSIS копия в тесте установки (2026-12-26 08:52, сборка из §1): 36,3 МБ Working Set главного
 процесса через 10 с после запуска.
 
 ## 5. Ограничения и что дальше
 
 - Локальные артефакты не подписаны Authenticode (SmartScreen покажет предупреждение при скачивании); подпись — в
-  `.github/workflows/release-windows.yml`, только с секретами в окружении `release-windows` и одобрением основателя.
+  `.github/workflows/release-windows.yml`, только для метки `v*` и с секретами в окружении `release-windows`
+  (одобрение человеком в закрытом репозитории GitHub даёт только тариф Enterprise, D132).
 - Тестовый MSIX подписан одноразовым сертификатом и для установки двойным щелчком требует импорта `.cer` в
   `LocalMachine\TrustedPeople` (повышенные права, меняет хранилище доверия машины) — поэтому проверка идёт через
   регистрацию раскладки в режиме разработчика (F2). Магазинный MSIX подписывает Microsoft после сертификации
