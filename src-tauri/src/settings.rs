@@ -11,6 +11,11 @@
 //! The window may change less than the file may hold ([`screen_ipc_patch`], decisions D97-D99): never the API
 //! address, never the indicator position (only dragging the indicator moves it), and a new recordings folder only as
 //! a plain drive-letter path (a network path only when it is the default Documents folder).
+//!
+//! `recordingsDirShared` (revision 2, question 33) is computed, not stored: every read for the window
+//! ([`SettingsStore::get`]) and every change looks at the recordings folder's permissions
+//! ([`crate::folder_acl::is_shared`]); a patch has no such field and settings.json never holds it (a value found there
+//! is ignored and dropped at the next save).
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -519,12 +524,30 @@ fn parse_or_set_aside(path: &Path, bytes: Vec<u8>, defaults: &Settings) -> Setti
     defaults.clone()
 }
 
-/// Atomic write: `settings.json.tmp` then rename over `settings.json`.
+/// JSON key of [`Settings::recordings_dir_shared`], which is computed on every read and never written to the file.
+pub const COMPUTED_SHARED_KEY: &str = "recordingsDirShared";
+
+/// Whether the recordings folder `dir` is open to the other users of this PC, read now from its permissions.
+fn recordings_dir_shared(dir: &str) -> bool {
+    crate::folder_acl::is_shared(Path::new(dir))
+}
+
+/// The bytes settings.json gets: every setting except the computed [`COMPUTED_SHARED_KEY`].
+fn stored_json(settings: &Settings) -> std::io::Result<Vec<u8>> {
+    let mut value = serde_json::to_value(settings).map_err(std::io::Error::other)?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove(COMPUTED_SHARED_KEY);
+    }
+    serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)
+}
+
+/// Atomic write: `settings.json.tmp` then rename over `settings.json`. A missing data folder is created owner-only
+/// ([`crate::folder_acl::create_private_dir_all`]).
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::folder_acl::create_private_dir_all(parent)?;
     }
-    let json = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    let json = stored_json(settings)?;
     let tmp = path.with_extension("json.tmp");
     {
         use std::io::Write;
@@ -589,8 +612,18 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Snapshot of the current settings.
+    /// The current settings as the window gets them: `recordings_dir_shared` is read now from the recordings folder's
+    /// permissions (revision 2, question 33), outside the lock.
     pub fn get(&self) -> Settings {
+        let mut settings = self.snapshot();
+        settings.recordings_dir_shared = recordings_dir_shared(&settings.recordings_dir);
+        settings
+    }
+
+    /// The current settings without looking at any folder, for the shell's own frequent reads (the recorder status,
+    /// the engine configuration at a start): `recordings_dir_shared` is as last computed, so the window is given
+    /// [`SettingsStore::get`].
+    pub fn snapshot(&self) -> Settings {
         lock(&self.current).clone()
     }
 
@@ -604,16 +637,21 @@ impl SettingsStore {
         &self.default_recordings_dir
     }
 
-    /// Lock for a read-modify-write sequence; finish it with [`SettingsStore::commit`].
+    /// Lock for a read-modify-write sequence; finish it with [`SettingsStore::commit`]. The locked value's
+    /// `recordings_dir_shared` is read now, so a change that turns out to change nothing still answers with it.
     pub fn lock(&self) -> MutexGuard<'_, Settings> {
-        lock(&self.current)
+        let mut guard = lock(&self.current);
+        guard.recordings_dir_shared = recordings_dir_shared(&guard.recordings_dir);
+        guard
     }
 
     /// Persist `next` and make it current (the caller holds the guard from [`SettingsStore::lock`]); refused while the
-    /// store is read-only (D105).
-    pub fn commit(&self, guard: &mut MutexGuard<'_, Settings>, next: Settings) -> Result<Settings, IpcError> {
+    /// store is read-only (D105). `recordings_dir_shared` is not saved and not taken from `next`: it is read from the
+    /// (possibly new, just created) recordings folder after the save.
+    pub fn commit(&self, guard: &mut MutexGuard<'_, Settings>, mut next: Settings) -> Result<Settings, IpcError> {
         self.writable()?;
         save(&self.path, &next).map_err(|e| crate::error::io("settings could not be saved", &e))?;
+        next.recordings_dir_shared = recordings_dir_shared(&next.recordings_dir);
         **guard = next.clone();
         Ok(next)
     }
@@ -985,5 +1023,59 @@ mod tests {
         drop(held);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(SettingsStore::open(path, &defaults()).get(), saved, "the next start reads the user's values");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recordings_dir_shared_is_computed_not_stored() {
+        use crate::folder_acl::{create_dir_with_sddl, create_private_dir_all, current_user_sid};
+        let dir = TestDir::new("settings-shared");
+        let base = std::path::absolute(dir.path()).expect("absolute path");
+        let me = current_user_sid().expect("the account SID");
+        // A folder every user of the PC may read in (as one made under D:\ is), made by this test.
+        let open = base.join("Open");
+        create_dir_with_sddl(&open, &format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)")).unwrap();
+        let recordings = open.join("IronMemo Recordings");
+        let path = base.join("data").join("settings.json");
+        let store = SettingsStore::open(path.clone(), &default_settings(&recordings));
+        assert!(!store.get().recordings_dir_shared, "no folder yet");
+
+        // Made the plain way, the folder inherits the open permissions: every read reports it at once.
+        std::fs::create_dir(&recordings).unwrap();
+        assert!(store.get().recordings_dir_shared);
+        assert!(store.lock().recordings_dir_shared, "the read-modify-write view too");
+        assert_eq!(serde_json::to_value(store.get()).unwrap()[COMPUTED_SHARED_KEY], serde_json::Value::Bool(true), "the window's key");
+
+        // Neither the window nor a change sets it, and settings.json never holds it.
+        let patch: SettingsPatch = serde_json::from_str(r#"{"recordingsDirShared":false,"localMode":true}"#).unwrap();
+        assert_eq!(patch, SettingsPatch { local_mode: Some(true), ..Default::default() });
+        assert!(apply_patch(&store.get(), &patch).recordings_dir_shared);
+        let saved = store
+            .update(|s| {
+                s.recordings_dir_shared = false;
+                s.local_mode = true;
+            })
+            .unwrap();
+        assert!(saved.recordings_dir_shared && saved.local_mode);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(COMPUTED_SHARED_KEY), "{text}");
+        assert!(text.contains(r#""localMode": true"#), "{text}");
+
+        // The app makes the folder anew: owner-only, so not shared; a file claiming otherwise changes nothing.
+        std::fs::remove_dir(&recordings).unwrap();
+        create_private_dir_all(&recordings).unwrap();
+        assert!(!store.get().recordings_dir_shared);
+        std::fs::write(&path, text.replacen('{', r#"{"recordingsDirShared": true,"#, 1)).unwrap();
+        let reopened = SettingsStore::open(path.clone(), &default_settings(&recordings));
+        assert!(reopened.get().local_mode, "the file was read");
+        assert!(!reopened.get().recordings_dir_shared, "its claim was not");
+        assert!(!reopened.update(|s| s.recordings_dir_shared = true).unwrap().recordings_dir_shared);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(COMPUTED_SHARED_KEY), "the next save drops the claim");
+
+        // It follows the folder: moved to the open one, it is reported at once by the change itself.
+        let moved = reopened.update(|s| s.recordings_dir = open.to_string_lossy().into_owned()).unwrap();
+        assert!(moved.recordings_dir_shared);
+        assert!(reopened.get().recordings_dir_shared);
+        assert_eq!(reopened.snapshot(), moved, "the shell's own reads see the value the change computed");
     }
 }

@@ -1,7 +1,7 @@
 //! IronMemo Recorder app shell (Tauri v2): the 31 IPC commands of `audio_pipeline::ipc::COMMANDS`, the tray
 //! with its six states, the floating indicator, global hotkeys, OAuth sign-in through the `ironmemo://`
 //! deep link with the refresh token in Windows Credential Manager, settings, the credits check, the consent
-//! rule, diagnostics and safe quit.
+//! rule, diagnostics and safe quit. Folders the app creates get an owner-only DACL ([`folder_acl`]).
 //!
 //! The audio engine is reached through the traits in [`services`]; the real implementations are wired in
 //! `wiring.rs` behind the `integrated` cargo feature. Without it every engine-backed command answers
@@ -14,6 +14,7 @@ pub mod credits;
 pub mod diagnostics;
 pub mod error;
 pub mod events;
+pub mod folder_acl;
 pub mod hotkeys;
 pub mod i18n;
 pub mod indicator;

@@ -29,9 +29,28 @@ function Remove-DefaultDataDirIfCreated {
     return "removed the empty $dir that the app created"
 }
 
+# A release build takes IRONMEMO_DATA_DIR (and IRONMEMO_LOG) only in the explicit test mode (founder answer 35 A of
+# 2026-12-26): IRONMEMO_TEST_MODE=1 and a file .ironmemo-test-data already in the folder IRONMEMO_DATA_DIR names.
+# Without both it ignores the variable and uses the user's real data folder and Documents, so every launch here sets
+# both and checks the marker before the start.
+$script:ImTestDataMarker = '.ironmemo-test-data'
+
+function Set-TestDataMarker {
+    # Creates <DataDir>\.ironmemo-test-data unless it exists (a measurement script may have written its own note into
+    # it); throws when something other than a file holds that name, because the release build would then not take the
+    # folder.
+    param([Parameter(Mandatory = $true)][string]$DataDir)
+    $marker = Join-Path $DataDir $script:ImTestDataMarker
+    if (-not (Test-Path -LiteralPath $marker)) {
+        Set-Content -LiteralPath $marker -Value 'IronMemo test data folder (tests-e2e/app-under-test.ps1): a release build uses it only with IRONMEMO_TEST_MODE=1' -Encoding ASCII
+    }
+    if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw "$marker is not a file: the release build would ignore IRONMEMO_DATA_DIR and use the real profile" }
+}
+
 function Start-AppInJob {
     # Starts <Exe> with IRONMEMO_DATA_DIR and WEBVIEW2_USER_DATA_FOLDER pointed into <DataDir> (so the app writes
-    # nothing to the user's profile) inside a new Job Object. Returns the JobProcess.
+    # nothing to the user's profile) inside a new Job Object, in the explicit test mode: IRONMEMO_TEST_MODE=1 and the
+    # marker .ironmemo-test-data in <DataDir>. Returns the JobProcess. The three variables are restored afterwards.
     # -SecondInstance launches a further copy on purpose (the single-instance hand-over test): it skips the check
     # that no copy is running and expects the new process to hand its arguments over and exit.
     param([Parameter(Mandatory = $true)][string]$Exe, [string]$ArgLine = '', [Parameter(Mandatory = $true)][string]$DataDir,
@@ -39,15 +58,19 @@ function Start-AppInJob {
     $others = [IronMemoInstallTests.InstanceGuard]::Describe([System.IO.Path]::GetFileNameWithoutExtension($Exe))
     if ($others -and -not $SecondInstance) { throw "another copy of the app is already running ($others): its single-instance guard would make the launch under test exit at once; close it and rerun" }
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    Set-TestDataMarker -DataDir $DataDir
     $previousData = $env:IRONMEMO_DATA_DIR
     $previousWebView = $env:WEBVIEW2_USER_DATA_FOLDER
+    $previousTestMode = $env:IRONMEMO_TEST_MODE
     $env:IRONMEMO_DATA_DIR = $DataDir
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $DataDir 'webview2'
+    $env:IRONMEMO_TEST_MODE = '1'
     try {
         return [IronMemoInstallTests.JobProcess]::Start($Exe, $ArgLine, (Split-Path -Parent $Exe))
     } finally {
         $env:IRONMEMO_DATA_DIR = $previousData
         $env:WEBVIEW2_USER_DATA_FOLDER = $previousWebView
+        $env:IRONMEMO_TEST_MODE = $previousTestMode
     }
 }
 

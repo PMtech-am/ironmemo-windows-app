@@ -5,7 +5,10 @@
 //!   when the peak exceeds -40 dBFS and the RMS -70 dBFS (somebody spoke).
 //! * Process / system loopback: the app plays its own 1 kHz tone (`play_test_tone`) while capturing its own
 //!   process tree or the whole system output for 2.5 s; passes when the capture is louder than -40 dBFS RMS
-//!   and its dominant frequency (Goertzel scan) is within 20 Hz of the tone.
+//!   and its dominant frequency (Goertzel scan) is within 20 Hz of the tone. The system-output test («Весь звук ПК»)
+//!   listens to the device the tone plays on, `AudioPlatform::default_output_id()` (revision 2, question 23 A), not
+//!   to the output a recording would pick by its call-carrying ranking, so it hears its own tone; when the platform
+//!   cannot name that device it falls back to the recording's choice (`device_id: None`).
 //!
 //! [`SelfTestGate`] runs one self-test at a time and the same test again only after [`SELF_TEST_COOLDOWN`] (D102): a
 //! script in the window cannot keep the microphone open by calling `run_self_test` in a loop.
@@ -351,16 +354,33 @@ fn own_exe_name() -> String {
         .unwrap_or_else(|| "ironmemo-recorder.exe".to_string())
 }
 
-fn tone_test(platform: &dyn AudioPlatform, kind: SelfTestKind, events: &dyn EventSink) -> Result<SelfTestResult, IpcError> {
-    let spec = match kind {
+/// The output device the test tone plays on (question 23 A); `None` when the platform cannot name it (an error is
+/// logged), and the system-output test then captures the output a recording would pick.
+fn tone_output(platform: &dyn AudioPlatform) -> Option<String> {
+    match platform.default_output_id() {
+        Ok(id) => id.filter(|id| !id.is_empty()),
+        Err(err) => {
+            tracing::warn!(error = %err, "the default output could not be named; the system output test listens to the output a recording would use");
+            None
+        }
+    }
+}
+
+/// What the tone test captures: this process tree, or the whole output of the device the tone plays on.
+fn tone_spec(platform: &dyn AudioPlatform, kind: SelfTestKind) -> SourceSpec {
+    match kind {
         SelfTestKind::ProcessLoopback => SourceSpec::ProcessTree {
             root_pid: std::process::id(),
             root_started_at_ms: None,
             exe_name: own_exe_name(),
             label: "IronMemo self-test".to_string(),
         },
-        _ => SourceSpec::SystemOutput { device_id: None, label: "System output test".to_string() },
-    };
+        _ => SourceSpec::SystemOutput { device_id: tone_output(platform), label: "System output test".to_string() },
+    }
+}
+
+fn tone_test(platform: &dyn AudioPlatform, kind: SelfTestKind, events: &dyn EventSink) -> Result<SelfTestResult, IpcError> {
+    let spec = tone_spec(platform, kind);
     let mut source = platform.open(&spec)?;
     source.start()?;
     let (captured, tone) = std::thread::scope(|scope| {
@@ -478,6 +498,36 @@ mod tests {
             run(&wrong, SelfTestKind::SystemLoopback, None, MicrophoneRole::Communications, &CollectingSink::default()).unwrap().result;
         assert!(!result.ok);
         assert!((result.peak_hz.unwrap() - 440.0).abs() <= 2.0);
+    }
+
+    #[test]
+    fn system_loopback_test_records_the_default_output() {
+        let tone = || sine(1000.0, 0.3, 48_000, 3.0);
+        let run_kind = |platform: &FakePlatform, kind: SelfTestKind| {
+            run(platform, kind, None, MicrophoneRole::Communications, &CollectingSink::default()).unwrap().result
+        };
+        let output = |device_id: Option<&str>| SourceSpec::SystemOutput {
+            device_id: device_id.map(str::to_string),
+            label: "System output test".to_string(),
+        };
+        // Question 23 A: the device the tone plays on, named by the platform, is the one the test listens to.
+        let speakers = "{0.0.0.00000000}.{5b7e9d3a-0c41-4f6e-9a2b-7d1c3e5f8a90}";
+        let platform = FakePlatform::with_signal(tone()).with_default_output(Ok(Some(speakers.to_string())));
+        let result = run_kind(&platform, SelfTestKind::SystemLoopback);
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(platform.opened(), vec![output(Some(speakers))]);
+        assert_eq!(platform.tones_played(), 1);
+        // Unknown, empty or failing: the output a recording would pick, as before.
+        for answer in [Ok(None), Ok(Some(String::new())), Err("no default render endpoint".to_string())] {
+            let platform = FakePlatform::with_signal(tone()).with_default_output(answer.clone());
+            assert!(run_kind(&platform, SelfTestKind::SystemLoopback).ok, "{answer:?}");
+            assert_eq!(platform.opened(), vec![output(None)], "{answer:?}");
+        }
+        // The process test captures this process tree whatever the default output is.
+        let platform = FakePlatform::with_signal(tone()).with_default_output(Ok(Some(speakers.to_string())));
+        assert!(run_kind(&platform, SelfTestKind::ProcessLoopback).ok);
+        let opened = platform.opened();
+        assert!(matches!(opened.as_slice(), [SourceSpec::ProcessTree { root_pid, .. }] if *root_pid == std::process::id()), "{opened:?}");
     }
 
     #[test]

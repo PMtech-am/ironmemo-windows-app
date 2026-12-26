@@ -15,7 +15,10 @@
      Explorer (brand-icon.ps1: at least $BrandIconMinBluePixels IronMemo-blue pixels in the 32x32 shell icon; the
      stock NSIS icon has 12, decision D82), launches it with IRONMEMO_DATA_DIR=<DataDir> and WEBVIEW2_USER_DATA_FOLDER=<DataDir>\webview2 in its own Job
      Object, and checks that the saved PID stays alive for -AliveSeconds (default 10 s, as in TEST.md section 6;
-     this also covers "alive after 5 s").
+     this also covers "alive after 5 s"). The launch is in the explicit test mode: IRONMEMO_TEST_MODE=1 and the
+     marker file <DataDir>\.ironmemo-test-data, created before the start. A release build takes IRONMEMO_DATA_DIR
+     only with both (founder answer 35 A); without them the installed app would use the real profile. The three
+     variables are restored right after the start.
   5. Stops the app with TerminateProcess on the saved process handle (never by image name), waits until its
      WebView2 children have left the job; only if they linger, terminates that job (it contains only processes
      this test started).
@@ -41,7 +44,8 @@
      not close, a later check found it free, and the process exited with 0), "not exercised" (its first check found the
      exe free) or what else the trace shows. The verdict line (SILENT INSTALL OK / FAILED) does not depend on it.
   7. Removes only what this test created and the uninstaller keeps by design (HKCU\Software\<publisher>\<productName>
-     with the remembered install folder, %LOCALAPPDATA%\<identifier> if the app created it, the data and work folders).
+     with the remembered install folder, %LOCALAPPDATA%\<identifier> if the app created it, the data and work folders;
+     the test-mode marker alone when the data folder existed before the run).
   Prints SILENT INSTALL OK and exits 0 only when every step passed; otherwise prints SILENT INSTALL FAILED / ABORTED
   with the reasons and exits 1. The uninstaller runs without /DELETEAPPDATA so that it never deletes
   %APPDATA%\<identifier> or %LOCALAPPDATA%\<identifier> folders this test did not create.
@@ -616,6 +620,8 @@ $uninstallVerdict = $null
 $installTrace = $null
 $reinstallTrace = $null
 $uninstallTrace = $null
+$testMarker = $null
+$testMarkerCreated = $false
 
 try {
     $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -734,7 +740,15 @@ try {
     Write-Step ("icons       : IronMemo-blue pixels of 1024: {0} (at least {1} each)" -f ($iconCounts -join ', '), $BrandIconMinBluePixels)
 
     # ---- launch with the test data folder, check the saved PID after AliveSeconds ----
-    $appEnv = @{ IRONMEMO_DATA_DIR = $DataDir; WEBVIEW2_USER_DATA_FOLDER = (Join-Path $DataDir 'webview2') }
+    # The installed release build takes IRONMEMO_DATA_DIR only in the explicit test mode (founder answer 35 A):
+    # IRONMEMO_TEST_MODE=1 and the marker file .ironmemo-test-data already in that folder.
+    $testMarker = Join-Path $DataDir '.ironmemo-test-data'
+    if (-not (Test-Path -LiteralPath $testMarker)) {
+        Set-Content -LiteralPath $testMarker -Value 'IronMemo test data folder (packaging/tests/silent-install-test.ps1): a release build uses it only with IRONMEMO_TEST_MODE=1' -Encoding ASCII
+        $testMarkerCreated = $true
+    }
+    if (-not (Test-Path -LiteralPath $testMarker -PathType Leaf)) { throw "$testMarker is not a file: the installed release build would ignore IRONMEMO_DATA_DIR and use the real profile" }
+    $appEnv = @{ IRONMEMO_DATA_DIR = $DataDir; WEBVIEW2_USER_DATA_FOLDER = (Join-Path $DataDir 'webview2'); IRONMEMO_TEST_MODE = '1' }
     foreach ($name in $appEnv.Keys) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process'); [Environment]::SetEnvironmentVariable($name, $appEnv[$name], 'Process') }
     try {
         $app = [IronMemoPackagingTests.JobProcess]::Start($installedExe, '', $DataDir)
@@ -742,7 +756,7 @@ try {
         foreach ($name in $appEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }
     }
     $appPid = $app.Id
-    Write-Step "launch      : PID $appPid with IRONMEMO_DATA_DIR=$DataDir"
+    Write-Step "launch      : PID $appPid with IRONMEMO_DATA_DIR=$DataDir in the test mode (IRONMEMO_TEST_MODE=1, $testMarker)"
     if ($app.WaitForExit($AliveSeconds * 1000)) { throw ("app PID {0} exited within {1} s (exit code {2})" -f $appPid, $AliveSeconds, $app.ExitCode) }
     $live = Get-Process -Id $appPid -ErrorAction SilentlyContinue
     if (-not $live) { throw "PID $appPid not found after $AliveSeconds s" }
@@ -909,6 +923,10 @@ try {
     foreach ($jp in @($app, $installer, $uninstaller)) { if ($null -ne $jp) { $jp.Dispose() } }
     foreach ($name in @('TEMP', 'TMP')) { if ($savedEnv.ContainsKey($name)) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') } }
     Reset-HookTrace
+    if ($testMarkerCreated -and -not $created.ContainsKey($DataDir) -and (Test-Path -LiteralPath $testMarker -PathType Leaf)) {
+        Remove-Item -LiteralPath $testMarker -Force -ErrorAction SilentlyContinue
+        Write-Step "cleanup     : removed the test-mode marker $testMarker from the data folder that existed before the run"
+    }
     foreach ($dir in @($workDir, $DataDir)) {
         if ($dir -and $created.ContainsKey($dir)) { if (-not (Remove-OwnedFolder $dir 'test folder')) { $failures.Add("could not remove test folder $dir") } }
     }

@@ -142,13 +142,15 @@ impl EventSink for CollectingSink {
     }
 }
 
-/// Behaviour the tests switch on in the fakes after the harness is built.
+/// Behaviour the tests switch on in the fakes after the harness is built, and what the fakes saw.
 #[derive(Default)]
 pub struct FakeHooks {
     /// The fake recorder's `stop` waits at this gate (a stop that waits for the disk, D118).
     stop_gate: Mutex<Option<Arc<Gate>>>,
     /// The fake upload queue's `shutdown` runs this once (quit tests).
     on_shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The last request the fake recorder's `start` received.
+    last_start: Mutex<Option<StartRequest>>,
 }
 
 /// Start with Windows and the other side effects of `update_settings`, recorded instead of performed: the real
@@ -277,12 +279,16 @@ pub struct FakePlatform {
     signal: Arc<Vec<f32>>,
     gains: [f32; 2],
     tones: AtomicUsize,
+    /// What `default_output_id` answers (an error as its message).
+    default_output: Result<Option<String>, String>,
+    /// Every spec `open` received, in order.
+    opened: Mutex<Vec<SourceSpec>>,
 }
 
 impl FakePlatform {
-    /// Sources deliver this mono signal on both channels.
+    /// Sources deliver this mono signal on both channels; the default output is unknown, as with the trait's default.
     pub fn with_signal(signal: Vec<f32>) -> Self {
-        Self { signal: Arc::new(signal), gains: [1.0, 1.0], tones: AtomicUsize::new(0) }
+        Self { signal: Arc::new(signal), gains: [1.0, 1.0], tones: AtomicUsize::new(0), default_output: Ok(None), opened: Mutex::default() }
     }
 
     /// Scale the left and right channel (a microphone pair in opposite phase, an empty channel).
@@ -291,9 +297,20 @@ impl FakePlatform {
         self
     }
 
+    /// `default_output_id` answers `answer` (`Err` carries the message of a device error).
+    pub fn with_default_output(mut self, answer: Result<Option<String>, String>) -> Self {
+        self.default_output = answer;
+        self
+    }
+
     /// Test tones played so far.
     pub fn tones_played(&self) -> usize {
         self.tones.load(Ordering::SeqCst)
+    }
+
+    /// The specs opened so far, in order.
+    pub fn opened(&self) -> Vec<SourceSpec> {
+        lock(&self.opened).clone()
     }
 }
 
@@ -358,6 +375,7 @@ impl AudioPlatform for FakePlatform {
     }
 
     fn open(&self, spec: &SourceSpec) -> PipelineResult<Box<dyn CaptureSource>> {
+        lock(&self.opened).push(spec.clone());
         Ok(Box::new(FakeSource { spec: spec.clone(), signal: self.signal.clone(), gains: self.gains, pos: 0 }))
     }
 
@@ -376,6 +394,10 @@ impl AudioPlatform for FakePlatform {
     fn play_test_tone(&self, _frequency_hz: f32, _duration: Duration, _level: f32) -> PipelineResult<()> {
         self.tones.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn default_output_id(&self) -> PipelineResult<Option<String>> {
+        self.default_output.clone().map_err(PipelineError::SourceUnavailable)
     }
 }
 
@@ -415,6 +437,7 @@ impl Recorder for FakeRecorder {
     }
 
     fn start(&mut self, request: &StartRequest) -> PipelineResult<RecordingInfo> {
+        *lock(&self.hooks.last_start) = Some(request.clone());
         self.require(&[Phase::Idle])?;
         if !request.consent_confirmed {
             return Err(PipelineError::ConsentRequired);
@@ -628,7 +651,7 @@ impl FakeParts<'_> {
         Services {
             platform: Arc::new(FakePlatform::with_signal(signal)),
             recorder: Mutex::new(Box::new(FakeRecorder::new(self.log.clone(), self.store.clone(), self.hooks.clone()))),
-            recorder_config: Mutex::new(engine_config(self.paths, &self.settings.get())),
+            recorder_config: Mutex::new(engine_config(self.paths, &self.settings.snapshot())),
             factory: Box::new(FakeFactory {
                 log: self.log.clone(),
                 store: self.store.clone(),
@@ -762,6 +785,11 @@ impl Harness {
     /// The fake upload queue runs `hook` once inside its `shutdown`.
     pub fn on_uploads_shutdown(&self, hook: impl FnOnce() + Send + 'static) {
         *lock(&self.hooks.on_shutdown) = Some(Box::new(hook));
+    }
+
+    /// The last request the fake recorder's `start` received (what the shell sent to the engine).
+    pub fn last_start_request(&self) -> Option<StartRequest> {
+        lock(&self.hooks.last_start).clone()
     }
 
     /// The tray after every message the shell sent to the tray thread so far (events and deleted recordings), folded
