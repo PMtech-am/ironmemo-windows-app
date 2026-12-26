@@ -15,14 +15,16 @@ tauri #4818); MSIX делает отдельный скрипт `packaging/msix/
 |---|---|
 | `src-tauri/tauri.windows.conf.json` | Windows-часть конфига Tauri (сливается поверх `tauri.conf.json`): NSIS `installMode: currentUser`, языки NSIS English + Russian, WebView2 `embedBootstrapper`, WiX `en-US` и закреплённый `upgradeCode`, `allowDowngrades: false`. Подписи здесь нет — она только в CI |
 | `packaging/nsis/tauri.microsoftstore.conf.json` | вариант для Store-листинга EXE/MSI (канал A): WebView2 `offlineInstaller`, автономный установщик (+≈127 МБ по документации Tauri) |
-| `packaging/nsis/ci-signing.ps1` | помощник CI: секреты окружения `release-windows` → merge-конфиг подписи для `tauri bundle` |
+| `packaging/nsis/ci-signing.ps1` | помощник задания `sign`: план подписи по флагам «секрет есть/нет» (`-Plan`), merge-конфиг подписи для `tauri bundle` (`-Method`), удаление импортированного сертификата (`-Cleanup`), проверка подписанного bundle по байтам (`-Verify`: подпись установщиков, exe внутри NSIS и MSI, `.sig`) |
 | `packaging/nsis/installer-hooks.nsh` | хуки NSIS `NSIS_HOOK_PREINSTALL` и `NSIS_HOOK_PREUNINSTALL` (подключены ключом `installerHooks` в `src-tauri/tauri.windows.conf.json`): перед штатной проверкой Tauri `CheckIfAppIsRunning` ждут до 10 с, пока exe держат только процессы, которые эта учётная запись закрыть не вправе (служба Windows InventorySvc, антивирус); необязательный журнал проверок — в файл из переменной окружения `IRONMEMO_NSIS_HOOK_LOG`; решение D23 |
 | `packaging/msix/AppxManifest.xml` | шаблон манифеста MSIX (каналы B и C) |
 | `packaging/msix/Assets/*.png` | 25 картинок с квалификаторами `scale-100/200/400`, `targetsize-16…256`, `altform-unplated` |
 | `packaging/msix/make-assets.py` | генератор этих картинок из `packaging/icon-source/ironmemo-recorder-1024.png` (Pillow) |
 | `packaging/msix/build-msix.ps1` | сборка MSIX: staging → `makepri` → `makeappx pack` → подпись тестовым сертификатом |
 | `packaging/tests/silent-install-test.ps1` | тест тихой установки NSIS, запуска и тихого удаления |
-| `.github/workflows/release-windows.yml` | CI-конвейер релиза |
+| `.github/workflows/release-windows.yml` | CI-конвейер релиза: `checks`, `build` без секретов, `signing-tools`, `sign` (единственное задание с секретами), `publish` (черновик релиза только из подписанного набора) |
+| `.github/requirements/workflow-oracle.txt` | PyYAML 6.0.3 с sha256 всех колёс для оракула workflow (`pip install --require-hashes`) |
+| `scripts/gates/fixtures/workflow-controls/` | контрольные workflow для `check-workflow.py --controls` (по одному на правило) и их генератор `make-controls.py` |
 
 ## 1. NSIS и MSI локально
 
@@ -155,37 +157,46 @@ Manager и строку с решением, тест переносит их в
 
 ## 4. CI: `.github/workflows/release-windows.yml`
 
-Запуск: тег `v*` или вручную (`workflow_dispatch`). Все job'ы — `windows-latest` (Windows Server 2025; NSIS
-в образе нет, Tauri скачивает его сам). Права по умолчанию `contents: read`, `contents: write` — только у
-job'а черновика релиза. Actions закреплены полными SHA коммитов.
+Запуск: вручную (`workflow_dispatch`) или push тега `v*`. Все задания — `windows-latest` (Windows Server 2025; NSIS
+в образе нет, Tauri скачивает его сам). Права по умолчанию `contents: read`, `contents: write` — только у `publish`.
+Actions закреплены полными SHA коммитов, pip ставит пакеты только с `--require-hashes`, npm — только
+`npm ci --ignore-scripts`, кэшей нет. Как запускать, кто одобряет окружение, какой ruleset защищает теги и что
+остаётся риском — в `PACKAGING.md` §6.
 
-| Job | Что делает |
+| Задание | Что делает |
 |---|---|
-| `checks` | `cargo fmt --check` через гейт `check-fmt` (замороженные файлы контракта сохраняют свою вёрстку, D49), `cargo clippy -D warnings`, `cargo test --workspace --locked`, сборка UI, гейты: `check-ipc-sync --handlers`, `check-freeze`, `check-os-agnostic`, `verify-workspace`, `verify-layout`, `scan-trackers`, `scan-token-logging`, `check-msix-manifest`, `scan-placeholders`, `check-workflow` |
-| `build` (Environment `release-windows`) | `scan-secrets`; `npm ci --ignore-scripts`; `tauri build --no-bundle`; план подписи (есть ли секреты, без их значений); `cargo install artifact-signing-cli` (только для Azure) и переустановка Tauri CLI из lock-файла; проверка, что отслеживаемые файлы не изменились; до этой проверки ни один шаг не видит секретов (D110); подготовка подписи отдельным шагом для Azure или для PFX, ключ обновлений в подготовку не попадает; `tauri bundle` NSIS + MSI (подпись, если есть секреты), импортированный сертификат сразу удаляется; тестовый MSIX (канал C) и, если заданы переменные Partner Center, Store-MSIX (канал B); `verify-artifacts`; `SHA256SUMS.txt`; загрузка артефактов; тест тихой установки на чистом раннере |
-| `release` (только теги `v*`) | черновик GitHub Release со всеми файлами и `SHA256SUMS.txt` |
+| `checks` | `cargo fmt --check` через гейт `check-fmt` (замороженные файлы контракта сохраняют свою вёрстку, D49), `cargo clippy -D warnings`, `cargo test --workspace --locked`, сборка UI, гейты: `check-ipc-sync --handlers`, `check-freeze`, `check-os-agnostic`, `verify-workspace`, `verify-layout`, `scan-trackers`, `scan-token-logging`, `check-msix-manifest`, `scan-placeholders`, `scan-secrets`; PyYAML из `.github/requirements/workflow-oracle.txt` и `check-workflow` вместе с контрольными workflow |
+| `build` (без секретов) | `npm ci --ignore-scripts`; `tauri build --no-bundle`; exe приложения — артефакт `app-exe-<версия>` (7 дней: столько `sign` может ждать одобрения) с SHA-256 в выходах задания; `tauri bundle --no-sign` NSIS + MSI; тестовый MSIX (канал C) и, если заданы переменные Partner Center, Store-MSIX (канал B); `verify-artifacts`; набор помечается как неподписанный (`_UNSIGNED` в именах, `UNSIGNED-README.txt`, `SHA256SUMS.txt`) и выкладывается как `ironmemo-recorder-windows-<версия>-unsigned` (30 дней); тест тихой установки на чистом раннере |
+| `signing-tools` (без секретов; только теги и только для Azure) | `cargo install artifact-signing-cli --version 0.12.0 --locked` на отдельном раннере; exe — артефакт, SHA-256 — выход задания |
+| `sign` (окружение `release-windows`, только теги `v*`) | план подписи (есть ли секреты, без их значений); без метода — дальше ничего; иначе закреплённый Rust (только для `cargo metadata` и `rustc -vV`), Tauri CLI из корневого lock-файла, exe из `build` по artifact id со сверкой SHA-256, `artifact-signing-cli` из `signing-tools` (Azure) со сверкой SHA-256; проверка, что отслеживаемые файлы не изменились; подготовка подписи отдельным шагом для Azure или для PFX; `tauri bundle` NSIS + MSI с подписью (exe внутри подписывается до упаковки, `.sig` пишутся после подписи установщиков); импортированный сертификат сразу удаляется; `ci-signing.ps1 -Verify`; `SHA256SUMS.txt`; артефакт `ironmemo-recorder-windows-<версия>-signed` |
+| `publish` (только теги `v*` и только при подписанном наборе) | скачивает набор `sign` по artifact id, сверяет `SHA256SUMS.txt` и подписи Authenticode, создаёт черновик GitHub Release |
 
-Секреты и переменные окружения `release-windows` (всё необязательно; без них сборка просто не подписана):
+Без ключей подписи запуск зелёный: результат — артефакт `...-unsigned`, `sign` останавливается после плана,
+`publish` пропускается; ничего неподписанного не публикуется (`PACKAGING.md` §6.3).
+
+Секреты и переменные (всё необязательно; без них выпуск неподписан и не публикуется):
 
 | Имя | Тип | Зачем |
 |---|---|---|
-| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | secrets | Azure Artifact Signing (Basic $9.99 в месяц) через `artifact-signing-cli` в `signCommand` |
-| `ARTIFACT_SIGNING_ENDPOINT`, `ARTIFACT_SIGNING_ACCOUNT`, `ARTIFACT_SIGNING_PROFILE` | variables | адрес, аккаунт и профиль сертификата Artifact Signing |
-| `WINDOWS_CERTIFICATE_PFX_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` | secrets | OV-сертификат файлом .pfx (такие выдавали до 2023-06-01; новые OV-ключи живут в железе или облачном HSM) |
-| `WINDOWS_TIMESTAMP_URL` | variable | RFC 3161 TSA для PFX-пути (по умолчанию `http://timestamp.digicert.com`) |
-| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secrets | подпись артефактов апдейтера (`.sig`); ключ живёт только здесь, никогда на рабочем ПК |
-| `MSIX_STORE_IDENTITY_NAME`, `MSIX_STORE_PUBLISHER` | variables | Identity из Partner Center для Store-MSIX |
+| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | секреты окружения `release-windows` | Azure Artifact Signing (Basic $9.99 в месяц) через `artifact-signing-cli` в `signCommand` |
+| `ARTIFACT_SIGNING_ENDPOINT`, `ARTIFACT_SIGNING_ACCOUNT`, `ARTIFACT_SIGNING_PROFILE` | переменные репозитория | адрес, аккаунт и профиль сертификата Artifact Signing (условие `signing-tools` видит только переменные репозитория) |
+| `WINDOWS_CERTIFICATE_PFX_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` | секреты окружения | OV-сертификат файлом .pfx (такие выдавали до 2023-06-01; новые OV-ключи живут в железе или облачном HSM) |
+| `WINDOWS_TIMESTAMP_URL` | переменная | RFC 3161 TSA для PFX-пути (по умолчанию `http://timestamp.digicert.com`) |
+| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | секреты окружения | подпись артефактов апдейтера (`.sig`); ключ живёт только здесь, никогда на рабочем ПК |
+| `TAURI_UPDATER_PUBKEY` | переменная | открытый ключ к `TAURI_SIGNING_PRIVATE_KEY` (содержимое `.pub`); без него план подписи падает, если задан закрытый ключ |
+| `MSIX_STORE_IDENTITY_NAME`, `MSIX_STORE_PUBLISHER` | переменные репозитория | Identity из Partner Center для Store-MSIX |
 
 EV-сертификат не нужен: с 2024 года он не даёт преимущества в SmartScreen; варианты — OV Authenticode или
 Azure Artifact Signing.
 
-Ограничение GitHub: на тарифе Free секреты окружений и required reviewers доступны только в публичных
-репозиториях; на Pro/Team reviewers в приватных репозиториях тоже недоступны. В приватном репозитории на Free
-сборка пойдёт без подписи. Варианты (docs/04 §15): отдельный публичный репозиторий релизов; GitHub Enterprise;
-приватный репозиторий с защищёнными тегами `v*` и минимумом коллабораторов.
+Ограничение GitHub для закрытого репозитория: окружения и rulesets есть на Pro, Team и Enterprise Cloud, а required
+reviewers — только на Enterprise Cloud; на Free нет ни того, ни другого (подробно и с точными настройками —
+`PACKAGING.md` §6.5). Варианты (docs/04 §15): отдельный публичный репозиторий релизов; GitHub Enterprise; закрытый
+репозиторий с ruleset на теги `v*` и минимумом коллабораторов.
 
-Артефакты в `SHA256SUMS.txt` и в релизе переименованы без пробелов (`IronMemo-Recorder_<версия>_x64-setup.exe`),
-потому что GitHub всё равно заменяет пробелы в именах файлов релиза.
+Файлы в `SHA256SUMS.txt` и в релизе переименованы без пробелов (`IronMemo-Recorder_<версия>_x64-setup.exe`),
+потому что GitHub всё равно заменяет пробелы в именах файлов релиза. `SHA256SUMS.txt` пишется с переводами строк LF,
+поэтому подходит и `sha256sum -c`.
 
 ## 5. Известные проблемы и непроверенное
 
@@ -200,7 +211,11 @@ Azure Artifact Signing.
    объявляет `uap:Protocol`, а передача URL в командную строку упакованного full-trust приложения
    документацией Microsoft явно описана только для `uap3:Protocol Parameters="&quot;%1&quot;"`. Проверить на
    канале C; если URL не приходит, перейти на `uap3:Protocol` (сейчас гейт требует именно `uap:Protocol`).
-3. Подпись в CI (Artifact Signing и PFX) не запускалась: секретов ещё нет. Без секретов путь «без подписи»
-   проверен локально.
+3. Workflow ни разу не запускался на GitHub (это платно, ключей подписи ещё нет). Проверено на этом ПК: оракул
+   `check-workflow.py` (`WORKFLOW VERIFIED (5 jobs, secrets only in: sign)`, 37 контрольных workflow падают каждый
+   со своим правилом), actionlint 1.7.12, 15 проверок режимов `ci-signing.ps1` с фиктивными значениями, `-Verify` на
+   неподписанном локальном bundle (отрицательный контроль: NotSigned) и 17 проверок тестового скрипта для распаковки
+   exe из MSI и проверки `.sig` на синтетических подписях. Подпись настоящим сертификатом, Azure Artifact Signing,
+   скачивание артефактов между заданиями и одобрение окружения не проверены.
 4. Установщики, собранные в этом листе, содержат каркас приложения (скрытое главное окно без логики);
    драйвер пересоберёт их после интеграции теми же командами.

@@ -1,0 +1,14 @@
+{
+  "name": "ironmemo-recorder-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Tooling entry point for IronMemo Recorder for Windows (Tauri CLI, gate scripts). The UI lives in ui/.",
+  "scripts": {
+    "tauri": "tauri",
+    "diagnose": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/diagnose-toolchain.ps1",
+    "pretauri": "node scripts/fetch-tools.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

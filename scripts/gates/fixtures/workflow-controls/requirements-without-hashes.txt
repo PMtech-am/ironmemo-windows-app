@@ -1,0 +1,2 @@
+# Control fixture for PIP_REQUIREMENTS: a pin without --hash lines.
+pyyaml==6.0.3
