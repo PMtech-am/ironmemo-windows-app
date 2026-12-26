@@ -3,6 +3,11 @@
 //!
 //! `cargo test -p capture-win --locked -- --ignored --test-threads=1`
 //!
+//! The tests of the output conditions, the volume compensation, Windows ducking and the output ranking (founder
+//! answers 15, 16, 18, 19, 20, 23) only read audio settings, never change one (D18). Two of them need hardware
+//! this PC may lack: a communications microphone (ducking) and a second active output (ranking); they fail with
+//! a plain message instead of passing without a measurement.
+//!
 //! Helper processes are `tone-player` children: each one is killed and reaped through its own `Child`
 //! handle when its guard drops, and sits in a Job Object with KILL_ON_JOB_CLOSE so that it also dies if the
 //! test process itself is torn down.
@@ -16,26 +21,37 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use audio_pipeline::{AudioPlatform, CaptureSource, PipelineError, SourceHealth, SourceSpec};
+use audio_pipeline::{AudioPlatform, CaptureSource, MicrophoneRole, PipelineError, SourceHealth, SourceSpec};
+use capture_win::convert::{append_f32, PcmLayout};
+use capture_win::output::{choose_output, OutputActivity, OutputCandidate};
 use capture_win::{process_start_time_ms, WindowsAudioPlatform};
 use realfft::RealFftPlanner;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::Media::Audio::{
+    eCapture, eCommunications, eConsole, eRender, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE, ENDPOINT_HARDWARE_SUPPORT_VOLUME,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 const TONE_HZ: f64 = 1_000.0;
 const TONE_AMPLITUDE: &str = "0.1";
+/// Peak amplitude of that tone as the player renders it: its level at full volume, -20 dBFS.
+const TONE_PEAK: f64 = 0.1;
 /// RMS of that tone as the player renders it (amplitude 0.1).
-const TONE_RMS: f64 = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
+const TONE_RMS: f64 = TONE_PEAK * std::f64::consts::FRAC_1_SQRT_2;
 const HELPER_EXE: &str = "tone-player.exe";
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -795,4 +811,749 @@ fn microphone_delivers_timestamped_blocks() {
     assert_eq!(health, SourceHealth::Ok);
     let (lo, hi) = captured.delivery_ms.expect("blocks were received");
     assert!(lo > -50.0 && hi < 1_000.0, "block times are not on the now_ns clock: delivery {lo:.1}..{hi:.1} ms");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Output conditions, compensation, ducking and output ranking (founder answers 15, 16, 18, 19, 20, 23)
+// ---------------------------------------------------------------------------------------------------
+
+/// How long a tone level is measured.
+const MEASURE_WINDOW: Duration = Duration::from_secs(2);
+/// How long Windows gets to duck (or restore) the other streams after a capture stream opens (or closes).
+const DUCKING_SETTLE: Duration = Duration::from_millis(1_500);
+/// A drop of the tone by this much or more while the capture stream is open counts as ducking.
+const DUCKING_SEEN_DB: f64 = 3.0;
+
+/// Runs `f` on a short-lived thread with its own MTA, so the COM objects it creates never meet the harness's
+/// threads.
+fn in_mta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::spawn(move || {
+        // SAFETY: COM is initialised on this short-lived thread and balanced below; `f` drops every COM object
+        // it creates before it returns.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        assert!(hr.is_ok(), "CoInitializeEx failed: {hr:?}");
+        let value = f();
+        // SAFETY: balances the successful CoInitializeEx above on the same thread.
+        unsafe { CoUninitialize() };
+        value
+    })
+    .join()
+    .expect("MTA helper thread")
+}
+
+/// `IMMDeviceEnumerator` straight from COM: the independent reads below use neither the wasapi crate nor
+/// capture-win code.
+fn device_enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    // SAFETY: activation of the documented MMDeviceEnumerator class on an MTA thread.
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// The text of a COM-allocated string, which is freed here.
+fn take_pwstr(text: PWSTR) -> Option<String> {
+    // SAFETY: `text` is a NUL-terminated string COM allocated for the caller; it is read once, then freed.
+    unsafe {
+        let value = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        value
+    }
+}
+
+/// Independent read of a Windows default endpoint: `IMMDeviceEnumerator::GetDefaultAudioEndpoint(flow, role)`.
+/// `None` when Windows has no such default.
+fn independent_default_id(flow: EDataFlow, role: ERole) -> Option<String> {
+    in_mta(move || {
+        let enumerator = device_enumerator().ok()?;
+        // SAFETY: COM calls on objects created on this MTA thread.
+        let id = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role).and_then(|device| device.GetId()) }.ok()?;
+        take_pwstr(id)
+    })
+}
+
+/// Ids of the active render endpoints (independent read).
+fn active_output_ids() -> Vec<String> {
+    in_mta(|| {
+        let Ok(enumerator) = device_enumerator() else { return Vec::new() };
+        // SAFETY: COM calls on objects created on this MTA thread.
+        unsafe {
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return Vec::new() };
+            let count = collection.GetCount().unwrap_or(0);
+            (0..count).filter_map(|index| collection.Item(index).and_then(|device| device.GetId()).ok().and_then(take_pwstr)).collect()
+        }
+    })
+}
+
+/// Mute, master volume and hardware support of an output endpoint as Windows reports them.
+#[derive(Debug, Clone, Copy)]
+struct OutputState {
+    muted: bool,
+    volume_db: f32,
+    hardware_mask: u32,
+}
+
+/// Independent read of an output's [`OutputState`]: only `Get*` calls and `QueryHardwareSupport`, nothing is
+/// changed (D18).
+fn independent_output_state(id: &str) -> Option<OutputState> {
+    let id = id.to_owned();
+    in_mta(move || {
+        let enumerator = device_enumerator().ok()?;
+        // SAFETY: COM calls on objects created on this MTA thread; the endpoint volume is only read.
+        unsafe {
+            let device = enumerator.GetDevice(&HSTRING::from(id.as_str())).ok()?;
+            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+            Some(OutputState {
+                muted: volume.GetMute().ok()?.as_bool(),
+                volume_db: volume.GetMasterVolumeLevel().ok()?,
+                hardware_mask: volume.QueryHardwareSupport().ok()?,
+            })
+        }
+    })
+}
+
+/// The Windows "Communications" option (Sound control panel), read-only:
+/// `HKCU\Software\Microsoft\Multimedia\Audio\UserDuckingPreference` (absent = the Windows default, reduce the
+/// other sounds by 80 %).
+fn ducking_setting() -> String {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `value` and `size` live in this frame; RRF_RT_REG_DWORD limits the read to 4 bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Multimedia\\Audio"),
+            w!("UserDuckingPreference"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if read == ERROR_FILE_NOT_FOUND {
+        return "absent:reduce-by-80%".to_owned();
+    }
+    if read.is_err() {
+        return format!("unreadable:{}", read.0);
+    }
+    let meaning = match value {
+        0 => "mute-other-sounds",
+        1 => "reduce-by-80%",
+        2 => "reduce-by-50%",
+        3 => "do-nothing",
+        _ => "unknown",
+    };
+    format!("{value}:{meaning}")
+}
+
+/// Amplitude of the `frequency` component of `samples`: Goertzel at that exact frequency over a Hann window,
+/// scaled so that a sine of amplitude A reads A. A narrow-band measure, so other sounds barely count.
+fn tone_amplitude(samples: &[f32], sample_rate: u32, frequency: f64) -> f64 {
+    let n = samples.len();
+    if n < 2 || sample_rate == 0 {
+        return 0.0;
+    }
+    let omega = std::f64::consts::TAU * frequency / f64::from(sample_rate);
+    let coefficient = 2.0 * omega.cos();
+    let (mut s1, mut s2, mut window_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (i, &sample) in samples.iter().enumerate() {
+        let hann = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (n - 1) as f64).cos();
+        window_sum += hann;
+        let s0 = f64::from(sample) * hann + coefficient * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power = (s1 * s1 + s2 * s2 - coefficient * s1 * s2).max(0.0);
+    2.0 * power.sqrt() / window_sum
+}
+
+/// dBFS of a sine's amplitude (AES17: a full-scale sine reads 0 dBFS); -200 for no signal at all.
+fn amplitude_dbfs(amplitude: f64) -> f64 {
+    if amplitude > 0.0 {
+        20.0 * amplitude.log10()
+    } else {
+        -200.0
+    }
+}
+
+#[test]
+fn goertzel_reads_the_tone_amplitude_and_ignores_other_frequencies() {
+    let rate = 48_000;
+    let sine = |frequency: f64, amplitude: f64| -> Vec<f32> {
+        (0..rate as usize * 2)
+            .map(|i| (amplitude * (std::f64::consts::TAU * frequency * i as f64 / f64::from(rate) + 0.3).sin()) as f32)
+            .collect()
+    };
+    let tone = sine(TONE_HZ, TONE_PEAK);
+    let measured = tone_amplitude(&tone, rate, TONE_HZ);
+    assert!((amplitude_dbfs(measured) - amplitude_dbfs(TONE_PEAK)).abs() < 0.01, "tone read as {measured}");
+    // A much louder sound 200 Hz away, and silence, read as nothing at the tone's frequency.
+    let other = sine(TONE_HZ + 200.0, 0.5);
+    assert!(amplitude_dbfs(tone_amplitude(&other, rate, TONE_HZ)) < -100.0, "a 1.2 kHz sound leaks into 1 kHz");
+    assert_eq!(tone_amplitude(&vec![0.0; rate as usize], rate, TONE_HZ), 0.0);
+    let mixed: Vec<f32> = tone.iter().zip(&other).map(|(a, b)| a + b).collect();
+    assert!((amplitude_dbfs(tone_amplitude(&mixed, rate, TONE_HZ)) - amplitude_dbfs(TONE_PEAK)).abs() < 0.01);
+}
+
+/// Device loopback of an output endpoint read straight from WASAPI, before any compensation: the level as the
+/// output carries it. A background thread appends the channel average of every packet until dropped.
+struct RawLoopback {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<f32>>>,
+    failure: Arc<Mutex<Option<String>>>,
+    sample_rate: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RawLoopback {
+    fn start(device_id: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let failure = Arc::new(Mutex::new(None));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let id = device_id.to_owned();
+        let (thread_stop, thread_samples, thread_failure) = (Arc::clone(&stop), Arc::clone(&samples), Arc::clone(&failure));
+        let thread = std::thread::spawn(move || {
+            // SAFETY: COM for this thread only, balanced below once every COM object of the loop is gone.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_err() {
+                let _ = ready_tx.send(Err(format!("CoInitializeEx failed: {hr:?}")));
+                return;
+            }
+            if let Err(message) = raw_loopback_loop(&id, &ready_tx, &thread_stop, &thread_samples) {
+                *thread_failure.lock().expect("loopback failure slot") = Some(message);
+            }
+            // SAFETY: balances the successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        });
+        let sample_rate = match ready_rx.recv_timeout(READY_TIMEOUT) {
+            Ok(Ok(rate)) => rate,
+            Ok(Err(message)) => panic!("raw loopback of {device_id}: {message}"),
+            Err(_) => panic!("raw loopback of {device_id} did not start within {READY_TIMEOUT:?}"),
+        };
+        Self { stop, samples, failure, sample_rate, thread: Some(thread) }
+    }
+
+    /// Tone level (dBFS) over the next `window` of loopback.
+    fn tone_dbfs(&self, window: Duration) -> f64 {
+        self.samples.lock().expect("loopback samples").clear();
+        std::thread::sleep(window);
+        if let Some(message) = self.failure.lock().expect("loopback failure slot").take() {
+            panic!("raw loopback failed: {message}");
+        }
+        let samples = std::mem::take(&mut *self.samples.lock().expect("loopback samples"));
+        amplitude_dbfs(tone_amplitude(&samples, self.sample_rate, TONE_HZ))
+    }
+}
+
+impl Drop for RawLoopback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The body of [`RawLoopback`]'s thread: shared-mode loopback in the endpoint's mix format, polled every 5 ms.
+fn raw_loopback_loop(id: &str, ready: &mpsc::Sender<Result<u32, String>>, stop: &AtomicBool, out: &Mutex<Vec<f32>>) -> Result<(), String> {
+    let opened = (|| -> Result<_, String> {
+        let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| format!("device enumerator: {e}"))?;
+        let device = enumerator.get_device(id).map_err(|e| format!("output by id: {e}"))?;
+        let mut client = device.get_iaudioclient().map_err(|e| format!("audio client: {e}"))?;
+        let mix = client.get_mixformat().map_err(|e| format!("mix format: {e}"))?;
+        let layout = PcmLayout::from_wave_fields(
+            matches!(mix.get_subformat(), Ok(wasapi::SampleType::Float)),
+            mix.get_bitspersample(),
+            mix.get_validbitspersample(),
+            mix.get_nchannels(),
+            mix.get_samplespersec(),
+            mix.get_blockalign(),
+        )?;
+        let mode = wasapi::StreamMode::PollingShared { autoconvert: false, buffer_duration_hns: 2_000_000 };
+        client.initialize_client(&mix, wasapi::Direction::Capture, mode, None).map_err(|e| format!("loopback initialise: {e}"))?;
+        let capture = client.get_audiocaptureclient().map_err(|e| format!("capture client: {e}"))?;
+        client.start_stream().map_err(|e| format!("start: {e}"))?;
+        Ok((client, capture, layout))
+    })();
+    let (client, capture, layout) = match opened {
+        Ok(parts) => parts,
+        Err(message) => {
+            let _ = ready.send(Err(message.clone()));
+            return Err(message);
+        }
+    };
+    let _ = ready.send(Ok(layout.sample_rate));
+    let channels = usize::from(layout.channels);
+    let mut raw = Vec::new();
+    let mut interleaved = Vec::new();
+    let result = (|| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+            loop {
+                let frames = capture.get_next_packet_size().map_err(|e| format!("packet size: {e}"))?.unwrap_or(0) as usize;
+                if frames == 0 {
+                    break;
+                }
+                if raw.len() < frames * layout.block_align {
+                    raw.resize(frames * layout.block_align, 0);
+                }
+                let (got, info) = capture.read_from_device(&mut raw).map_err(|e| format!("read: {e}"))?;
+                let got = got as usize;
+                interleaved.clear();
+                if info.flags.silent {
+                    interleaved.resize(got * channels, 0.0);
+                } else {
+                    append_f32(&layout, &raw[..got * layout.block_align], &mut interleaved);
+                }
+                let mut samples = out.lock().map_err(|_| "loopback samples poisoned".to_owned())?;
+                samples.extend(interleaved.chunks_exact(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));
+            }
+        }
+        Ok(())
+    })();
+    let _ = client.stop_stream();
+    result
+}
+
+/// The production microphone spec of a recording on the Windows communications default (or on `device_id`).
+fn communications_microphone_spec(device_id: Option<String>) -> SourceSpec {
+    SourceSpec::Microphone { device_id, label: "communications microphone".into(), default_role: MicrophoneRole::Communications }
+}
+
+/// The loopback's tone level while `capture` runs: [`DUCKING_SETTLE`] for Windows to duck the other streams,
+/// then a [`MEASURE_WINDOW`]. The capture's blocks are read and dropped meanwhile (microphone audio is never
+/// kept); a capture that delivered nothing did not run, which fails the measurement.
+fn tone_while_capturing(capture: &mut dyn CaptureSource, loopback: &RawLoopback) -> f64 {
+    let done = AtomicBool::new(false);
+    let (level, blocks) = std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let mut blocks = 0_usize;
+            while !done.load(Ordering::Relaxed) {
+                blocks += usize::from(capture.read(Duration::from_millis(50)).expect("microphone read").is_some());
+            }
+            blocks
+        });
+        std::thread::sleep(DUCKING_SETTLE);
+        let level = loopback.tone_dbfs(MEASURE_WINDOW);
+        done.store(true, Ordering::Relaxed);
+        (level, drain.join().expect("microphone drain thread"))
+    });
+    assert!(blocks > 0, "the microphone delivered no block in 3.5 s: the capture stream did not run");
+    println!("microphone: {blocks} block(s) read and dropped while the tone was measured");
+    level
+}
+
+/// Set the ducking preference (`IAudioSessionControl2::SetDuckingPreference(TRUE)`) of every session process
+/// `pid` holds on endpoint `endpoint_id`; how many sessions took it.
+fn opt_sessions_out_of_ducking(endpoint_id: &str, pid: u32) -> Result<usize, String> {
+    let id = endpoint_id.to_owned();
+    in_mta(move || {
+        let enumerator = device_enumerator().map_err(|e| format!("device enumerator: {e}"))?;
+        // SAFETY: COM calls on objects created on this MTA thread.
+        unsafe {
+            let device = enumerator.GetDevice(&HSTRING::from(id.as_str())).map_err(|e| format!("endpoint: {e}"))?;
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).map_err(|e| format!("session manager: {e}"))?;
+            let sessions = manager.GetSessionEnumerator().map_err(|e| format!("session list: {e}"))?;
+            let mut changed = 0;
+            for index in 0..sessions.GetCount().map_err(|e| format!("session count: {e}"))? {
+                let Ok(control) = sessions.GetSession(index) else { continue };
+                let Ok(control) = control.cast::<IAudioSessionControl2>() else { continue };
+                if control.GetProcessId().ok() == Some(pid) {
+                    control.SetDuckingPreference(true).map_err(|e| format!("SetDuckingPreference: {e}"))?;
+                    changed += 1;
+                }
+            }
+            Ok(changed)
+        }
+    })
+}
+
+/// A ducking opt-out the app could apply, measured when ducking was seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DuckingOptOut {
+    /// The production source opens the communications microphone by its endpoint id instead of through the
+    /// communications role.
+    MicrophoneById,
+    /// The recorder's own capture session takes the ducking preference before the stream starts.
+    OwnSessionPreference,
+    /// The ducked session (the tone-player, standing in for the meeting app) takes the ducking preference: where
+    /// Microsoft documents it to act. Not something the recorder may do to another app's session; measured to
+    /// know.
+    DuckedSessionPreference,
+}
+
+impl DuckingOptOut {
+    fn name(self) -> &'static str {
+        match self {
+            Self::MicrophoneById => "microphone-by-id",
+            Self::OwnSessionPreference => "own-session-preference",
+            Self::DuckedSessionPreference => "ducked-session-preference",
+        }
+    }
+
+    /// The production microphone source could apply it itself.
+    fn applicable_in_production(self) -> bool {
+        !matches!(self, Self::DuckedSessionPreference)
+    }
+}
+
+/// Wait (up to 10 s) until the tone is back within 1 dB of `baseline` after a capture stream closed.
+fn wait_for_unducking(loopback: &RawLoopback, baseline: f64) -> f64 {
+    let started = Instant::now();
+    loop {
+        let level = loopback.tone_dbfs(Duration::from_secs(1));
+        if (level - baseline).abs() < 1.0 || started.elapsed() > Duration::from_secs(10) {
+            return level;
+        }
+    }
+}
+
+/// Tone level with the capture stream open under `opt_out`, against a fresh baseline: `(baseline, with)`.
+fn measure_opt_out(
+    platform: &WindowsAudioPlatform,
+    loopback: &RawLoopback,
+    opt_out: DuckingOptOut,
+    microphone_id: &str,
+    player_pid: u32,
+    output_id: &str,
+) -> (f64, f64) {
+    let baseline = loopback.tone_dbfs(MEASURE_WINDOW);
+    let device_id = (opt_out == DuckingOptOut::MicrophoneById).then(|| microphone_id.to_owned());
+    if opt_out == DuckingOptOut::DuckedSessionPreference {
+        let changed = opt_sessions_out_of_ducking(output_id, player_pid).expect("ducking preference of the tone-player's session");
+        assert!(changed > 0, "the tone-player holds no session on the output");
+    }
+    let mut capture = platform.open(&communications_microphone_spec(device_id)).expect("open the communications microphone");
+    if opt_out == DuckingOptOut::OwnSessionPreference {
+        // The stream exists from `open` on (its worker initialised it), so its session can take the preference
+        // before `start`.
+        let changed = opt_sessions_out_of_ducking(microphone_id, std::process::id()).expect("ducking preference of the own session");
+        assert!(changed > 0, "the recorder holds no session on the microphone");
+    }
+    capture.start().expect("start the microphone");
+    let with = tone_while_capturing(capture.as_mut(), loopback);
+    capture.stop().expect("stop the microphone");
+    (baseline, with)
+}
+
+#[test]
+#[ignore = "opens the default output loopback for about a second (nothing is played or kept); run with --ignored --test-threads=1"]
+fn system_output_conditions_report_mute_and_volume() {
+    let platform = platform();
+    let id = platform.default_output_id().expect("default_output_id").expect("this PC has a default output");
+    let spec = SourceSpec::SystemOutput { device_id: Some(id.clone()), label: "System output".into() };
+    let mut source = platform.open(&spec).expect("open system output loopback");
+    source.start().expect("start");
+    // The worker publishes the conditions when the stream opens and then every 100 ms; the compensation's 20 ms
+    // ramp has long settled after 600 ms.
+    let captured = capture_for(&platform, source.as_mut(), Duration::from_millis(600));
+    let conditions = source.conditions();
+    let health = source.health();
+    source.stop().expect("stop");
+    let independent = independent_output_state(&id).expect("independent read of the default output's mute and volume");
+    let max_abs = captured.samples.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    println!("conditions {conditions:?}; independent read {independent:?}; {}; max_abs={max_abs:.4}", captured.summary());
+    assert_eq!(health, SourceHealth::Ok);
+    assert_eq!(conditions.output_muted, Some(independent.muted), "the source reports the endpoint's mute");
+    let volume_db = conditions.output_volume_db.expect("the source reports the endpoint's volume");
+    assert!((-100.0..=0.0).contains(&volume_db), "volume {volume_db} dB is outside -100..=0 dB");
+    assert!(
+        (volume_db - independent.volume_db).abs() < 0.01,
+        "the source reports {volume_db} dB, IAudioEndpointVolume {} dB",
+        independent.volume_db
+    );
+    assert_ne!(conditions.tap_after_volume, Some(true), "nothing can prove that the tap sits after the volume");
+    let target = if independent.muted || conditions.tap_after_volume == Some(false) { 0.0 } else { (-volume_db).min(30.0) };
+    // A loud block may hold the gain under its target for that block (never above full scale); without one the
+    // gain applied is the target.
+    assert!(conditions.compensation_gain_db <= target + 0.05, "gain {} dB above its target {target} dB", conditions.compensation_gain_db);
+    if max_abs < 0.99 {
+        assert!(
+            (conditions.compensation_gain_db - target).abs() < 0.05,
+            "gain {} dB, target {target} dB (no block needed a lower gain)",
+            conditions.compensation_gain_db
+        );
+    }
+}
+
+#[test]
+#[ignore = "reads the Windows default output and opens its loopback without starting it; run with --ignored --test-threads=1"]
+fn default_output_id_names_the_console_default_render_endpoint() {
+    let platform = platform();
+    let reported = platform.default_output_id().expect("default_output_id");
+    let independent = independent_default_id(eRender, eConsole);
+    let outputs = active_output_ids();
+    println!(
+        "default_output_id {reported:?}; GetDefaultAudioEndpoint(eRender, eConsole) {independent:?}; communications default {:?}; \
+         {} active output(s)",
+        independent_default_id(eRender, eCommunications),
+        outputs.len()
+    );
+    assert_eq!(reported, independent, "default_output_id names the console default render endpoint");
+    let id = reported.expect("this PC has a default output");
+    assert!(outputs.contains(&id), "the default output {id} is not among the active render endpoints {outputs:?}");
+    assert_ne!(Some(id.as_str()), independent_default_id(eCapture, eConsole).as_deref(), "an output, not the default microphone");
+    // The self-test opens the system output by this id (answer 23).
+    let spec = SourceSpec::SystemOutput { device_id: Some(id), label: "System output".into() };
+    let mut source = platform.open(&spec).expect("the default output opens by its id");
+    source.stop().expect("stop");
+}
+
+#[test]
+#[ignore = "reads the Windows microphone list (no microphone is opened); run with --ignored --test-threads=1"]
+fn microphones_mark_both_windows_defaults() {
+    let platform = platform();
+    let microphones = platform.list_microphones().expect("list_microphones");
+    let console = independent_default_id(eCapture, eConsole);
+    let communications = independent_default_id(eCapture, eCommunications);
+    for m in &microphones {
+        println!("{:?}: default={} communications_default={} id={}", m.name, m.is_default, m.is_communications_default, m.device_id);
+    }
+    println!("GetDefaultAudioEndpoint(eCapture, eConsole) {console:?}; (eCapture, eCommunications) {communications:?}");
+    if microphones.is_empty() {
+        assert!(console.is_none() && communications.is_none(), "Windows names a default microphone the list lacks");
+        report_not_verifiable("microphones_mark_both_windows_defaults", "this PC has no active microphone, so neither mark can be checked");
+        return;
+    }
+    let marked = |mark: fn(&audio_pipeline::MicrophoneInfo) -> bool| -> Vec<&str> {
+        microphones.iter().filter(|m| mark(m)).map(|m| m.device_id.as_str()).collect()
+    };
+    let defaults = marked(|m| m.is_default);
+    let communication_defaults = marked(|m| m.is_communications_default);
+    assert_eq!(defaults.len(), 1, "exactly one microphone carries the Default Device mark: {defaults:?}");
+    assert_eq!(communication_defaults.len(), 1, "exactly one carries the Default Communication Device mark: {communication_defaults:?}");
+    assert_eq!(Some(defaults[0]), console.as_deref(), "the Default Device mark sits on the console default");
+    assert_eq!(Some(communication_defaults[0]), communications.as_deref(), "the communications mark sits on the communications default");
+}
+
+#[test]
+#[ignore = "plays a quiet 1 kHz tone through the default output; run with --ignored --test-threads=1"]
+fn compensated_device_loopback_restores_the_tone_level() {
+    let platform = platform();
+    let id = platform.default_output_id().expect("default_output_id").expect("this PC has a default output");
+    let state = independent_output_state(&id).expect("read the default output's mute and volume");
+    assert!(
+        !state.muted,
+        "the default output is muted: its loopback is digital silence, so the compensation cannot be measured; unmute it and \
+         run again (this test never changes an audio setting)"
+    );
+    assert!(
+        state.volume_db >= -30.0,
+        "the default output volume is {:.2} dB, below the reach of the +30 dB compensation cap: raise it above -30 dB and run \
+         again (this test never changes an audio setting)",
+        state.volume_db
+    );
+    let player = start_player(12);
+    let spec = SourceSpec::SystemOutput { device_id: Some(id), label: "System output".into() };
+    let mut source = platform.open(&spec).expect("open system output loopback");
+    source.start().expect("start");
+    // The tone's fade-in and the compensation's ramp settle first; then three seconds are measured.
+    let settle = capture_for(&platform, source.as_mut(), Duration::from_millis(700));
+    let captured = capture_for(&platform, source.as_mut(), Duration::from_secs(3));
+    let conditions = source.conditions();
+    let health = source.health();
+    source.stop().expect("stop");
+    drop(player);
+    save_evidence("compensated_device_loopback_restores_the_tone_level", &captured);
+    let max_abs = settle.samples.iter().chain(&captured.samples).fold(0.0_f32, |m, &s| m.max(s.abs()));
+    let level_dbfs = amplitude_dbfs(tone_amplitude(&captured.mono(), captured.sample_rate, TONE_HZ));
+    let full_volume_dbfs = amplitude_dbfs(TONE_PEAK);
+    let tone_error_db = level_dbfs - full_volume_dbfs;
+    let volume_db = conditions.output_volume_db.unwrap_or(state.volume_db);
+    println!(
+        "compensated loopback: {}; conditions {conditions:?}; independent read {state:?}; tone {level_dbfs:.2} dBFS, \
+         {full_volume_dbfs:.2} dBFS at full volume",
+        captured.summary()
+    );
+    println!(
+        "COMPENSATION volume_db={volume_db:.2} gain_db={:.2} tone_error_db={tone_error_db:.2} max_abs={max_abs:.4} hardware_volume={}",
+        conditions.compensation_gain_db,
+        state.hardware_mask & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0
+    );
+    assert_eq!(health, SourceHealth::Ok);
+    assert!(captured.seconds() > 2.5, "only {:.2} s of loopback in 3 s", captured.seconds());
+    assert_ne!(
+        conditions.tap_after_volume,
+        Some(false),
+        "the source took a peak for proof that the tap sits before the volume and stopped compensating: {conditions:?}"
+    );
+    assert!(tone_error_db.abs() < 2.0, "the compensated tone is {tone_error_db:.2} dB off its level at full volume");
+    assert!(max_abs < 1.0, "a compensated sample reached {max_abs}");
+}
+
+#[test]
+#[ignore = "plays a quiet 1 kHz tone and opens the communications microphone (its audio is not kept); run with --ignored --test-threads=1"]
+fn ducking_is_measured_while_a_communications_capture_stream_is_open() {
+    let platform = platform();
+    let setting = ducking_setting();
+    let output = platform.default_output_id().expect("default_output_id").expect("this PC has a default output");
+    let state = independent_output_state(&output).expect("read the default output's mute and volume");
+    assert!(!state.muted, "the default output is muted, so its loopback is digital silence and ducking cannot be measured; unmute it");
+    let microphone = independent_default_id(eCapture, eCommunications).expect("this PC has a communications default microphone");
+    let player = start_player(90);
+    let loopback = RawLoopback::start(&output);
+    // The tone's fade-in is over before the first window.
+    std::thread::sleep(Duration::from_millis(500));
+    let baseline = loopback.tone_dbfs(MEASURE_WINDOW);
+    assert!(
+        baseline > -110.0,
+        "the tone is not measurable in the output's loopback ({baseline:.2} dBFS at volume {:.2} dB)",
+        state.volume_db
+    );
+    // The way a recording opens the communications default microphone (shared mode, through the role).
+    let mut capture = platform.open(&communications_microphone_spec(None)).expect("open the communications microphone");
+    capture.start().expect("start the microphone");
+    let with_capture = tone_while_capturing(capture.as_mut(), &loopback);
+    capture.stop().expect("stop the microphone");
+    drop(capture);
+    let delta = with_capture - baseline;
+    let mut opt_out_delta: Option<f64> = None;
+    if delta <= -DUCKING_SEEN_DB {
+        for opt_out in [DuckingOptOut::MicrophoneById, DuckingOptOut::OwnSessionPreference, DuckingOptOut::DuckedSessionPreference] {
+            let restored = wait_for_unducking(&loopback, baseline);
+            let (fresh, with) = measure_opt_out(&platform, &loopback, opt_out, &microphone, player.pid(), &output);
+            let candidate = with - fresh;
+            println!(
+                "DUCKING-OPT-OUT candidate={} restored_dbfs={restored:.2} baseline_dbfs={fresh:.2} with_capture_dbfs={with:.2} delta_db={candidate:.2} \
+                 production={}",
+                opt_out.name(),
+                opt_out.applicable_in_production()
+            );
+            if opt_out.applicable_in_production() && opt_out_delta.is_none_or(|best| candidate.abs() < best.abs()) {
+                opt_out_delta = Some(candidate);
+            }
+        }
+        wait_for_unducking(&loopback, baseline);
+    }
+    // Positive control of the method: digital silence rendered through the communications role, the stream a
+    // meeting app opens, is the communications activity Microsoft documents as the ducking trigger.
+    let control_baseline = loopback.tone_dbfs(MEASURE_WINDOW);
+    let mut meeting = Helper::spawn(&["idle", "--secs", "8", "--role", "communications"]);
+    let line = meeting.wait_line(&["IDLE"], READY_TIMEOUT);
+    assert_eq!(line, format!("IDLE pid={}", meeting.pid()));
+    std::thread::sleep(DUCKING_SETTLE);
+    let control_level = loopback.tone_dbfs(MEASURE_WINDOW);
+    drop(meeting);
+    println!(
+        "DUCKING-CONTROL communications_render_baseline_dbfs={control_baseline:.2} with_render_dbfs={control_level:.2} delta_db={:.2}",
+        control_level - control_baseline
+    );
+    drop(loopback);
+    drop(player);
+    let opt_out_text = opt_out_delta.map_or_else(|| "not-needed".to_owned(), |d| format!("{d:.2}"));
+    println!("ducking: output volume {:.2} dB, communications microphone {microphone}", state.volume_db);
+    println!(
+        "DUCKING baseline_dbfs={baseline:.2} with_capture_dbfs={with_capture:.2} delta_db={delta:.2} opt_out_delta_db={opt_out_text} \
+         setting={setting}"
+    );
+}
+
+#[test]
+#[ignore = "plays a quiet 1 kHz tone through the default output; run with --ignored --test-threads=1"]
+fn output_candidates_hear_a_tone_on_the_default_output() {
+    // The metering behind the ranking and the silent-output flag, on any PC with one output: the production
+    // candidate builder hears the tone-player's session on the default output.
+    let platform = platform();
+    let default_id = platform.default_output_id().expect("default_output_id").expect("this PC has a default output");
+    let state = independent_output_state(&default_id).expect("read the default output's mute and volume");
+    let player = start_player(10);
+    std::thread::sleep(Duration::from_millis(300));
+    let candidates = platform.output_candidates(Duration::from_millis(1_000)).expect("output candidates");
+    drop(player);
+    for c in &candidates {
+        println!(
+            "candidate activity={:?} audible={} console_default={} communications_default={} id={}",
+            c.activity, c.audible, c.is_console_default, c.is_communications_default, c.id
+        );
+    }
+    assert_eq!(candidates.len(), active_output_ids().len(), "one candidate per active output");
+    let default = candidates.iter().find(|c| c.id == default_id).expect("the default output is a candidate");
+    assert!(default.is_console_default, "{default:?}");
+    assert!(default.activity >= OutputActivity::Other, "the playing tone-player holds an active session there: {default:?}");
+    if state.muted {
+        assert!(!default.audible, "a muted output is never audible: {default:?}");
+    } else if default.activity == OutputActivity::Other {
+        assert!(default.audible, "the tone-player's session meter was not heard: {default:?}");
+    } else {
+        // Audibility counts within the most call-like class on the endpoint, which another app holds now.
+        println!("the default output's top class is {:?} (another app), so the tone does not decide its audibility", default.activity);
+    }
+}
+
+#[test]
+#[ignore = "plays a quiet 1 kHz tone on a second output; needs two active outputs; run with --ignored --test-threads=1"]
+fn two_outputs_ranking_picks_the_audible_one() {
+    let platform = platform();
+    let outputs = active_output_ids();
+    let default_id = independent_default_id(eRender, eConsole);
+    let Some(default_id) = default_id.filter(|_| outputs.len() >= 2) else {
+        println!("TWO-OUTPUTS outputs={} chosen=not-run flagged_silent=not-run", outputs.len());
+        panic!(
+            "this PC has {} active output(s): the test needs two (for example speakers and headphones, or a monitor with \
+             sound) and never fakes the second",
+            outputs.len()
+        );
+    };
+    let audible_id = outputs.iter().find(|id| **id != default_id).expect("a second output").clone();
+    println!("tone output {audible_id} {:?}; silent default output {default_id}", independent_output_state(&audible_id));
+    let mut player = Helper::spawn(&["play", "--freq", "1000", "--amp", TONE_AMPLITUDE, "--secs", "30", "--device", &audible_id]);
+    let line = player.wait_line(&["PLAYING"], READY_TIMEOUT);
+    assert_eq!(line, format!("PLAYING pid={}", player.pid()));
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The production candidate builder and ranking, restricted to the two endpoints this test controls.
+    let candidates = platform.output_candidates(Duration::from_millis(1_500)).expect("output candidates");
+    for c in &candidates {
+        let role = if c.id == audible_id {
+            "tone"
+        } else if c.id == default_id {
+            "silent default"
+        } else {
+            "not controlled by the test"
+        };
+        println!(
+            "candidate ({role}) activity={:?} audible={} console_default={} communications_default={} id={}",
+            c.activity, c.audible, c.is_console_default, c.is_communications_default, c.id
+        );
+    }
+    let controlled: Vec<OutputCandidate> = candidates.into_iter().filter(|c| c.id == audible_id || c.id == default_id).collect();
+    let chosen = choose_output(&controlled).map(|i| controlled[i].id.clone());
+    let chosen_label = if chosen.as_deref() == Some(audible_id.as_str()) { "audible" } else { "other" };
+
+    // The silent default output, pinned by id, while the tone plays on the other one.
+    let spec = SourceSpec::SystemOutput { device_id: Some(default_id.clone()), label: "System output".into() };
+    let mut source = platform.open(&spec).expect("open the default output's loopback by id");
+    source.start().expect("start");
+    let started = Instant::now();
+    let mut recorded = Vec::new();
+    let mut flagged_after = None;
+    while started.elapsed() < Duration::from_secs(9) {
+        if let Some(block) = source.read(Duration::from_millis(100)).expect("loopback read") {
+            recorded.extend_from_slice(&block.samples);
+        }
+        if source.health() == SourceHealth::ProtectedAudioSuspected {
+            flagged_after = Some(started.elapsed());
+            break;
+        }
+    }
+    // The flag clears once the other output falls silent.
+    player.kill();
+    let mut cleared_after = None;
+    if flagged_after.is_some() {
+        let stopped = Instant::now();
+        while stopped.elapsed() < Duration::from_secs(5) {
+            source.read(Duration::from_millis(100)).expect("loopback read");
+            if source.health() == SourceHealth::Ok {
+                cleared_after = Some(stopped.elapsed());
+                break;
+            }
+        }
+    }
+    source.stop().expect("stop");
+    println!(
+        "recorded default output rms {:.6}; flagged after {flagged_after:?}; cleared {cleared_after:?} after the tone stopped",
+        rms(&recorded)
+    );
+    println!("TWO-OUTPUTS outputs={} chosen={chosen_label} flagged_silent={}", outputs.len(), flagged_after.is_some());
+    assert_eq!(chosen_label, "audible", "the ranking chose {chosen:?}, not the output that plays the tone");
+    assert!(flagged_after.is_some(), "recording the silent default output while the tone plays elsewhere raised no flag in 9 s");
+    assert!(cleared_after.is_some(), "the flag stayed up 5 s after the other output fell silent");
 }
