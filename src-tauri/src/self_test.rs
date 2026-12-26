@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use audio_pipeline::impls::engine::fold::MicFold;
-use audio_pipeline::ipc::{AppEvent, IpcError, Levels, SelfTestKind, SelfTestResult};
+use audio_pipeline::ipc::{AppEvent, IpcError, Levels, MicrophoneRole, SelfTestKind, SelfTestResult};
 use audio_pipeline::{AudioBlock, AudioPlatform, CaptureSource, EventSink, SourceSpec, LEVELS_EVENT_HZ};
 
 use crate::error::invalid_state;
@@ -308,8 +308,14 @@ fn stop_quietly(source: &mut dyn CaptureSource) {
     }
 }
 
-fn microphone_test(platform: &dyn AudioPlatform, device_id: Option<String>, events: &dyn EventSink) -> Result<Outcome, IpcError> {
-    let spec = SourceSpec::Microphone { device_id: device_id.filter(|d| !d.is_empty()), label: "Microphone test".to_string() };
+fn microphone_test(
+    platform: &dyn AudioPlatform,
+    device_id: Option<String>,
+    role: MicrophoneRole,
+    events: &dyn EventSink,
+) -> Result<Outcome, IpcError> {
+    let spec =
+        SourceSpec::Microphone { device_id: device_id.filter(|d| !d.is_empty()), label: "Microphone test".to_string(), default_role: role };
     let mut source = platform.open(&spec)?;
     source.start()?;
     let captured = capture_loop(source.as_mut(), MIC_TEST_AUDIO, MIC_TEST_DEADLINE, Side::Me, events);
@@ -391,15 +397,17 @@ fn tone_test(platform: &dyn AudioPlatform, kind: SelfTestKind, events: &dyn Even
     })
 }
 
-/// Run one self-test (the caller admits it through a [`SelfTestGate`] first).
+/// Run one self-test (the caller admits it through a [`SelfTestGate`] first). Without `device_id` the microphone
+/// test opens the Windows default for `microphone_role` (the saved setting, question 20).
 pub fn run(
     platform: &dyn AudioPlatform,
     kind: SelfTestKind,
     device_id: Option<String>,
+    microphone_role: MicrophoneRole,
     events: &dyn EventSink,
 ) -> Result<Outcome, IpcError> {
     match kind {
-        SelfTestKind::Microphone => microphone_test(platform, device_id, events),
+        SelfTestKind::Microphone => microphone_test(platform, device_id, microphone_role, events),
         SelfTestKind::ProcessLoopback | SelfTestKind::SystemLoopback => {
             tone_test(platform, kind, events).map(|result| Outcome { result, clip: None })
         }
@@ -415,7 +423,7 @@ mod tests {
     fn microphone_test_keeps_the_clip_in_memory_and_reports_levels() {
         let platform = FakePlatform::with_signal(sine(440.0, 0.25, 48_000, 6.0));
         let events = CollectingSink::default();
-        let Outcome { result, clip } = run(&platform, SelfTestKind::Microphone, None, &events).unwrap();
+        let Outcome { result, clip } = run(&platform, SelfTestKind::Microphone, None, MicrophoneRole::Communications, &events).unwrap();
         assert!(result.ok, "{}", result.message);
         assert!(result.peak_db > -13.0 && result.peak_db < -11.0, "peak {}", result.peak_db);
         assert!(result.duration_ms >= 5_000);
@@ -435,7 +443,8 @@ mod tests {
         // silent and the pair with an empty channel 6 dB too quiet.
         for gains in [[1.0, -1.0], [0.0, 1.0]] {
             let platform = FakePlatform::with_signal(sine(440.0, 0.25, 48_000, 6.0)).with_channel_gains(gains);
-            let result = run(&platform, SelfTestKind::Microphone, None, &CollectingSink::default()).unwrap().result;
+            let result =
+                run(&platform, SelfTestKind::Microphone, None, MicrophoneRole::Communications, &CollectingSink::default()).unwrap().result;
             assert!(result.ok, "{gains:?}: {}", result.message);
             assert!(result.peak_db > -13.0 && result.peak_db < -11.0, "{gains:?}: peak {}", result.peak_db);
         }
@@ -444,7 +453,10 @@ mod tests {
     #[test]
     fn a_silent_microphone_fails() {
         let platform = FakePlatform::with_signal(vec![0.0; 48_000 * 6]);
-        let result = run(&platform, SelfTestKind::Microphone, Some(String::new()), &CollectingSink::default()).unwrap().result;
+        let result =
+            run(&platform, SelfTestKind::Microphone, Some(String::new()), MicrophoneRole::Communications, &CollectingSink::default())
+                .unwrap()
+                .result;
         assert!(!result.ok);
         assert_eq!(result.peak_db, FLOOR_DB);
     }
@@ -452,7 +464,8 @@ mod tests {
     #[test]
     fn tone_tests_detect_the_frequency() {
         let platform = FakePlatform::with_signal(sine(1000.0, 0.3, 48_000, 3.0));
-        let outcome = run(&platform, SelfTestKind::ProcessLoopback, None, &CollectingSink::default()).unwrap();
+        let outcome =
+            run(&platform, SelfTestKind::ProcessLoopback, None, MicrophoneRole::Communications, &CollectingSink::default()).unwrap();
         let result = outcome.result;
         assert!(outcome.clip.is_none());
         assert!(result.ok, "{}", result.message);
@@ -461,7 +474,8 @@ mod tests {
         assert_eq!(platform.tones_played(), 1);
 
         let wrong = FakePlatform::with_signal(sine(440.0, 0.3, 48_000, 3.0));
-        let result = run(&wrong, SelfTestKind::SystemLoopback, None, &CollectingSink::default()).unwrap().result;
+        let result =
+            run(&wrong, SelfTestKind::SystemLoopback, None, MicrophoneRole::Communications, &CollectingSink::default()).unwrap().result;
         assert!(!result.ok);
         assert!((result.peak_hz.unwrap() - 440.0).abs() <= 2.0);
     }

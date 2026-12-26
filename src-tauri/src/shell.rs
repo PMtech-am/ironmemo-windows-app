@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use audio_pipeline::ipc::{
-    AppEvent, Hotkeys, IpcError, Phase, ProcessCaptureSupport, SelfTestKind, SelfTestResult, Settings, SettingsPatch,
+    AppEvent, Hotkeys, IpcError, LoginMethod, LoginPhase, LoginState, Phase, ProcessCaptureSupport, SelfTestKind, SelfTestResult, Settings,
+    SettingsPatch,
 };
 use audio_pipeline::EventSink;
 use tauri::{AppHandle, Manager, RunEvent};
@@ -398,6 +399,41 @@ pub fn begin_login(app: &AppHandle, state: &AppState) -> Result<(), IpcError> {
     })
 }
 
+/// Start a sign-in with the method the person chose (revision 2, question 13). Only a method
+/// [`account::login_methods`] offers is accepted; an e-mail code is asked for with [`request_login_code`].
+pub fn start_login(app: &AppHandle, state: &AppState, method: LoginMethod) -> Result<LoginState, IpcError> {
+    if method == LoginMethod::EmailCode {
+        return Err(invalid_argument("an e-mail code is requested with request_login_code"));
+    }
+    if !account::login_methods(state).contains(&method) {
+        return Err(unsupported("this sign-in method is not available in this build"));
+    }
+    begin_login(app, state)?;
+    Ok(LoginState { method, phase: LoginPhase::WaitingForBrowser, expires_at_ms: None, email: None, retry_after_ms: None, message: None })
+}
+
+/// Send a one-time sign-in code to an e-mail (revision 2, question 13). [`account::login_methods`] does not offer
+/// that method in this build, so the request is refused.
+pub fn request_login_code(email: &str) -> Result<LoginState, IpcError> {
+    if email.trim().is_empty() {
+        return Err(invalid_argument("email is empty"));
+    }
+    Err(unsupported("sign-in with an e-mail code is not available in this build"))
+}
+
+/// Check a one-time sign-in code (revision 2, question 13). This build sends no codes, so there is none to check.
+pub fn submit_login_code(code: &str) -> Result<audio_pipeline::ipc::Account, IpcError> {
+    if code.trim().is_empty() {
+        return Err(invalid_argument("code is empty"));
+    }
+    Err(invalid_state("no sign-in code was requested"))
+}
+
+/// Stop a pending sign-in of any method.
+pub fn cancel_login(state: &AppState) {
+    state.auth.cancel();
+}
+
 /// What `update_settings` changes outside settings.json: the real app, or fakes in tests.
 pub(crate) trait SettingsEffects {
     /// Start with Windows.
@@ -546,7 +582,8 @@ pub(crate) fn run_self_test_with(
         return Err(invalid_state("self-tests cannot run during a recording"));
     }
     let pass = gate.try_begin(kind, Instant::now())?;
-    let outcome = self_test::run(services.platform.as_ref(), kind, device_id, state.events.as_ref())?;
+    let microphone_role = state.settings.get().default_microphone_role;
+    let outcome = self_test::run(services.platform.as_ref(), kind, device_id, microphone_role, state.events.as_ref())?;
     drop(pass);
     let result = outcome.result;
     if let Some(clip) = outcome.clip.filter(|_| result.peak_db > self_test::PLAYBACK_MIN_PEAK_DB) {

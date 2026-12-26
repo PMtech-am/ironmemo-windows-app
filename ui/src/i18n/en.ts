@@ -271,6 +271,11 @@ export const en: Dict = {
     uploadFailed: 'The recording could not be uploaded.',
     processCaptureUnavailable:
       'Recording a single app is not available on this Windows version. “All PC audio” is available.',
+    outputMuted: 'Windows sound is muted, so “All PC audio” records silence instead of the other side. Unmute it.',
+    lowOutputVolume: 'The Windows volume is very low, so the other side may be recorded too quietly. Turn the volume up.',
+    microphoneClipping:
+      'The microphone is overloaded and your voice may distort. Lower the microphone level in the Windows sound settings.',
+    diskNotResponding: 'The recordings drive is not responding. Check the drive or the recordings folder.',
     switchToWholePc: 'All PC audio',
     howToFix: 'How to fix',
     retryNow: 'Retry now',
@@ -294,6 +299,8 @@ export const en: Dict = {
     invalidArgument: 'Invalid value.',
     io: 'Input/output error.',
     internal: 'Something went wrong.',
+    rateLimited: 'Too many attempts. Wait a little and try again.',
+    invalidCode: 'The code did not match. Check it and enter it again.',
   },
   storageErrors: {
     notResponding: 'The recording is not responding: the disk or the recordings folder is busy. Try again in a moment.',

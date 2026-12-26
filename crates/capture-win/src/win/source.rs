@@ -107,10 +107,12 @@ pub(crate) enum Plan {
         /// Endpoint id.
         device_id: Option<String>,
     },
-    /// A capture endpoint (`None` = default, followed on change).
+    /// A capture endpoint (`None` = the default of `role`, followed on change).
     Microphone {
         /// Endpoint id.
         device_id: Option<String>,
+        /// Which Windows default `device_id: None` names (revision 2, question 20).
+        role: Role,
     },
 }
 
@@ -522,8 +524,8 @@ impl Stream {
                 let layout = layout_of(&format)?;
                 (client, layout, Monitor::Process(Box::new(ProcessMonitor::new(*pid))))
             }
-            Plan::SystemOutput { device_id } => open_endpoint_client(Direction::Render, device_id.as_deref(), context)?,
-            Plan::Microphone { device_id } => open_endpoint_client(Direction::Capture, device_id.as_deref(), context)?,
+            Plan::SystemOutput { device_id } => open_endpoint_client(Direction::Render, device_id.as_deref(), Role::Console, context)?,
+            Plan::Microphone { device_id, role } => open_endpoint_client(Direction::Capture, device_id.as_deref(), *role, context)?,
         };
         let downmix = match (plan, &monitor) {
             (Plan::SystemOutput { .. }, Monitor::Endpoint(endpoint)) if layout.channels > 2 => {
@@ -846,17 +848,22 @@ fn disconnect_cause(reason: DisconnectReason) -> DisconnectCause {
 }
 
 /// Open an endpoint in its shared-mode mix format: loopback for a render endpoint, plain capture for a
-/// capture endpoint.
-fn open_endpoint_client(flow: Direction, device_id: Option<&str>, context: &'static str) -> Result<(AudioClient, PcmLayout, Monitor)> {
+/// capture endpoint. Without an id a capture endpoint is the default for `role`.
+fn open_endpoint_client(
+    flow: Direction,
+    device_id: Option<&str>,
+    role: Role,
+    context: &'static str,
+) -> Result<(AudioClient, PcmLayout, Monitor)> {
     let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error(context, &e))?;
     let follow = match (flow, device_id) {
         (_, Some(_)) => Follow::Fixed,
         (Direction::Render, None) => Follow::CallOutput { agreeing_checks: 0 },
-        (Direction::Capture, None) => Follow::DefaultDevice,
+        (Direction::Capture, None) => Follow::DefaultDevice { role },
     };
     let device = match follow {
         Follow::CallOutput { .. } => pick_call_output(&enumerator, context)?,
-        _ => resolve_endpoint(&enumerator, flow, device_id)?,
+        _ => resolve_endpoint(&enumerator, flow, device_id, role)?,
     };
     if flow == Direction::Render && endpoint_muted(&device) == Some(true) {
         // Not an error (the user may unmute at any time), but the recording stays silent until then.
@@ -910,8 +917,11 @@ fn register_disconnect(client: &AudioClient, slot: &Arc<AtomicU8>) -> Option<Eve
 enum Follow {
     /// The endpoint named by id; never moves.
     Fixed,
-    /// The default device of the flow (microphone without id): reopen when the default changes.
-    DefaultDevice,
+    /// The default device of the flow for `role` (microphone without id): reopen when that default changes.
+    DefaultDevice {
+        /// The default the person chose: the "Default Device" (console) or the "Default Communication Device".
+        role: Role,
+    },
     /// The output that carries the call (system output without id, see [`crate::output`]).
     CallOutput {
         /// Consecutive checks that found a better output.
@@ -983,11 +993,11 @@ fn pick_call_output(enumerator: &DeviceEnumerator, context: &str) -> Result<Devi
                 chosen.is_communications_default
             );
         }
-        if let Ok(device) = resolve_endpoint(enumerator, Direction::Render, Some(&chosen.id)) {
+        if let Ok(device) = resolve_endpoint(enumerator, Direction::Render, Some(&chosen.id), Role::Console) {
             return Ok(device);
         }
     }
-    resolve_endpoint(enumerator, Direction::Render, None)
+    resolve_endpoint(enumerator, Direction::Render, None, Role::Console)
 }
 
 impl EndpointMonitor {
@@ -1036,10 +1046,10 @@ impl EndpointMonitor {
         }
         match self.follow {
             Follow::Fixed => {}
-            Follow::DefaultDevice => {
+            Follow::DefaultDevice { role } => {
                 if self.last_default_check.elapsed() >= DEFAULT_DEVICE_CHECK {
                     self.last_default_check = Instant::now();
-                    let current = self.enumerator.get_default_device(self.flow).ok().and_then(|d| d.get_id().ok());
+                    let current = self.enumerator.get_default_device_for_role(self.flow, role).ok().and_then(|d| d.get_id().ok());
                     if current.as_deref() != Some(self.device_id.as_str()) {
                         return Err(Fatal::DeviceLost(format!("{}: the default device changed", self.context)));
                     }

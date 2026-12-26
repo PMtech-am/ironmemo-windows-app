@@ -1,9 +1,9 @@
 // IPC contract — TypeScript mirror of crates/audio-pipeline/src/ipc.rs.
-// FROZEN (stage 6.5, docs/06.5-contract-freeze.md). Verified by scripts/gates/check-ipc-sync.mjs.
-// Layout rule for the checker: one field or variant per line; `T | null` for Rust Option<T>
-// (`field?: T` only in SettingsPatch). Types only — no runtime dependency on @tauri-apps/api here.
+// FROZEN (stage 6.5, docs/06.5-contract-freeze.md; revision 2 of 2026-12-26). Verified by
+// scripts/gates/check-ipc-sync.mjs. Layout rule for the checker: one field or variant per line; `T | null` for
+// Rust Option<T> (`field?: T` only in SettingsPatch). Types only — no runtime dependency on @tauri-apps/api here.
 
-export const IPC_VERSION = 1;
+export const IPC_VERSION = 2;
 
 export const EVENT_APP = 'app-event';
 
@@ -35,6 +35,10 @@ export const COMMANDS = [
   'update_settings',
   'get_account',
   'login',
+  'start_login',
+  'request_login_code',
+  'submit_login_code',
+  'cancel_login',
   'logout',
   'copy_consent_notice',
   'run_self_test',
@@ -73,7 +77,12 @@ export type SourceSpec =
       kind: 'microphone';
       deviceId: string | null;
       label: string;
+      defaultRole: MicrophoneRole;
     };
+
+export type MicrophoneRole =
+  | 'console'
+  | 'communications';
 
 export type KnownApp =
   | 'zoom'
@@ -107,6 +116,7 @@ export interface MicrophoneInfo {
   deviceId: string;
   name: string;
   isDefault: boolean;
+  isCommunicationsDefault: boolean;
   isBuiltin: boolean;
   isBluetooth: boolean;
   isHandsFree: boolean;
@@ -123,6 +133,7 @@ export interface PlatformCapabilities {
   osBuild: number;
   processCapture: ProcessCaptureSupport;
   systemOutputCapture: boolean;
+  remoteSession: boolean;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -132,6 +143,7 @@ export interface PlatformCapabilities {
 export interface StartRequest {
   source: SourceSpec;
   microphoneId: string | null;
+  microphoneRole: MicrophoneRole;
   recordMicrophone: boolean;
   consentConfirmed: boolean;
   noticeCopied: boolean;
@@ -161,7 +173,11 @@ export type WarningCode =
   | 'speakerEcho'
   | 'offline'
   | 'uploadFailed'
-  | 'processCaptureUnavailable';
+  | 'processCaptureUnavailable'
+  | 'outputMuted'
+  | 'lowOutputVolume'
+  | 'microphoneClipping'
+  | 'diskNotResponding';
 
 export interface Warning {
   code: WarningCode;
@@ -281,11 +297,13 @@ export interface Settings {
   indicatorPosition: IndicatorPosition | null;
   hotkeys: Hotkeys;
   microphoneId: string;
+  defaultMicrophoneRole: MicrophoneRole;
   preferBuiltinMicrophone: boolean;
   localMode: boolean;
   apiBaseUrl: string;
   onboardingCompleted: boolean;
   processCaptureSelfTest: boolean | null;
+  recordingsDirShared: boolean;
 }
 
 export interface SettingsPatch {
@@ -299,6 +317,7 @@ export interface SettingsPatch {
   indicatorPosition?: IndicatorPosition;
   hotkeys?: Hotkeys;
   microphoneId?: string;
+  defaultMicrophoneRole?: MicrophoneRole;
   preferBuiltinMicrophone?: boolean;
   localMode?: boolean;
   apiBaseUrl?: string;
@@ -310,12 +329,36 @@ export interface Account {
   signedIn: boolean;
   localMode: boolean;
   loginAvailable: boolean;
+  loginMethods: LoginMethod[];
+  sessionExpired: boolean;
   email: string | null;
   plan: string | null;
   creditsBalance: number | null;
   freeCapSeconds: number | null;
   creditsPerMinute: number | null;
   checkedAtMs: number | null;
+}
+
+export type LoginMethod =
+  | 'browser'
+  | 'emailCode'
+  | 'oauth';
+
+export type LoginPhase =
+  | 'waitingForBrowser'
+  | 'codeSent'
+  | 'succeeded'
+  | 'failed'
+  | 'expired'
+  | 'cancelled';
+
+export interface LoginState {
+  method: LoginMethod;
+  phase: LoginPhase;
+  expiresAtMs: number | null;
+  email: string | null;
+  retryAfterMs: number | null;
+  message: string | null;
 }
 
 export type SelfTestKind =
@@ -349,7 +392,8 @@ export type LinkTarget =
   | { kind: 'pricing' }
   | { kind: 'privacy' }
   | { kind: 'terms' }
-  | { kind: 'help' };
+  | { kind: 'help' }
+  | { kind: 'microphonePrivacySettings' };
 
 export type TrayState =
   | 'idle'
@@ -381,7 +425,8 @@ export type AppEvent =
   | { type: 'microphonesChanged' }
   | { type: 'tray'; data: TrayState }
   | { type: 'account'; data: Account }
-  | { type: 'navigate'; data: View };
+  | { type: 'navigate'; data: View }
+  | { type: 'login'; data: LoginState };
 
 // ----------------------------------------------------------------------------------------------
 // Errors
@@ -405,7 +450,9 @@ export type IpcErrorCode =
   | 'notFound'
   | 'invalidArgument'
   | 'io'
-  | 'internal';
+  | 'internal'
+  | 'rateLimited'
+  | 'invalidCode';
 
 export interface IpcError {
   code: IpcErrorCode;
@@ -451,6 +498,10 @@ export interface CommandMap {
   update_settings: { args: { patch: SettingsPatch }; result: Settings };
   get_account: { args: { refresh: boolean }; result: Account };
   login: { args: NoArgs; result: null };
+  start_login: { args: { method: LoginMethod }; result: LoginState };
+  request_login_code: { args: { email: string }; result: LoginState };
+  submit_login_code: { args: { code: string }; result: Account };
+  cancel_login: { args: NoArgs; result: null };
   logout: { args: NoArgs; result: Account };
   copy_consent_notice: { args: { text: string }; result: null };
   run_self_test: { args: { kind: SelfTestKind; deviceId: string | null }; result: SelfTestResult };

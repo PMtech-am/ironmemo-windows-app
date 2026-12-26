@@ -2,7 +2,7 @@
 
 use audio_pipeline::ipc::MicrophoneInfo;
 use audio_pipeline::{PipelineError, Result};
-use wasapi::{Device, DeviceEnumerator, DeviceState, Direction, WasapiError};
+use wasapi::{Device, DeviceEnumerator, DeviceState, Direction, Role, WasapiError};
 use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -34,14 +34,15 @@ pub(crate) fn wasapi_failure(error: &WasapiError) -> AudioFailure {
     }
 }
 
-/// Which endpoint a spec names.
-pub(crate) fn resolve_endpoint(enumerator: &DeviceEnumerator, flow: Direction, device_id: Option<&str>) -> Result<Device> {
+/// Which endpoint a spec names; without an id, the default endpoint of `flow` for `role` (the microphone
+/// default the person chose, revision 2 question 20; outputs pass [`Role::Console`]).
+pub(crate) fn resolve_endpoint(enumerator: &DeviceEnumerator, flow: Direction, device_id: Option<&str>, role: Role) -> Result<Device> {
     let kind = match flow {
         Direction::Render => "output",
         Direction::Capture => "capture",
     };
     let device = match device_id {
-        None => enumerator.get_default_device(flow).map_err(|e| wasapi_error(&format!("default {kind} device"), &e))?,
+        None => enumerator.get_default_device_for_role(flow, role).map_err(|e| wasapi_error(&format!("default {kind} device"), &e))?,
         Some(id) => {
             let device = enumerator.get_device(id).map_err(|e| wasapi_error(&format!("{kind} device by id"), &e))?;
             if device.get_direction() != flow {
@@ -112,10 +113,13 @@ pub(crate) fn endpoint_muted(device: &Device) -> Option<bool> {
     }
 }
 
-/// Active capture endpoints, classified from their properties (never from names). Must run in an MTA.
+/// Active capture endpoints, classified from their properties (never from names), with both Windows default
+/// marks: the "Default Device" (console role) and the "Default Communication Device". Must run in an MTA.
 pub(crate) fn list_microphones() -> Result<Vec<MicrophoneInfo>> {
     let enumerator = DeviceEnumerator::new().map_err(|e| wasapi_error("device enumerator", &e))?;
     let default_id = enumerator.get_default_device(Direction::Capture).ok().and_then(|d| d.get_id().ok());
+    let communications_id =
+        enumerator.get_default_device_for_role(Direction::Capture, Role::Communications).ok().and_then(|d| d.get_id().ok());
     let collection = enumerator.get_device_collection(Direction::Capture).map_err(|e| wasapi_error("capture device list", &e))?;
     let mut out = Vec::new();
     for device in &collection {
@@ -139,6 +143,7 @@ pub(crate) fn list_microphones() -> Result<Vec<MicrophoneInfo>> {
         let class = classify_microphone(&EndpointTraits { enumerator: &enumerator_name, form_factor, sample_rate });
         out.push(MicrophoneInfo {
             is_default: default_id.as_deref() == Some(device_id.as_str()),
+            is_communications_default: communications_id.as_deref() == Some(device_id.as_str()),
             device_id,
             name,
             is_builtin: class.is_builtin,

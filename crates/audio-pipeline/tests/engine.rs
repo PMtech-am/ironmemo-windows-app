@@ -590,7 +590,11 @@ fn engine_requires_consent() {
     assert!(rig.platform.opens().is_empty(), "no source opened");
     assert!(rig.outbox().list_recordings().expect("list").is_empty(), "no recording created");
     assert_eq!(rig.engine.status().phase, Phase::Idle);
-    let mut mic_as_remote = request(audio_pipeline::SourceSpec::Microphone { device_id: None, label: "m".into() });
+    let mut mic_as_remote = request(audio_pipeline::SourceSpec::Microphone {
+        device_id: None,
+        label: "m".into(),
+        default_role: audio_pipeline::MicrophoneRole::Communications,
+    });
     mic_as_remote.consent_confirmed = true;
     assert!(matches!(rig.engine.start(&mic_as_remote), Err(PipelineError::InvalidArgument(_))));
     assert!(matches!(rig.engine.pause(), Err(PipelineError::InvalidState(_))));

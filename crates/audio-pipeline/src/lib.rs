@@ -1,6 +1,8 @@
 //! # audio-pipeline — OS-agnostic core of IronMemo Recorder
 //!
-//! FROZEN CONTRACT (stage 6.5, see `docs/06.5-contract-freeze.md`). Change only through a recorded plan
+//! FROZEN CONTRACT (stage 6.5, see `docs/06.5-contract-freeze.md`; revision 2 of 2026-12-26 adds
+//! [`SourceConditions`], [`CaptureSource::conditions`], [`AudioPlatform::default_output_id`] and
+//! [`TokenProvider::session_expired`], all with default bodies). Change only through a recorded plan
 //! amendment. This crate contains ZERO operating-system audio API types: the Windows capture layer
 //! (`crates/capture-win`) and a future macOS layer implement [`AudioPlatform`] / [`CaptureSource`].
 //!
@@ -19,8 +21,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use ipc::{
-    AppEvent, AppSource, Bookmark, Levels, MicrophoneInfo, PlatformCapabilities, RecorderStatus, RecordingInfo,
-    RecordingState, SourceKind, SourceSpec, StartRequest, Warning, WarningCode,
+    AppEvent, AppSource, Bookmark, Levels, MicrophoneInfo, MicrophoneRole, PlatformCapabilities, RecorderStatus,
+    RecordingInfo, RecordingState, SourceKind, SourceSpec, StartRequest, Warning, WarningCode,
 };
 
 /// Internal sample rate after resampling; Opus native rate.
@@ -210,6 +212,22 @@ pub enum SourceHealth {
     Failed(String),
 }
 
+/// Runtime conditions of an output-device source (device loopback, "Весь звук ПК") that the engine turns
+/// into warnings; polled with [`CaptureSource::health`] (revision 2, questions 15 and 16).
+/// `None` = unknown or not applicable (microphones, per-process capture, platforms without endpoint volume).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SourceConditions {
+    /// The recorded output endpoint is muted in the OS mixer.
+    pub output_muted: Option<bool>,
+    /// The output endpoint's master volume in dB as the OS reports it (0.0 = full volume).
+    pub output_volume_db: Option<f32>,
+    /// Gain the source applies to compensate the OS volume, in dB (0.0 = none).
+    pub compensation_gain_db: f32,
+    /// The OS loopback tap sits after the volume control: `Some(false)` once a block proved it is before
+    /// (a peak above what the reported volume allows), `None` while unproven.
+    pub tap_after_volume: Option<bool>,
+}
+
 /// One capture stream (microphone, one application tree, or the whole system output).
 ///
 /// Pull model: the engine runs one thread per source calling [`CaptureSource::read`] in a loop.
@@ -227,6 +245,11 @@ pub trait CaptureSource: Send {
     fn stop(&mut self) -> Result<()>;
     /// Cheap liveness probe (target process alive, device valid, exclusive-mode probe on demand).
     fn health(&mut self) -> SourceHealth;
+    /// Output mute, volume and compensation of a device-loopback source (revision 2). Sources without
+    /// such conditions keep the default body.
+    fn conditions(&mut self) -> SourceConditions {
+        SourceConditions::default()
+    }
 }
 
 /// Platform audio layer: enumeration and opening of sources. Implemented by `capture-win`.
@@ -248,6 +271,11 @@ pub trait AudioPlatform: Send + Sync {
     /// Play a sine tone from THIS process on the default output device and block until done.
     /// Used by the onboarding self-test (capture of our own PID) and by tests.
     fn play_test_tone(&self, frequency_hz: f32, duration: Duration, amplitude: f32) -> Result<()>;
+    /// Endpoint id of the default output device, the one [`AudioPlatform::play_test_tone`] plays on
+    /// (revision 2, question 23: the "Весь звук ПК" self-test listens to that device). `Ok(None)` = unknown.
+    fn default_output_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -543,6 +571,11 @@ pub trait UploadBackend: Send + Sync {
 pub trait TokenProvider: Send + Sync {
     /// Current access token, refreshed if needed; `Ok(None)` = signed out (local mode).
     fn access_token(&self) -> Result<Option<String>>;
+    /// The last refresh was refused because the stored sign-in expired (not a sign-out or an account
+    /// switch); uploads then say "the session expired" (revision 2, question 30).
+    fn session_expired(&self) -> bool {
+        false
+    }
 }
 
 /// Plan, credits and limits as far as the API reveals them (all optional: shapes are not frozen server-side).

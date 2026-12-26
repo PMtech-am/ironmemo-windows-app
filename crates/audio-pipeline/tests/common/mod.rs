@@ -88,6 +88,7 @@ pub fn request(source: SourceSpec) -> StartRequest {
     StartRequest {
         source,
         microphone_id: None,
+        microphone_role: audio_pipeline::MicrophoneRole::Communications,
         record_microphone: true,
         consent_confirmed: true,
         notice_copied: false,

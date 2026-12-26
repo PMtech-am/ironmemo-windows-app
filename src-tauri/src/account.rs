@@ -1,7 +1,7 @@
 //! Account snapshot for the UI (`Account`, never containing credentials) and its cache of API numbers.
 
-use audio_pipeline::ipc::Account;
-use audio_pipeline::Entitlement;
+use audio_pipeline::ipc::{Account, LoginMethod};
+use audio_pipeline::{Entitlement, TokenProvider};
 
 use crate::state::AppState;
 use crate::util::{lock, now_ms};
@@ -17,13 +17,16 @@ pub struct AccountCache {
     pub checked_at_ms: Option<i64>,
 }
 
-/// Compose the snapshot; credits are shown only while signed in.
-pub fn build(signed_in: bool, local_mode: bool, login_available: bool, cache: &AccountCache) -> Account {
+/// Compose the snapshot; credits are shown only while signed in, the "session expired" notice only while signed
+/// out (revision 2, question 30).
+pub fn build(signed_in: bool, local_mode: bool, login_methods: Vec<LoginMethod>, session_expired: bool, cache: &AccountCache) -> Account {
     let entitlement = if signed_in { cache.entitlement.clone().unwrap_or_default() } else { Entitlement::default() };
     Account {
         signed_in,
         local_mode,
-        login_available,
+        login_available: !login_methods.is_empty(),
+        login_methods,
+        session_expired: session_expired && !signed_in,
         email: if signed_in { cache.email.clone() } else { None },
         plan: entitlement.plan,
         credits_balance: entitlement.credits_balance,
@@ -38,7 +41,17 @@ pub fn snapshot(state: &AppState) -> Account {
     let signed_in = state.tokens.is_signed_in();
     let local_mode = state.settings.get().local_mode;
     let cache = lock(&state.account).clone();
-    build(signed_in, local_mode, state.oauth.is_some(), &cache)
+    build(signed_in, local_mode, login_methods(state), state.tokens.session_expired(), &cache)
+}
+
+/// Sign-in methods this build offers, in display order (revision 2, question 13): the OAuth fallback when its
+/// client is configured.
+pub fn login_methods(state: &AppState) -> Vec<LoginMethod> {
+    if state.oauth.is_some() {
+        vec![LoginMethod::Oauth]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Remember fresh entitlement numbers.
@@ -82,13 +95,17 @@ mod tests {
             entitlement: Some(Entitlement { plan: Some("Pro".into()), credits_balance: Some(1240.0), ..Default::default() }),
             checked_at_ms: Some(1),
         };
-        let signed_in = build(true, false, true, &cache);
+        let signed_in = build(true, false, vec![LoginMethod::Oauth], false, &cache);
         assert_eq!(signed_in.credits_balance, Some(1240.0));
         assert_eq!(signed_in.email.as_deref(), Some("user@example.com"));
-        let signed_out = build(false, true, false, &cache);
+        let signed_out = build(false, true, Vec::new(), false, &cache);
         assert!(!signed_out.signed_in && signed_out.local_mode && !signed_out.login_available);
         assert_eq!(signed_out.credits_balance, None);
         assert_eq!(signed_out.email, None);
         assert_eq!(signed_out.checked_at_ms, None);
+        assert!(signed_in.login_available && signed_in.login_methods == vec![LoginMethod::Oauth]);
+        assert!(!signed_out.session_expired);
+        assert!(build(false, false, Vec::new(), true, &cache).session_expired, "signed out after a refused refresh");
+        assert!(!build(true, false, Vec::new(), true, &cache).session_expired, "never shown while signed in");
     }
 }

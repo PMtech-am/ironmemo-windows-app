@@ -583,7 +583,11 @@ impl Engine {
         let mut remote = self.platform.open(&request.source)?;
         let remote_rate = remote.format().sample_rate;
         let (mic_name, mic_bluetooth, mic_hands_free) = self.microphone_label(request.microphone_id.as_deref());
-        let mic_spec = SourceSpec::Microphone { device_id: request.microphone_id.clone(), label: mic_name.clone() };
+        let mic_spec = SourceSpec::Microphone {
+            device_id: request.microphone_id.clone(),
+            label: mic_name.clone(),
+            default_role: request.microphone_role,
+        };
         // A missing or failing microphone does not stop the recording (a desktop PC without a microphone,
         // a headset that is not plugged in yet, access denied): the remote side is recorded, the warning
         // `microphoneLost` stays up, and the microphone joins as soon as it can be opened.
@@ -1058,6 +1062,7 @@ mod tests {
         let request = StartRequest {
             source: SyntheticPlatform::app_spec(),
             microphone_id: None,
+            microphone_role: crate::MicrophoneRole::Communications,
             record_microphone: true,
             consent_confirmed: true,
             notice_copied: false,

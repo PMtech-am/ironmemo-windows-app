@@ -237,6 +237,7 @@ pub fn start_request() -> StartRequest {
     StartRequest {
         source: SourceSpec::ProcessTree { root_pid: 1234, root_started_at_ms: None, exe_name: "Zoom.exe".into(), label: "Zoom".into() },
         microphone_id: None,
+        microphone_role: audio_pipeline::ipc::MicrophoneRole::Communications,
         record_microphone: true,
         consent_confirmed: true,
         notice_copied: false,
@@ -340,7 +341,12 @@ impl CaptureSource for FakeSource {
 
 impl AudioPlatform for FakePlatform {
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities { os_build: 26_300, process_capture: ProcessCaptureSupport::Official, system_output_capture: true }
+        PlatformCapabilities {
+            os_build: 26_300,
+            process_capture: ProcessCaptureSupport::Official,
+            system_output_capture: true,
+            remote_session: false,
+        }
     }
 
     fn list_app_sources(&self) -> PipelineResult<Vec<AppSource>> {

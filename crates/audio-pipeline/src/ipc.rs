@@ -1,6 +1,7 @@
 //! IPC contract between the Rust shell (`src-tauri`) and the web UI (`ui/`).
 //!
-//! FROZEN CONTRACT (stage 6.5, see `docs/06.5-contract-freeze.md`). Mirrors that must stay in sync:
+//! FROZEN CONTRACT (stage 6.5, see `docs/06.5-contract-freeze.md`; revision 2 of 2026-12-26 records the
+//! founder's answers to open questions 10, 13, 15, 16, 17, 20, 21, 23, 30, 32 and 33). Mirrors that must stay in sync:
 //! `ui/src/contract/ipc.ts` (TypeScript types + `CommandMap`), `src-tauri/build.rs` (command list for the
 //! permission manifest) and `src-tauri/capabilities/*.json` (which window may call what).
 //! `scripts/gates/check-ipc-sync.mjs` verifies all of them.
@@ -13,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::PipelineError;
 
-/// Bumped on any incompatible change of this file.
-pub const IPC_VERSION: u32 = 1;
+/// Bumped on any incompatible change of this file (2 = revision 2, 2026-12-26).
+pub const IPC_VERSION: u32 = 2;
 
 /// The single event channel; payload = [`AppEvent`].
 pub const EVENT_APP: &str = "app-event";
@@ -48,6 +49,10 @@ pub const COMMANDS: &[&str] = &[
     "update_settings",
     "get_account",
     "login",
+    "start_login",
+    "request_login_code",
+    "submit_login_code",
+    "cancel_login",
     "logout",
     "copy_consent_notice",
     "run_self_test",
@@ -82,7 +87,11 @@ pub const COMMANDS: &[&str] = &[
 /// | get_settings | () -> [`Settings`] |
 /// | update_settings | (patch: [`SettingsPatch`]) -> [`Settings`] |
 /// | get_account | (refresh: bool) -> [`Account`] |
-/// | login | () -> () — opens the system browser; the result arrives as [`AppEvent::Account`] |
+/// | login | () -> () — the first available browser method ([`LoginMethod::Browser`], else [`LoginMethod::Oauth`]); progress as [`AppEvent::Login`], the result as [`AppEvent::Account`] |
+/// | start_login | (method: [`LoginMethod`]) -> [`LoginState`] — `browser` or `oauth`: opens the system browser and waits; `emailCode` is refused (use `request_login_code`) |
+/// | request_login_code | (email: String) -> [`LoginState`] — sends a one-time code to the e-mail (phase `codeSent`) |
+/// | submit_login_code | (code: String) -> [`Account`] — checks the code for the pending e-mail and signs in |
+/// | cancel_login | () -> () — stops a pending sign-in of any method |
 /// | logout | () -> [`Account`] |
 /// | copy_consent_notice | (text) -> () — writes the clipboard and records `noticeCopied` |
 /// | run_self_test | (kind: [`SelfTestKind`], device_id: `Option<String>`) -> [`SelfTestResult`] |
@@ -115,6 +124,10 @@ pub const COMMAND_ARGS: &[(&str, &[&str])] = &[
     ("update_settings", &["patch"]),
     ("get_account", &["refresh"]),
     ("login", &[]),
+    ("start_login", &["method"]),
+    ("request_login_code", &["email"]),
+    ("submit_login_code", &["code"]),
+    ("cancel_login", &[]),
     ("logout", &[]),
     ("copy_consent_notice", &["text"]),
     ("run_self_test", &["kind", "device_id"]),
@@ -165,11 +178,26 @@ pub enum SourceSpec {
     },
     /// A capture endpoint.
     Microphone {
-        /// Capture endpoint id; `None` = the default device (followed on change).
+        /// Capture endpoint id; `None` = the default device of `default_role` (followed on change).
         device_id: Option<String>,
         /// Display label (device friendly name).
         label: String,
+        /// Which Windows default microphone `device_id: None` follows (revision 2; absent = communications).
+        #[serde(default)]
+        default_role: MicrophoneRole,
     },
+}
+
+/// Windows keeps two default microphones: the "Default Device" (console role) and the "Default
+/// Communication Device" (communications role). Call apps usually take the communications one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MicrophoneRole {
+    /// Windows "Default Device" (console / multimedia role).
+    Console,
+    /// Windows "Default Communication Device" (the founder's default of 2026-12-26, question 20).
+    #[default]
+    Communications,
 }
 
 impl SourceSpec {
@@ -260,8 +288,10 @@ pub struct MicrophoneInfo {
     pub device_id: String,
     /// Friendly name.
     pub name: String,
-    /// Default communications/console capture device.
+    /// Windows "Default Device" for capture (console role).
     pub is_default: bool,
+    /// Windows "Default Communication Device" for capture (communications role; revision 2).
+    pub is_communications_default: bool,
     /// Built into the computer (not USB/Bluetooth).
     pub is_builtin: bool,
     /// Bluetooth device (enumerator BTHENUM / BTHHFENUM), detected from device properties.
@@ -296,6 +326,9 @@ pub struct PlatformCapabilities {
     pub process_capture: ProcessCaptureSupport,
     /// Device (system output) loopback works.
     pub system_output_capture: bool,
+    /// The app runs in a remote desktop session (RDP, Citrix, AVD): microphone redirection may be off
+    /// (revision 2, question 17).
+    pub remote_session: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -308,8 +341,12 @@ pub struct PlatformCapabilities {
 pub struct StartRequest {
     /// Remote side ("them"): an app tree or system output.
     pub source: SourceSpec,
-    /// Microphone endpoint id; `None` = default device.
+    /// Microphone endpoint id; `None` = default device of `microphone_role`.
     pub microphone_id: Option<String>,
+    /// Which Windows default microphone `microphone_id: None` follows (revision 2, question 20; the shell
+    /// replaces it with the saved setting).
+    #[serde(default)]
+    pub microphone_role: MicrophoneRole,
     /// Record the microphone channel at all.
     pub record_microphone: bool,
     /// The user ticked "I have informed all participants and have their consent". Must be true.
@@ -372,6 +409,16 @@ pub enum WarningCode {
     UploadFailed,
     /// Per-process capture is not available on this build; system output is used.
     ProcessCaptureUnavailable,
+    /// The output recorded as "Весь звук ПК" is muted in Windows: the other side is recorded as silence
+    /// (revision 2, question 15).
+    OutputMuted,
+    /// The Windows volume of the recorded output is low: the other side is recorded quieter; the app
+    /// compensates within a limit (revision 2, question 16).
+    LowOutputVolume,
+    /// The microphone overloads before the app (clipping): lower the microphone level (revision 2, question 21).
+    MicrophoneClipping,
+    /// The recordings disk stopped answering; audio may be lost until it answers again (revision 2, question 32).
+    DiskNotResponding,
 }
 
 /// A warning raised (or cleared) during recording.
@@ -612,8 +659,10 @@ pub struct Settings {
     pub indicator_position: Option<IndicatorPosition>,
     /// Global hotkeys.
     pub hotkeys: Hotkeys,
-    /// Preferred microphone id; empty = system default.
+    /// Preferred microphone id; empty = system default (see `default_microphone_role`).
     pub microphone_id: String,
+    /// Which Windows default microphone "system default" follows (revision 2, question 20).
+    pub default_microphone_role: MicrophoneRole,
     /// Prefer the built-in microphone over a Bluetooth headset mic.
     pub prefer_builtin_microphone: bool,
     /// Work without an account (record + export only).
@@ -624,6 +673,9 @@ pub struct Settings {
     pub onboarding_completed: bool,
     /// Result of the per-process capture self-test on experimental builds (None = not run).
     pub process_capture_self_test: Option<bool>,
+    /// Computed on every read, never taken from a patch: the recordings folder lets every user of this PC
+    /// read or change files (Users, Everyone or Authenticated Users in its ACL; revision 2, question 33).
+    pub recordings_dir_shared: bool,
 }
 
 /// Partial settings update: absent fields stay unchanged.
@@ -660,6 +712,9 @@ pub struct SettingsPatch {
     /// Preferred microphone id ("" = default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microphone_id: Option<String>,
+    /// Which Windows default microphone "system default" follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_microphone_role: Option<MicrophoneRole>,
     /// Prefer built-in microphone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer_builtin_microphone: Option<bool>,
@@ -685,8 +740,12 @@ pub struct Account {
     pub signed_in: bool,
     /// Local mode is on.
     pub local_mode: bool,
-    /// An OAuth PKCE client is configured, so "Sign in" can work.
+    /// At least one sign-in method works (`login_methods` is not empty).
     pub login_available: bool,
+    /// Sign-in methods the person may choose from, in display order (revision 2, question 13).
+    pub login_methods: Vec<LoginMethod>,
+    /// The stored sign-in expired (the refresh token was refused): sign in again (revision 2, question 30).
+    pub session_expired: bool,
     /// E-mail.
     pub email: Option<String>,
     /// Plan name.
@@ -699,6 +758,55 @@ pub struct Account {
     pub credits_per_minute: Option<f64>,
     /// When the numbers were fetched (Unix ms).
     pub checked_at_ms: Option<i64>,
+}
+
+/// How the person signs in (revision 2, question 13: browser confirmation and the e-mail code are offered
+/// side by side; OAuth with a loopback redirect is the fallback while the server's OAuth endpoint is absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginMethod {
+    /// Confirm in the browser where the person is signed in to IronMemo (server QR `login_request`).
+    Browser,
+    /// A one-time code sent to the e-mail, typed into the app.
+    EmailCode,
+    /// OAuth 2.0 with PKCE and a loopback redirect (fallback).
+    Oauth,
+}
+
+/// Phase of a pending sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginPhase {
+    /// The browser was opened; waiting for the person to confirm there.
+    WaitingForBrowser,
+    /// The code was sent; waiting for `submit_login_code`.
+    CodeSent,
+    /// Signed in; an [`AppEvent::Account`] follows.
+    Succeeded,
+    /// Refused or failed; `message` says why.
+    Failed,
+    /// The confirmation link or the code expired before it was used.
+    Expired,
+    /// Stopped by `cancel_login`, a new sign-in or sign-out.
+    Cancelled,
+}
+
+/// Progress of a sign-in (never contains tokens, codes or cookies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginState {
+    /// Method.
+    pub method: LoginMethod,
+    /// Phase.
+    pub phase: LoginPhase,
+    /// When the pending link or code stops working (Unix ms).
+    pub expires_at_ms: Option<i64>,
+    /// E-mail the code went to (`emailCode` only).
+    pub email: Option<String>,
+    /// A new code may be requested after this time (Unix ms; `emailCode` only).
+    pub retry_after_ms: Option<i64>,
+    /// English fallback text for `failed` and `expired`.
+    pub message: Option<String>,
 }
 
 /// Self-test kinds.
@@ -769,6 +877,8 @@ pub enum LinkTarget {
     Terms,
     /// Help center.
     Help,
+    /// Windows Settings > Privacy > Microphone (`ms-settings:privacy-microphone`; revision 2, question 10).
+    MicrophonePrivacySettings,
 }
 
 /// Tray icon state.
@@ -838,6 +948,8 @@ pub enum AppEvent {
     Account(Account),
     /// Show a screen (tray menu "History", "Settings").
     Navigate(View),
+    /// Sign-in progress (revision 2).
+    Login(LoginState),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -884,6 +996,10 @@ pub enum IpcErrorCode {
     Io,
     /// Anything else.
     Internal,
+    /// The server asks to wait before trying again (revision 2).
+    RateLimited,
+    /// The sign-in code is wrong or expired (revision 2).
+    InvalidCode,
 }
 
 /// Error payload of a rejected `invoke` (never contains tokens or personal data).

@@ -1,7 +1,8 @@
 //! Persisted settings (`settings.json` in the data folder).
 //!
 //! Defaults are private (docs/03, docs/05 section 3.5): auto-upload OFF, launch at login OFF, compaction ON,
-//! 240-minute cap, system default microphone, built-in microphone preferred over a Bluetooth headset. Loading
+//! 240-minute cap, the Windows default communications microphone (question 20), built-in microphone preferred over
+//! a Bluetooth headset. Loading
 //! is tolerant (unknown keys ignored, each bad field falls back to its default, a corrupt file is set aside as
 //! `settings.json.corrupt`); writes are atomic (temporary file + rename). A file that exists but cannot be read (held
 //! open by another program, access denied) is retried a few times; if it still fails, the defaults are used in memory
@@ -17,7 +18,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use audio_pipeline::ipc::{Hotkeys, IpcError, Language, Settings, SettingsPatch};
+use audio_pipeline::ipc::{Hotkeys, IpcError, Language, MicrophoneRole, Settings, SettingsPatch};
 use audio_pipeline::{MAX_DURATION_MINUTES_DEFAULT, SEGMENT_SECONDS_DEFAULT, SEGMENT_SECONDS_MAX};
 use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
@@ -70,11 +71,13 @@ pub fn default_settings(recordings_dir: &Path) -> Settings {
         indicator_position: None,
         hotkeys: default_hotkeys(),
         microphone_id: String::new(),
+        default_microphone_role: MicrophoneRole::Communications,
         prefer_builtin_microphone: true,
         local_mode: false,
         api_base_url: DEFAULT_API_BASE_URL.to_string(),
         onboarding_completed: false,
         process_capture_self_test: None,
+        recordings_dir_shared: false,
     }
 }
 
@@ -114,6 +117,9 @@ pub fn apply_patch(current: &Settings, patch: &SettingsPatch) -> Settings {
     }
     if let Some(v) = &patch.microphone_id {
         next.microphone_id = v.clone();
+    }
+    if let Some(v) = patch.default_microphone_role {
+        next.default_microphone_role = v;
     }
     if let Some(v) = patch.prefer_builtin_microphone {
         next.prefer_builtin_microphone = v;
@@ -641,6 +647,8 @@ mod tests {
         assert_eq!(s.segment_seconds, 30);
         assert_eq!(s.microphone_id, "");
         assert!(s.prefer_builtin_microphone);
+        assert_eq!(s.default_microphone_role, MicrophoneRole::Communications, "question 20: the communications default");
+        assert!(!s.recordings_dir_shared);
         assert!(!s.local_mode);
         assert!(!s.onboarding_completed);
         assert_eq!(s.indicator_position, None);
@@ -674,6 +682,9 @@ mod tests {
 
         let pos: SettingsPatch = serde_json::from_str(r#"{"indicatorPosition":{"x":-1200,"y":40}}"#).unwrap();
         assert_eq!(apply_patch(&base, &pos).indicator_position, Some(IndicatorPosition { x: -1200, y: 40 }));
+
+        let role: SettingsPatch = serde_json::from_str(r#"{"defaultMicrophoneRole":"console"}"#).unwrap();
+        assert_eq!(apply_patch(&base, &role).default_microphone_role, MicrophoneRole::Console);
     }
 
     #[test]

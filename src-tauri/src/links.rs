@@ -1,4 +1,5 @@
-//! Fixed allowlist of web pages the shell may open in the system browser (`open_link`).
+//! Fixed allowlist of web pages the shell may open in the system browser, and of the Windows Settings pages it may
+//! open (`open_link`).
 //!
 //! The UI never passes a URL: it names a [`LinkTarget`] and the shell maps it to one of the constants below.
 //! Routes come from docs/02 section 7 (pages seen on 2026-12-23): `/pricing` and `/terms` exist. A privacy
@@ -21,11 +22,22 @@ pub const TERMS_URL: &str = "https://ironmemo.com/terms";
 pub const PRIVACY_URL: &str = SITE_URL;
 /// Help center: route not confirmed, the site root is used.
 pub const HELP_URL: &str = SITE_URL;
+/// Windows Settings > Privacy & security > Microphone (revision 2, question 10), where microphone access for desktop
+/// apps is switched on. A Windows settings URI, not a web page.
+pub const MICROPHONE_PRIVACY_SETTINGS_URI: &str = "ms-settings:privacy-microphone";
 /// Longest accepted server recording id.
 const MAX_REMOTE_ID_LEN: usize = 128;
 
 /// Every URL the shell can open.
 pub const ALLOWLIST: &[&str] = &[WEB_APP_URL, SITE_URL, PRICING_URL, TERMS_URL];
+
+/// Every Windows Settings page the shell can open.
+pub const SETTINGS_PAGES: &[&str] = &[MICROPHONE_PRIVACY_SETTINGS_URI];
+
+/// `url` is one of the Windows Settings pages (not a web page).
+pub fn is_settings_page(url: &str) -> bool {
+    SETTINGS_PAGES.contains(&url)
+}
 
 /// Server recording ids are opaque tokens of letters, digits, `-` and `_`.
 pub fn is_valid_remote_id(id: &str) -> bool {
@@ -48,6 +60,7 @@ pub fn url_for(target: &LinkTarget) -> Result<&'static str, IpcError> {
         LinkTarget::Privacy => Ok(PRIVACY_URL),
         LinkTarget::Terms => Ok(TERMS_URL),
         LinkTarget::Help => Ok(HELP_URL),
+        LinkTarget::MicrophonePrivacySettings => Ok(MICROPHONE_PRIVACY_SETTINGS_URI),
     }
 }
 
@@ -83,5 +96,17 @@ mod tests {
         }
         let json: LinkTarget = serde_json::from_str(r#"{"kind":"recording","remoteId":"abc123"}"#).unwrap();
         assert_eq!(url_for(&json).unwrap(), WEB_APP_URL, "the id never becomes part of the URL");
+    }
+
+    #[test]
+    fn the_microphone_privacy_target_opens_only_that_settings_page() {
+        let uri = url_for(&LinkTarget::MicrophonePrivacySettings).unwrap();
+        assert_eq!(uri, "ms-settings:privacy-microphone");
+        assert!(is_settings_page(uri) && !ALLOWLIST.contains(&uri));
+        for web in ALLOWLIST {
+            assert!(!is_settings_page(web), "{web} is a web page");
+        }
+        let json: LinkTarget = serde_json::from_str(r#"{"kind":"microphonePrivacySettings"}"#).unwrap();
+        assert_eq!(url_for(&json).unwrap(), MICROPHONE_PRIVACY_SETTINGS_URI);
     }
 }

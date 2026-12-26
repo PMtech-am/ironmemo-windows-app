@@ -72,6 +72,7 @@ fn run() -> Result<(), String> {
         .start(&StartRequest {
             source: SyntheticPlatform::app_spec(),
             microphone_id: None,
+            microphone_role: audio_pipeline::MicrophoneRole::Communications,
             record_microphone: true,
             consent_confirmed: true,
             notice_copied: false,

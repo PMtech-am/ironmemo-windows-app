@@ -53,6 +53,7 @@ fn run() -> Result<(), String> {
             label: "e2e tone".to_string(),
         },
         microphone_id: None,
+        microphone_role: audio_pipeline::MicrophoneRole::Communications,
         record_microphone: false,
         consent_confirmed: true,
         notice_copied: false,

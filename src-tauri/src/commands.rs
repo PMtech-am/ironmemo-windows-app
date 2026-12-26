@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use audio_pipeline::ipc::{
-    Account, AppEvent, AppInfo, AppSource, Bookmark, DiagnosticsResult, ExportRequest, ExportResult, IpcError, LinkTarget, MicrophoneInfo,
-    Phase, PlatformCapabilities, RecorderStatus, RecordingInfo, RecordingState, SelfTestKind, SelfTestResult, Settings, SettingsPatch,
-    SourceSpec, StartRequest, View,
+    Account, AppEvent, AppInfo, AppSource, Bookmark, DiagnosticsResult, ExportRequest, ExportResult, IpcError, LinkTarget, LoginMethod,
+    LoginState, MicrophoneInfo, Phase, PlatformCapabilities, RecorderStatus, RecordingInfo, RecordingState, SelfTestKind, SelfTestResult,
+    Settings, SettingsPatch, SourceSpec, StartRequest, View,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -305,6 +305,32 @@ pub async fn login(app: AppHandle, state: State<'_, Shared>) -> Result<(), IpcEr
 }
 
 #[tauri::command]
+pub async fn start_login(app: AppHandle, state: State<'_, Shared>, method: LoginMethod) -> Result<LoginState, IpcError> {
+    let state = state.inner().clone();
+    blocking(move || shell::start_login(&app, &state, method)).await
+}
+
+#[tauri::command]
+pub async fn request_login_code(email: String) -> Result<LoginState, IpcError> {
+    blocking(move || shell::request_login_code(&email)).await
+}
+
+#[tauri::command]
+pub async fn submit_login_code(code: String) -> Result<Account, IpcError> {
+    blocking(move || shell::submit_login_code(&code)).await
+}
+
+#[tauri::command]
+pub async fn cancel_login(state: State<'_, Shared>) -> Result<(), IpcError> {
+    let state = state.inner().clone();
+    blocking(move || {
+        shell::cancel_login(&state);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn logout(state: State<'_, Shared>) -> Result<Account, IpcError> {
     let state = state.inner().clone();
     blocking(move || sign_out(&state)).await
@@ -371,7 +397,8 @@ pub async fn hide_main_window(app: AppHandle) -> Result<(), IpcError> {
 #[tauri::command]
 pub async fn open_link(app: AppHandle, target: LinkTarget) -> Result<(), IpcError> {
     let url = links::url_for(&target)?;
-    blocking(move || app.opener().open_url(url, None::<&str>).map_err(|_| internal("the browser could not be opened"))).await
+    let failure = if links::is_settings_page(url) { "Windows Settings could not be opened" } else { "the browser could not be opened" };
+    blocking(move || app.opener().open_url(url, None::<&str>).map_err(|_| internal(failure))).await
 }
 
 #[tauri::command]
@@ -416,6 +443,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         update_settings,
         get_account,
         login,
+        start_login,
+        request_login_code,
+        submit_login_code,
+        cancel_login,
         logout,
         copy_consent_notice,
         run_self_test,

@@ -369,6 +369,8 @@ export function ConsentFooter({ source, mic }: { source: SourceRow; mic: string 
     const request: StartRequest = {
       source: source.spec,
       microphoneId: mic === '' ? null : mic,
+      // The shell replaces it with the saved setting (revision 2, question 20).
+      microphoneRole: m.settings?.defaultMicrophoneRole ?? 'communications',
       recordMicrophone: true,
       consentConfirmed: m.consent,
       noticeCopied: m.noticeCopied,
@@ -466,6 +468,14 @@ function warningText(t: Dict, w: Warning, app: string, kind: SourceKind | null):
       return x.uploadFailed;
     case 'processCaptureUnavailable':
       return x.processCaptureUnavailable;
+    case 'outputMuted':
+      return x.outputMuted;
+    case 'lowOutputVolume':
+      return x.lowOutputVolume;
+    case 'microphoneClipping':
+      return x.microphoneClipping;
+    case 'diskNotResponding':
+      return x.diskNotResponding;
   }
 }
 

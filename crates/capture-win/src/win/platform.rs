@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use audio_pipeline::ipc::{AppSource, MicrophoneInfo, PlatformCapabilities, ProcessCaptureSupport, SourceSpec};
+use audio_pipeline::ipc::{AppSource, MicrophoneInfo, MicrophoneRole, PlatformCapabilities, ProcessCaptureSupport, SourceSpec};
 use audio_pipeline::{AudioPlatform, CaptureSource, PipelineError, Result, PROCESS_CAPTURE_MIN_BUILD_EXPERIMENTAL};
 use wasapi::DeviceEnumerator;
 
@@ -105,10 +105,23 @@ fn app_label(pid: u32, exe_name: &str) -> String {
         .unwrap_or_else(|| exe_stem(exe_name).to_string())
 }
 
+/// The wasapi role of the Windows default microphone the person chose (revision 2, question 20).
+fn wasapi_role(role: MicrophoneRole) -> wasapi::Role {
+    match role {
+        MicrophoneRole::Console => wasapi::Role::Console,
+        MicrophoneRole::Communications => wasapi::Role::Communications,
+    }
+}
+
 impl AudioPlatform for WindowsAudioPlatform {
     fn capabilities(&self) -> PlatformCapabilities {
         let system_output_capture = run_in_mta("capture-win-caps", || Ok(system_output_available())).unwrap_or(false);
-        PlatformCapabilities { os_build: self.os_build, process_capture: self.process_capture, system_output_capture }
+        PlatformCapabilities {
+            os_build: self.os_build,
+            process_capture: self.process_capture,
+            system_output_capture,
+            remote_session: os::remote_session(),
+        }
     }
 
     fn list_app_sources(&self) -> Result<Vec<AppSource>> {
@@ -164,8 +177,9 @@ impl AudioPlatform for WindowsAudioPlatform {
             SourceSpec::SystemOutput { device_id, .. } => {
                 WasapiSource::open(spec.clone(), Plan::SystemOutput { device_id: device_id.clone() }, None)?
             }
-            SourceSpec::Microphone { device_id, .. } => {
-                WasapiSource::open(spec.clone(), Plan::Microphone { device_id: device_id.clone() }, None)?
+            SourceSpec::Microphone { device_id, default_role, .. } => {
+                let plan = Plan::Microphone { device_id: device_id.clone(), role: wasapi_role(*default_role) };
+                WasapiSource::open(spec.clone(), plan, None)?
             }
         };
         Ok(Box::new(source))

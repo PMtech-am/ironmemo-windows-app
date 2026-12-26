@@ -215,13 +215,22 @@ fn audio_side_failure(error: &PipelineError) -> bool {
     matches!(error, PipelineError::DeviceInvalidated)
 }
 
+/// The microphone Windows names the default for `role` (revision 2, question 20): the "Default Device" for the
+/// console role, the "Default Communication Device" for the communications role.
+pub(crate) fn is_role_default(m: &crate::MicrophoneInfo, role: crate::MicrophoneRole) -> bool {
+    match role {
+        crate::MicrophoneRole::Console => m.is_default,
+        crate::MicrophoneRole::Communications => m.is_communications_default,
+    }
+}
+
 /// Specs tried by one reopen attempt: the requested one, then (a microphone or an output device with an
 /// explicit id) the default device of the same kind.
 fn candidates(spec: &SourceSpec) -> Vec<SourceSpec> {
     let mut list = vec![spec.clone()];
     match spec {
-        SourceSpec::Microphone { device_id: Some(_), label } => {
-            list.push(SourceSpec::Microphone { device_id: None, label: label.clone() });
+        SourceSpec::Microphone { device_id: Some(_), label, default_role } => {
+            list.push(SourceSpec::Microphone { device_id: None, label: label.clone(), default_role: *default_role });
         }
         SourceSpec::SystemOutput { device_id: Some(_), label } => {
             list.push(SourceSpec::SystemOutput { device_id: None, label: label.clone() });
@@ -667,14 +676,14 @@ impl Worker {
     /// microphones cannot be listed or none is the default, nothing stands in unless a Bluetooth microphone is accepted
     /// anyway (fail closed). The requested microphone keeps being retried and the channel stays marked lost meanwhile.
     fn stand_in_spec(&self, candidate: &SourceSpec) -> Option<SourceSpec> {
-        let SourceSpec::Microphone { device_id: None, label } = candidate else {
+        let SourceSpec::Microphone { device_id: None, label, default_role } = candidate else {
             return Some(candidate.clone());
         };
         if !matches!(self.role, Role::Mic) {
             return Some(candidate.clone());
         }
         let default = match self.platform.list_microphones() {
-            Ok(list) => list.into_iter().find(|m| m.is_default),
+            Ok(list) => list.into_iter().find(|m| is_role_default(m, *default_role)),
             Err(e) => {
                 tracing::debug!(error = %e, "the microphones cannot be listed; no default checked for a stand-in");
                 None
@@ -685,7 +694,7 @@ impl Worker {
                 tracing::debug!("the default microphone is a Bluetooth headset; it does not stand in for the requested one");
                 None
             }
-            Some(m) => Some(SourceSpec::Microphone { device_id: Some(m.device_id), label: label.clone() }),
+            Some(m) => Some(SourceSpec::Microphone { device_id: Some(m.device_id), label: label.clone(), default_role: *default_role }),
             None if self.bluetooth_ok => Some(candidate.clone()),
             None => None,
         }
@@ -751,7 +760,11 @@ mod tests {
     fn standing_in(platform: SyntheticPlatform, tx: SyncSender<MixerMsg>) -> Worker {
         Worker {
             platform: Arc::new(platform),
-            spec: SourceSpec::Microphone { device_id: Some("usb-headset".into()), label: "Headset".into() },
+            spec: SourceSpec::Microphone {
+                device_id: Some("usb-headset".into()),
+                label: "Headset".into(),
+                default_role: crate::MicrophoneRole::Communications,
+            },
             role: Role::Mic,
             gen: 0,
             tx,
@@ -879,7 +892,8 @@ mod tests {
         };
         let mut queue: std::collections::VecDeque<AudioBlock> = (0..5).map(|i| block(1_000 + i * 10, 480)).collect();
         queue.push_front(block(0, 48_000));
-        let spec = SourceSpec::Microphone { device_id: None, label: "Microphone".into() };
+        let spec =
+            SourceSpec::Microphone { device_id: None, label: "Microphone".into(), default_role: crate::MicrophoneRole::Communications };
         let mut source = LostWithQueuedBlocks { spec, queue, delivered: 0 };
         let platform = SyntheticPlatform::builder().unpaced().microphone(SourceScript::new(sine(), 48_000, 1)).build();
         let (tx, rx) = mpsc::sync_channel(64);
@@ -911,14 +925,19 @@ mod tests {
 
     #[test]
     fn only_devices_are_retried_and_explicit_ids_fall_back_to_the_default() {
-        let mic = SourceSpec::Microphone { device_id: Some("usb".into()), label: "Headset".into() };
+        let mic =
+            SourceSpec::Microphone { device_id: Some("usb".into()), label: "Headset".into(), default_role: crate::MicrophoneRole::Console };
         let out = SourceSpec::SystemOutput { device_id: None, label: "All PC audio".into() };
         let app = SourceSpec::ProcessTree { root_pid: 7, root_started_at_ms: None, exe_name: "a.exe".into(), label: "A".into() };
         assert!(retryable(&mic));
         assert!(retryable(&out));
         assert!(!retryable(&app));
         assert_eq!(candidates(&mic).len(), 2);
-        assert_eq!(candidates(&mic)[1], SourceSpec::Microphone { device_id: None, label: "Headset".into() });
+        assert_eq!(
+            candidates(&mic)[1],
+            SourceSpec::Microphone { device_id: None, label: "Headset".into(), default_role: crate::MicrophoneRole::Console },
+            "the fallback keeps the role"
+        );
         assert_eq!(candidates(&out), vec![out.clone()]);
         let picked = SourceSpec::SystemOutput { device_id: Some("dac".into()), label: "DAC".into() };
         assert_eq!(candidates(&picked)[1], SourceSpec::SystemOutput { device_id: None, label: "DAC".into() });

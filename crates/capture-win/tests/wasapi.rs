@@ -778,7 +778,11 @@ fn own_process_tone_is_captured() {
 #[ignore = "opens the default microphone for one second (audio is not kept); run with --ignored --test-threads=1"]
 fn microphone_delivers_timestamped_blocks() {
     let platform = platform();
-    let spec = SourceSpec::Microphone { device_id: None, label: "default microphone".into() };
+    let spec = SourceSpec::Microphone {
+        device_id: None,
+        label: "default microphone".into(),
+        default_role: audio_pipeline::MicrophoneRole::Communications,
+    };
     let mut source = platform.open(&spec).expect("open default microphone");
     let format = source.format();
     assert!(format.sample_rate >= 8_000 && format.channels >= 1, "{format:?}");

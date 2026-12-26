@@ -481,6 +481,7 @@ impl SyntheticPlatformBuilder {
                     device_id: SYNTHETIC_MIC_ID.to_string(),
                     name: "Synthetic Microphone".to_string(),
                     is_default: true,
+                    is_communications_default: true,
                     is_builtin: true,
                     is_bluetooth: false,
                     is_hands_free: false,
@@ -492,6 +493,7 @@ impl SyntheticPlatformBuilder {
                         device_id: id.clone(),
                         name: "Synthetic Bluetooth Headset".to_string(),
                         is_default: false,
+                        is_communications_default: false,
                         is_builtin: false,
                         is_bluetooth: true,
                         is_hands_free: true,
@@ -645,6 +647,7 @@ impl AudioPlatform for SyntheticPlatform {
             os_build: 26_100,
             process_capture: ProcessCaptureSupport::Official,
             system_output_capture: self.inner.scripts.contains_key(&SourceKind::SystemOutput),
+            remote_session: false,
         }
     }
 
@@ -988,7 +991,7 @@ mod tests {
             .microphone(SourceScript::new(Signal::Sine { freq_hz: 440.0, amplitude: 0.5 }, 16_000, 1))
             .build();
         assert_eq!(p.now_ns(), EPOCH_NS);
-        let spec = SourceSpec::Microphone { device_id: None, label: "m".into() };
+        let spec = SourceSpec::Microphone { device_id: None, label: "m".into(), default_role: crate::MicrophoneRole::Communications };
         let mut s = p.open(&spec).expect("open");
         s.start().expect("start");
         assert!(s.read(Duration::from_millis(5)).expect("read").is_none(), "gate at 0 blocks delivery");
@@ -1021,7 +1024,9 @@ mod tests {
             .microphone(SourceScript::new(Signal::Sine { freq_hz: 440.0, amplitude: 0.5 }, 16_000, 1))
             .app(SourceScript::new(Signal::Sine { freq_hz: 1_000.0, amplitude: 0.5 }, 48_000, 2))
             .build();
-        let mut mic = p.open(&SourceSpec::Microphone { device_id: None, label: "m".into() }).expect("open mic");
+        let mut mic = p
+            .open(&SourceSpec::Microphone { device_id: None, label: "m".into(), default_role: crate::MicrophoneRole::Communications })
+            .expect("open mic");
         let mut app = p.open(&SyntheticPlatform::app_spec()).expect("open app");
         mic.start().expect("start mic");
         app.start().expect("start app");
@@ -1047,7 +1052,7 @@ mod tests {
             .unpaced()
             .microphone(SourceScript::new(Signal::Silence, 48_000, 1).device_lost_at(Duration::from_millis(20), Duration::from_millis(100)))
             .build();
-        let spec = SourceSpec::Microphone { device_id: None, label: "m".into() };
+        let spec = SourceSpec::Microphone { device_id: None, label: "m".into(), default_role: crate::MicrophoneRole::Communications };
         let mut s = p.open(&spec).expect("open");
         s.start().expect("start");
         assert!(s.read(Duration::from_millis(5)).expect("read").is_some());

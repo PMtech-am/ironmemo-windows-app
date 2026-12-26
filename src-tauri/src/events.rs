@@ -89,10 +89,10 @@ impl EventSink for RememberingSink {
     }
 }
 
-/// Events only the main window receives: levels (the indicator draws no meters) and the account, which carries the
-/// e-mail address the indicator has no use for (S11 / D100).
+/// Events only the main window receives: levels (the indicator draws no meters), the account and the sign-in
+/// progress, which carry the e-mail address the indicator has no use for (S11 / D100; revision 2, question 13).
 pub fn main_window_only(event: &AppEvent) -> bool {
-    matches!(event, AppEvent::Levels(_) | AppEvent::Account(_))
+    matches!(event, AppEvent::Levels(_) | AppEvent::Account(_) | AppEvent::Login(_))
 }
 
 /// Delivers engine and shell events to the UI and the tray.
@@ -125,13 +125,23 @@ impl EventSink for TauriEventSink {
 mod tests {
     use super::*;
     use crate::account::{build, AccountCache};
-    use audio_pipeline::ipc::{Levels, View};
+    use audio_pipeline::ipc::{Levels, LoginMethod, LoginPhase, LoginState, View};
 
     #[test]
     fn the_account_and_the_levels_reach_only_the_main_window() {
-        let account = build(true, false, true, &AccountCache { email: Some("jane@example.com".into()), ..AccountCache::default() });
+        let cache = AccountCache { email: Some("jane@example.com".into()), ..AccountCache::default() };
+        let account = build(true, false, vec![LoginMethod::Oauth], false, &cache);
         assert_eq!(account.email.as_deref(), Some("jane@example.com"));
         assert!(main_window_only(&AppEvent::Account(account)), "the e-mail address never reaches the indicator");
+        let login = LoginState {
+            method: LoginMethod::EmailCode,
+            phase: LoginPhase::CodeSent,
+            expires_at_ms: Some(1),
+            email: Some("jane@example.com".into()),
+            retry_after_ms: None,
+            message: None,
+        };
+        assert!(main_window_only(&AppEvent::Login(login)), "nor does the sign-in progress, which carries it too");
         let levels = Levels { me_rms_db: -20.0, me_peak_db: -10.0, them_rms_db: -30.0, them_peak_db: -12.0 };
         assert!(main_window_only(&AppEvent::Levels(levels)));
         assert!(!main_window_only(&AppEvent::Status(crate::state::idle_status(240))), "the indicator draws the status");

@@ -75,6 +75,8 @@ const SIGNED_IN: Account = {
   signedIn: true,
   localMode: false,
   loginAvailable: true,
+  loginMethods: ['browser', 'emailCode', 'oauth'],
+  sessionExpired: false,
   email: 'alex@example.com',
   plan: 'Pro',
   creditsBalance: 1240,
@@ -87,6 +89,8 @@ const SIGNED_OUT: Account = {
   signedIn: false,
   localMode: false,
   loginAvailable: true,
+  loginMethods: ['browser', 'emailCode', 'oauth'],
+  sessionExpired: false,
   email: null,
   plan: null,
   creditsBalance: null,
@@ -107,15 +111,17 @@ function defaultSettings(): Settings {
     indicatorPosition: null,
     hotkeys: { startStop: 'Ctrl+Alt+Shift+R', bookmark: 'Ctrl+Alt+Shift+B', pauseResume: 'Ctrl+Alt+Shift+P' },
     microphoneId: '',
+    defaultMicrophoneRole: 'communications',
     preferBuiltinMicrophone: true,
     localMode: false,
     apiBaseUrl: 'https://app.ironmemo.com',
     onboardingCompleted: true,
     processCaptureSelfTest: null,
+    recordingsDirShared: false,
   };
 }
 
-const CAPABILITIES: PlatformCapabilities = { osBuild: 26300, processCapture: 'official', systemOutputCapture: true };
+const CAPABILITIES: PlatformCapabilities = { osBuild: 26300, processCapture: 'official', systemOutputCapture: true, remoteSession: false };
 
 function app(rootPid: number, exeName: string, label: string, knownApp: AppSource['knownApp'], processCount: number, playing: boolean, notes: AppSource['notes'] = []): AppSource {
   return { rootPid, rootStartedAtMs: dayAt(0, 8, 30), exeName, label, knownApp, processCount, hasAudioSession: playing || notes.length === 0, playing, notes };
@@ -132,11 +138,11 @@ const SOURCES: AppSource[] = [
 ];
 
 const MICROPHONES: MicrophoneInfo[] = [
-  { deviceId: 'mic-realtek', name: 'Микрофон (Realtek Audio)', isDefault: false, isBuiltin: true, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 2 },
-  { deviceId: 'mic-airpods', name: 'Гарнитура AirPods Pro', isDefault: true, isBuiltin: false, isBluetooth: true, isHandsFree: true, sampleRate: 16000, channels: 1 },
-  { deviceId: 'mic-usb', name: 'USB-микрофон', isDefault: false, isBuiltin: false, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 1 },
+  { deviceId: 'mic-realtek', name: 'Микрофон (Realtek Audio)', isDefault: false, isCommunicationsDefault: true, isBuiltin: true, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 2 },
+  { deviceId: 'mic-airpods', name: 'Гарнитура AirPods Pro', isDefault: true, isCommunicationsDefault: false, isBuiltin: false, isBluetooth: true, isHandsFree: true, sampleRate: 16000, channels: 1 },
+  { deviceId: 'mic-usb', name: 'USB-микрофон', isDefault: false, isCommunicationsDefault: false, isBuiltin: false, isBluetooth: false, isHandsFree: false, sampleRate: 48000, channels: 1 },
   // Bluetooth LE Audio: Bluetooth, not hands-free (no HFP warning, D77).
-  { deviceId: 'mic-le-audio', name: 'Наушники LE Audio', isDefault: false, isBuiltin: false, isBluetooth: true, isHandsFree: false, sampleRate: 32000, channels: 1 },
+  { deviceId: 'mic-le-audio', name: 'Наушники LE Audio', isDefault: false, isCommunicationsDefault: false, isBuiltin: false, isBluetooth: true, isHandsFree: false, sampleRate: 32000, channels: 1 },
 ];
 
 function rec(id: string, title: string, createdAtMs: number, durationMs: number, sourceLabel: string, state: RecordingInfo['state'], extra: Partial<RecordingInfo> = {}): RecordingInfo {

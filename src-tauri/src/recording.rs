@@ -155,6 +155,8 @@ pub fn start(state: &AppState, request: &StartRequest) -> Result<RecordingInfo, 
         Some(title) => Some(clean_title(title)?),
     };
     let settings = state.settings.get();
+    // Revision 2, question 20: without a microphone id the engine opens the Windows default the person chose.
+    request.microphone_role = settings.default_microphone_role;
     let mut recorder = lock(&services.recorder);
     // D90: quit sets the flag before it reads the phase under this lock, so a start either sees the flag here or has
     // started before quit looks, and quit seals it.
@@ -386,7 +388,11 @@ mod tests {
     fn start_validates_the_request_and_the_phase() {
         let harness = Harness::with_engine();
         let mut mic_as_remote = start_request();
-        mic_as_remote.source = SourceSpec::Microphone { device_id: None, label: "Mic".into() };
+        mic_as_remote.source = SourceSpec::Microphone {
+            device_id: None,
+            label: "Mic".into(),
+            default_role: audio_pipeline::ipc::MicrophoneRole::Communications,
+        };
         assert_eq!(start(&harness.state, &mic_as_remote).unwrap_err().code, IpcErrorCode::InvalidArgument);
 
         let mut long_title = start_request();
