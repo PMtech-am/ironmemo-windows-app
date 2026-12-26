@@ -56,7 +56,7 @@ REMOTE_RU = (
 )
 SHARED_RU = "Записи в этой папке могут читать другие пользователи этого ПК. Лучше выбрать личную папку, например в «Документах»."
 DUCKING_RU = (
-    "Если при начале записи другие звуки становятся тише, это Windows приглушает их на время звонка. Отключить: Панель "
+    "Если во время звонка другие звуки становятся тише, это Windows приглушает их на время разговора. Отключить: Панель "
     "управления → Звук → вкладка «Связь» → «Действие не требуется»."
 )
 EXPIRED_RU = "Сессия истекла. Войдите снова, чтобы отправлять записи."
@@ -678,7 +678,7 @@ def walk_settings_notes(page: Page) -> None:
     ct.check(not page.locator("#duckingHelp p").is_visible(), "the ducking help is folded")
     page.click("#duckingHelp summary")
     page.wait_for_selector("#duckingHelp p", state="visible", timeout=2000)
-    expect(page, "#duckingHelp summary", "Другие звуки стихают во время записи?", "ducking help title")
+    expect(page, "#duckingHelp summary", "Другие звуки стихают во время звонка?", "ducking help title")
     expect(page, "#duckingHelp p", DUCKING_RU, "ducking help text")
     page.locator("#duckingHelp").scroll_into_view_if_needed()
     shot(page, "ducking-help")

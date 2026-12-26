@@ -293,4 +293,10 @@ test('the ducking help names the Windows setting that turns it off', () => {
   assert.match(en.settings.duckingText, /Control Panel → Sound → Communications tab → “Do nothing”/);
   assert.match(ru.settings.duckingText, /приглушает/);
   assert.match(en.settings.duckingText, /lowering them for calls/);
+  // Founder answer 18: the measurement (D131) showed the recorder's own capture lowers nothing (0.00 dB) and a call's
+  // communications stream does, so the help speaks of a call, never of a recording that starts.
+  assert.match(ru.settings.duckingTitle, /во время звонка/);
+  assert.match(en.settings.duckingTitle, /during a call/);
+  assert.doesNotMatch(ru.settings.duckingText, /при начале записи/);
+  assert.doesNotMatch(en.settings.duckingText, /recording starts/);
 });

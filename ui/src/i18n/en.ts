@@ -192,9 +192,9 @@ export const en: Dict = {
     folderHint: 'Full path to a folder on this computer, for example D:\\IronMemo',
     folderShared:
       'Other users of this PC can read the recordings in this folder. Better choose a private folder, for example in Documents.',
-    duckingTitle: 'Other sounds get quieter during a recording?',
+    duckingTitle: 'Other sounds get quieter during a call?',
     duckingText:
-      'If other sounds get quieter when a recording starts, Windows is lowering them for calls. To turn that off: Control Panel → Sound → Communications tab → “Do nothing”.',
+      'If other sounds get quieter during a call, Windows is lowering them for calls. To turn that off: Control Panel → Sound → Communications tab → “Do nothing”.',
     launchAtLogin: 'Start with Windows',
     autoUpload: 'Upload automatically after “Stop”',
     maxDuration: 'Duration limit',
