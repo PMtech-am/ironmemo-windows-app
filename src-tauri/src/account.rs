@@ -44,14 +44,11 @@ pub fn snapshot(state: &AppState) -> Account {
     build(signed_in, local_mode, login_methods(state), state.tokens.session_expired(), &cache)
 }
 
-/// Sign-in methods this build offers, in display order (revision 2, question 13): the OAuth fallback when its
-/// client is configured.
+/// Sign-in methods the window may offer now, in display order (founder answer 13): the browser confirmation and the
+/// e-mail code when the sign-in server offers them, the OAuth fallback only when its client is configured and the
+/// browser confirmation is not offered ([`crate::auth::login::offered_methods`]). No network access.
 pub fn login_methods(state: &AppState) -> Vec<LoginMethod> {
-    if state.oauth.is_some() {
-        vec![LoginMethod::Oauth]
-    } else {
-        Vec::new()
-    }
+    state.auth.login_methods(state.oauth.is_some())
 }
 
 /// Remember fresh entitlement numbers.
@@ -61,9 +58,10 @@ pub fn store_entitlement(state: &AppState, entitlement: Entitlement) {
     cache.checked_at_ms = Some(now_ms());
 }
 
-/// Fetch profile and entitlement (when signed in and the API is linked), then return the snapshot. Failures
-/// keep the previous numbers.
+/// Fetch the sign-in server's capabilities when they are stale (the methods on offer), and profile and entitlement
+/// when signed in and the API is linked, then return the snapshot. Failures keep what was known.
 pub fn refresh(state: &AppState) -> Account {
+    state.auth.refresh_capabilities_if_stale();
     if state.tokens.is_signed_in() {
         if let Some(api) = state.services().ok().and_then(|s| s.account.clone()) {
             match api.profile() {
