@@ -64,6 +64,8 @@ pub fn start(state: &Arc<AppState>, host: &Arc<dyn LoginHost>, method: LoginMeth
     if method == LoginMethod::EmailCode {
         return Err(invalid_argument("an e-mail code is requested with request_login_code"));
     }
+    // The person asked for a sign-in: the methods the server offers are fetched now, not at start-up.
+    known_capabilities(state);
     if !account::login_methods(state).contains(&method) {
         return Err(unsupported("this sign-in method is not available in this build"));
     }
@@ -76,6 +78,9 @@ pub fn start(state: &Arc<AppState>, host: &Arc<dyn LoginHost>, method: LoginMeth
 
 /// `login` (contract revision 1): the browser confirmation when it is offered, else the OAuth fallback.
 pub fn legacy_login(state: &Arc<AppState>, host: &Arc<dyn LoginHost>) -> Result<(), IpcError> {
+    // The methods on offer are fetched first, as in `start`, so the OAuth fallback is picked at once when the server
+    // switched the browser confirmation off.
+    known_capabilities(state);
     let offered = account::login_methods(state);
     let method = [LoginMethod::Browser, LoginMethod::Oauth]
         .into_iter()
@@ -531,9 +536,11 @@ fn code_rules(capabilities: Option<Capabilities>) -> CodeRules {
     }
 }
 
-/// The server's capabilities, fetched now when none are known yet (a change of the methods on offer is announced).
+/// The server's capabilities, fetched now when none are known yet or they are older than `CAPABILITIES_MAX_AGE` (a
+/// change of the methods on offer is announced). Only a sign-in the person started gets here: the app opens no
+/// connection before that while nobody is signed in (local mode, docs/07 section 7).
 fn known_capabilities(state: &AppState) -> Option<Capabilities> {
-    if state.auth.capabilities().is_none() && state.auth.refresh_capabilities() {
+    if state.auth.refresh_capabilities_if_stale() {
         announce_account(state);
     }
     state.auth.capabilities()
@@ -929,7 +936,10 @@ mod tests {
         assert_eq!(phases(&harness), vec![(LoginPhase::WaitingForBrowser, None), (LoginPhase::Succeeded, None)]);
         assert_eq!(harness.state.tokens.load_credential().unwrap(), Some((TokenKind::Stapel, pair.refresh.clone())));
         assert_eq!(harness.state.tokens.access_token().unwrap(), Some(pair.access.clone()), "the access credential is used at once");
-        let account = accounts(&harness).into_iter().next().expect("the account follows");
+        // The first account event is the methods on offer, fetched when the sign-in started; the signed-in one follows.
+        let first = accounts(&harness).into_iter().next().expect("the methods were announced");
+        assert!(!first.signed_in && first.login_methods == vec![LoginMethod::Browser, LoginMethod::EmailCode], "{first:?}");
+        let account = accounts(&harness).into_iter().find(|a| a.signed_in).expect("the account follows");
         assert!(account.signed_in && !account.local_mode, "{account:?}");
         assert_eq!(account.email.as_deref(), Some(EMAIL));
         assert!(wait_until(WAIT, || fake.shown() == 1), "the main window comes up");
@@ -1378,6 +1388,32 @@ mod tests {
         assert_eq!(legacy_login(&harness.state, &host).unwrap_err().code, IpcErrorCode::Unsupported);
     }
 
+    #[test]
+    fn nothing_is_fetched_before_the_person_starts_a_sign_in() {
+        // Local mode (docs/07 section 7): signed out, the app opens no connection on its own. The start-up refresh
+        // (`shell.rs`, thread `account-refresh`) asks nothing; the window offers what the build has.
+        let api = Arc::new(FakeApi::new());
+        let harness = harness_with(&api);
+        let snapshot = account::refresh(&harness.state);
+        assert!(api.calls().is_empty(), "the start-up refresh reached the sign-in server: {:?}", api.calls());
+        assert_eq!(snapshot.login_methods, vec![LoginMethod::Browser, LoginMethod::EmailCode]);
+
+        // The person picks the browser confirmation: the methods on offer are asked for first, once.
+        api.set_capabilities(Ok(Capabilities { qr: false, email: true, ..Capabilities::default() }));
+        let (_fake, host) = host();
+        assert_eq!(start(&harness.state, &host, LoginMethod::Browser).unwrap_err().code, IpcErrorCode::Unsupported);
+        assert_eq!(api.calls(), vec!["capabilities".to_string()], "only the methods were asked for");
+        assert_eq!(
+            accounts(&harness).last().map(|a| a.login_methods.clone()),
+            Some(vec![LoginMethod::EmailCode]),
+            "the window hears the change"
+        );
+
+        // Fresh capabilities are not fetched again by the next attempt.
+        assert_eq!(start(&harness.state, &host, LoginMethod::Browser).unwrap_err().code, IpcErrorCode::Unsupported);
+        assert_eq!(api.calls_of("capabilities").len(), 1);
+    }
+
     /// Exchanges any code for a fixed OAuth grant.
     struct FakeTokenEndpoint;
 
@@ -1521,7 +1557,12 @@ mod tests {
             // The browser confirmation from start to finish, then a sign-out that ends it at the server too.
             start(&harness.state, &host, LoginMethod::Browser).unwrap();
             reach(&harness, LoginPhase::Succeeded);
-            assert!(wait_until(WAIT, || posted("/capabilities/") == 1), "the account refresh after the sign-in");
+            assert_eq!(posted("/capabilities/"), 1, "the methods are asked for once, when the sign-in starts");
+            // The account refresh after the sign-in (thread `account-refresh`) reports before the sign-out.
+            assert!(
+                wait_until(WAIT, || accounts(&harness).iter().filter(|a| a.signed_in).count() >= 2),
+                "the account refresh after the sign-in"
+            );
             crate::commands::sign_out(&harness.state).unwrap();
             assert!(wait_until(WAIT, || posted("/logout/") == 1));
             // Another confirmation, withdrawn.

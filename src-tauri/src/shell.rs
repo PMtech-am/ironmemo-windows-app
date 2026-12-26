@@ -172,7 +172,8 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     sync_autostart_at_start(&state.settings, &PluginAutostart { app });
 
-    // The sign-in server's capabilities (the methods on offer) and, when signed in, the account numbers.
+    // When signed in, the account numbers. Signed out, nothing goes to the network (local mode, docs/07 section 7): the
+    // sign-in server is asked for its methods only when the person starts a sign-in.
     let background = state.clone();
     let spawned = std::thread::Builder::new().name("account-refresh".to_string()).spawn(move || {
         let snapshot = account::refresh(&background);

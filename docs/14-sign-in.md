@@ -17,9 +17,12 @@ against local fakes or a scripted loopback server; no test talks to a real serve
 
 - `Account.loginMethods` lists them in this order and `loginAvailable` is true when the list is not empty. The browser
   confirmation and the e-mail code are shown side by side; OAuth is never shown next to a working browser confirmation.
-- The capabilities are fetched at start (the `account-refresh` thread), again by an account refresh once they are older
-  than 10 minutes, and before the first e-mail code when none are known. A failed fetch keeps what was known; while
-  nothing is known both server methods are offered, and an attempt reports `unavailable` if the server refuses it.
+- The capabilities are fetched only when the person starts a sign-in (`start_login`, `login` or
+  `request_login_code`), when none are known yet or they are older than 10 minutes; a change of the methods on offer
+  is sent as an `account` event. Before that a signed-out app opens no connection of its own (local mode, docs/07
+  section 7; decision D136: the network measurement caught a fetch at start). A failed fetch keeps what was known;
+  while nothing is known both server methods are offered, and an attempt reports `unavailable` if the server refuses
+  it.
 - `login` (revision 1) starts the browser confirmation when it is offered, else OAuth.
 - Code widths and timings come from the capabilities too: `otp.email_code_length` and `otp.totp_code_length`
   (believed from 4 to 8, else 6), `otp.ttl_seconds` (60 to 3600, else 600 s), `otp.resend_cooldown_seconds` (up to

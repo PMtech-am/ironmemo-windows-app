@@ -58,10 +58,11 @@ pub fn store_entitlement(state: &AppState, entitlement: Entitlement) {
     cache.checked_at_ms = Some(now_ms());
 }
 
-/// Fetch the sign-in server's capabilities when they are stale (the methods on offer), and profile and entitlement
-/// when signed in and the API is linked, then return the snapshot. Failures keep what was known.
+/// Fetch profile and entitlement when signed in and the API is linked, then return the snapshot. Failures keep what
+/// was known. The sign-in server's capabilities are not fetched here: while nobody is signed in the app opens no
+/// connection until the person starts a sign-in (local mode, docs/07 section 7); a sign-in fetches them first
+/// (`auth::signin::known_capabilities`).
 pub fn refresh(state: &AppState) -> Account {
-    state.auth.refresh_capabilities_if_stale();
     if state.tokens.is_signed_in() {
         if let Some(api) = state.services().ok().and_then(|s| s.account.clone()) {
             match api.profile() {
