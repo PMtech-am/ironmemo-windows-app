@@ -13,8 +13,10 @@
 //! `IRONMEMO_CUT`).
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Cursor, Read, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use crate::impls::oggopus::{packet_samples, OggOpusWriter, OpusHead, OpusTags};
 use crate::impls::opus::LibopusDecoder;
@@ -280,8 +282,8 @@ fn write_copy(rec: &RecordingPackets, keep: &[bool], map: &CompactionMap, path: 
         fs::create_dir_all(parent)?;
     }
     let part = part_path(path);
-    let file = File::create(&part)?;
-    let result = (|| -> Result<()> {
+    let file = create_part(&part)?;
+    let result = (|| -> Result<(u64, String)> {
         let head = OpusHead::new(OUTPUT_CHANNELS as u8, rec.pre_skip);
         let mut writer = OggOpusWriter::new(BufWriter::new(file), copy_serial(&rec.info.id), &head, &tags_out)?;
         let mut decoded = 0u64;
@@ -293,16 +295,56 @@ fn write_copy(rec: &RecordingPackets, keep: &[bool], map: &CompactionMap, path: 
         }
         let granule = decoded.min(u64::from(rec.pre_skip) + duration);
         let out = writer.finish(granule)?;
-        let file = out.into_inner().map_err(|e| PipelineError::Io(e.into_error()))?;
+        let mut file = out.into_inner().map_err(|e| PipelineError::Io(e.into_error()))?;
         file.sync_all()?;
-        Ok(())
+        // Founder, question 33 В: hashed through the handle that wrote the copy and shares only reading, so the hash
+        // is of the bytes written here; a change after this handle closes shows in the uploader's held re-hash.
+        sha256_from_start(&mut file)
     })();
-    if let Err(e) = result {
-        let _ = fs::remove_file(&part);
-        return Err(e);
-    }
+    // The handle is closed here: it shares no deleting, so the rename needs it closed.
+    let (bytes, sha256_hex) = match result {
+        Ok(written) => written,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+    };
     fs::rename(&part, path)?;
-    Ok(WrittenCopy { bytes: fs::metadata(path)?.len(), sha256_hex: sha256_file(path)?, duration_samples: duration })
+    Ok(WrittenCopy { bytes, sha256_hex, duration_samples: duration })
+}
+
+/// Creates `<copy>.part` for writing and, for its hash, reading. On Windows the handle shares only reading
+/// (`FILE_SHARE_READ`, founder answer 33 В): while the copy is written and hashed no other program can open it for
+/// writing, rename it or delete it.
+#[cfg(windows)]
+fn create_part(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_SHARE_READ` (winnt.h): other handles may read; opening for writing and deleting are refused.
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// Creates `<copy>.part` for writing and, for its hash, reading (std has no mandatory lock outside Windows).
+#[cfg(not(windows))]
+fn create_part(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)
+}
+
+/// Size and SHA-256 of everything in `file`, read from its start through this handle.
+fn sha256_from_start(file: &mut File) -> Result<(u64, String)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        bytes += n as u64;
+    }
+    Ok((bytes, hex::encode(hasher.finalize())))
 }
 
 fn part_path(path: &Path) -> PathBuf {
@@ -576,5 +618,29 @@ mod tests {
         assert_eq!(map.map_ms(6_000), 3_000);
         // inside the second cut: mapped to where the cut starts on the compacted timeline
         assert_eq!(map.map_ms(5_500), 3_000);
+    }
+
+    #[test]
+    fn the_part_file_is_written_and_hashed_by_its_own_handle_alone() {
+        // Founder, question 33 В: no other program writes the copy while it is written and hashed.
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        fs::create_dir_all(&target).expect("target tmp");
+        let dir = tempfile::Builder::new().prefix("export-part").tempdir_in(&target).expect("temp dir");
+        let part = dir.path().join("rec-upload.opus.part");
+        let mut file = create_part(&part).expect("create");
+        file.write_all(b"OggS written bytes").expect("write");
+        // Others may still read it.
+        assert_eq!(fs::read(&part).expect("read while open"), b"OggS written bytes");
+        #[cfg(windows)]
+        {
+            // ERROR_SHARING_VIOLATION: no other writer and no rename while this handle is open.
+            let writer = fs::OpenOptions::new().write(true).open(&part).expect_err("no other writer");
+            assert_eq!(writer.raw_os_error(), Some(32), "{writer}");
+            let moved = fs::rename(&part, dir.path().join("moved.opus")).expect_err("no rename while open");
+            assert_eq!(moved.raw_os_error(), Some(32), "{moved}");
+        }
+        assert_eq!(sha256_from_start(&mut file).expect("hash"), (18, sha256_hex(b"OggS written bytes")));
+        drop(file);
+        fs::rename(&part, dir.path().join("rec-upload.opus")).expect("renamed once closed");
     }
 }
