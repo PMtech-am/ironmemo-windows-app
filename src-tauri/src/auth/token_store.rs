@@ -108,8 +108,7 @@ impl CredentialBackend for KeyringBackend {
     }
 }
 
-/// Process-memory store: tests, and non-Windows builds (nothing persists there).
-#[cfg(any(test, not(windows)))]
+/// Process-memory store: tests, non-Windows builds, and explicit Windows test mode (nothing persists there).
 #[derive(Default)]
 pub struct MemoryBackend {
     entries: Mutex<std::collections::BTreeMap<String, String>>,
@@ -128,7 +127,6 @@ impl MemoryBackend {
     }
 }
 
-#[cfg(any(test, not(windows)))]
 impl CredentialBackend for MemoryBackend {
     fn get(&self, account: &str) -> Result<Option<String>, CredentialError> {
         Ok(lock(&self.entries).get(account).cloned())
@@ -145,8 +143,13 @@ impl CredentialBackend for MemoryBackend {
     }
 }
 
-/// The platform credential backend.
+/// The platform credential backend. In explicit test mode (`IRONMEMO_TEST_MODE=1` + marker in
+/// `IRONMEMO_DATA_DIR`), keep credentials in memory so a test run against a loopback mock server can
+/// never read or overwrite the real production Windows Credential Manager entry (W-R4).
 pub fn platform_backend() -> Box<dyn CredentialBackend> {
+    if crate::paths::test_mode_of_this_run().is_ok() {
+        return Box::new(MemoryBackend::default());
+    }
     #[cfg(windows)]
     {
         Box::new(KeyringBackend)
