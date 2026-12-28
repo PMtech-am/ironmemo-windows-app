@@ -39,6 +39,12 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // Hardening (W-R3): restrict Windows static-import DLL resolution to %SystemRoot%\System32
+    // (LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800, Windows 10 RS1+). Applies to this binary before main()
+    // runs, neutralizing DLL planting in the per-user NSIS install directory.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+    }
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("tauri-build failed");
 }
