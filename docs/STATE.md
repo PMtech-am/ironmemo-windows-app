@@ -260,7 +260,7 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
 ## Open bugs
 none known on main (2026-12-26: workspace 455 passed / 0 failed on 0ec9b2a, clippy clean, hardware suites green
 with sound; the two-output hardware test cannot run on this PC; open questions 39-41 and the unanswered ones are
-product, backend or legal decisions, not known bugs). Not changed (open questions 11-12, unanswered): the resampler has no anti-aliasing filter for 96/192 kHz outputs; if microphone and output vanish together
+product, backend or legal decisions, not known bugs). Verified in `crates/audio-pipeline/src/impls/resample.rs` and `tests/resample.rs` (D63): rates `< 32 kHz` and `> 48 kHz` (8, 16, 96, 192 kHz) already use the 256-tap Blackman-Harris windowed-sinc anti-aliasing filter (>60 dB stopband rejection). Not changed (open question 12, unanswered): if microphone and output vanish together
 and neither returns, the timeline waits (gaps over 120 s are cut). Residual risk after D23 (open question 7): a reader of
 the exe that holds it longer than 10 s, or appears in the milliseconds between the hook's last check and the stock
 check, still aborts a silent uninstall (Un.exe exit 2, nothing removed) or an update over the copy.
