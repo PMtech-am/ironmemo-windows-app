@@ -112,8 +112,8 @@ const OFFLINE_MESSAGE: &str = "The upload server cannot be reached; uploads wait
 const UPLOAD_FAILED_MESSAGE: &str = "An upload failed and needs your attention.";
 
 /// How long [`UploaderHandle::begin_account_change`] waits for the first park to be stored before the credential
-/// store may change (an attempt in flight keeps the worker busy longer; its generation check covers it).
-const PARK_ACK_WAIT: Duration = Duration::from_secs(1);
+/// store may change (W-R5: an active server attempt is also aborted synchronously so the worker parks promptly).
+const PARK_ACK_WAIT: Duration = Duration::from_secs(5);
 /// Re-check interval while a sign-in or sign-out is being written.
 const SWITCH_POLL: Duration = Duration::from_millis(100);
 
@@ -352,7 +352,7 @@ impl UploaderHandle {
             if !control.cancels.iter().any(|id| id == recording_id) {
                 control.cancels.push(recording_id.to_string());
             }
-            if let Some((current, abort)) = &control.attempt {
+            if let Some((current, _, abort)) = &control.attempt {
                 if current == recording_id {
                     abort.store(true, Ordering::SeqCst);
                 }
@@ -383,6 +383,13 @@ impl UploaderHandle {
             control.changes = control.changes.saturating_add(1);
             control.park_epoch += 1;
             control.park = Some(message.to_string());
+            // W-R5: abort any in-flight server attempt synchronously so it stops reading/finalizing immediately
+            // rather than racing past the park wait before the token generation advances. Local exports keep running.
+            if let Some((_, local, abort)) = &control.attempt {
+                if !*local {
+                    abort.store(true, Ordering::SeqCst);
+                }
+            }
             control.park_epoch
         };
         self.shared.wake.notify_all();
@@ -429,7 +436,7 @@ impl UploaderHandle {
             let mut control = lock(&self.shared.control);
             control.stop = true;
             // D90: the attempt in flight stops at its next check instead of running to its end.
-            if let Some((_, abort)) = &control.attempt {
+            if let Some((_, _, abort)) = &control.attempt {
                 abort.store(true, Ordering::SeqCst);
             }
         }
@@ -507,23 +514,24 @@ struct Control {
     changes: u32,
     /// ... nor before the park with this number, requested after the latest of them, is stored.
     release_epoch: Option<u64>,
-    /// Recording and stop flag of the attempt in flight (D90).
-    attempt: Option<(String, Arc<AtomicBool>)>,
+    /// Recording, whether it is a local export, and stop flag of the attempt in flight (D90, W-R5).
+    attempt: Option<(String, bool, Arc<AtomicBool>)>,
 }
 
 /// Registers the attempt in flight in [`Control::attempt`] and removes it again when the attempt ends (D90).
 struct Registration(Arc<Shared>);
 
 impl Registration {
-    /// The stop flag is set at once when a stop or a cancel of `recording_id` came in before the registration.
-    fn new(shared: &Arc<Shared>, recording_id: &str) -> (Self, Arc<AtomicBool>) {
-        let abort = Arc::new(AtomicBool::new(false));
+    /// Atomically checks stop, cancel and (for server attempts) the account-change/park barrier under the same lock
+    /// before registering the attempt (W-R5). Returns `None` when the attempt must not start.
+    fn try_new(shared: &Arc<Shared>, recording_id: &str, local: bool) -> Option<(Self, Arc<AtomicBool>)> {
         let mut control = lock(&shared.control);
-        if control.stop || control.cancels.iter().any(|id| id == recording_id) {
-            abort.store(true, Ordering::SeqCst);
+        if control.stop || control.cancels.iter().any(|id| id == recording_id) || (!local && (control.park.is_some() || control.closed())) {
+            return None;
         }
-        control.attempt = Some((recording_id.to_string(), Arc::clone(&abort)));
-        (Self(Arc::clone(shared)), abort)
+        let abort = Arc::new(AtomicBool::new(false));
+        control.attempt = Some((recording_id.to_string(), local, Arc::clone(&abort)));
+        Some((Self(Arc::clone(shared)), abort))
     }
 }
 
@@ -818,13 +826,12 @@ impl Worker {
         let local = is_local(&job.backend);
         let account = if local { None } else { self.account.as_ref().map(|generation| (generation(), Arc::clone(generation))) };
         let started = account.as_ref().map(|(generation, _)| *generation);
-        if self.stop_requested() || self.cancel_requested(id) || (!local && self.park_requested()) {
+        // D90 / W-R5: atomically check stop/cancel/account-change barrier and register the attempt under one lock.
+        let Some((registration, abort)) = Registration::try_new(&self.shared, id, local) else {
             drop(hold);
             remove_staging(&request.file);
             return (Step::Interrupted { resume: None }, Reach::Unknown);
-        }
-        // D90: shutdown and a cancel of this recording reach the backend through this flag from here on.
-        let (registration, abort) = Registration::new(&self.shared, id);
+        };
         self.progress(id, 0, request.file_size, RecordingState::Uploading, None);
 
         let last_emit: Cell<Option<Instant>> = Cell::new(None);
@@ -875,10 +882,11 @@ impl Worker {
             }
         };
         let step = match step {
-            // The backend stopped sending because the sign-in changed (or a retry came back after it changed): the
-            // job waits for the user instead of continuing under the new sign-in. The text of a sign-out or sign-in
-            // comes first; else the backend's note that the stored sign-in expired (question 30); else the change.
-            Step::Retry { .. } if self.account_moved(started) => {
+            // The backend stopped sending because the sign-in changed (or a retry came back after it changed or
+            // while an account change aborted this server attempt): the job waits for the user instead of continuing
+            // under the new sign-in. The text of a sign-out or sign-in comes first; else the backend's note that the
+            // stored sign-in expired (question 30); else the change.
+            Step::Retry { .. } if !local && (self.account_moved(started) || (aborted && self.park_requested())) => {
                 let fallback = if expired { SESSION_EXPIRED_MESSAGE } else { ACCOUNT_CHANGED_MESSAGE };
                 let message = lock(&self.shared.control).park.clone().unwrap_or_else(|| fallback.to_string());
                 tracing::info!(recording = %id, expired, "the sign-in changed during the upload; the job is parked");
@@ -1262,5 +1270,27 @@ mod tests {
         drop(hold);
         fs::OpenOptions::new().write(true).open(&path).expect("writable once released");
         fs::remove_file(&path).expect("removable once released");
+    }
+
+    #[test]
+    fn account_change_aborts_active_server_attempt_and_blocks_new_ones() {
+        let shared = Arc::new(Shared {
+            control: Mutex::new(Control::default()),
+            wake: Condvar::new(),
+            parked: Condvar::new(),
+            compaction: AtomicBool::new(true),
+        });
+        let handle = UploaderHandle { shared: Arc::clone(&shared), join: None };
+        let (reg, abort) = Registration::try_new(&shared, "rec-1", false).expect("server attempt registers");
+        assert!(!abort.load(Ordering::SeqCst));
+        let change = handle.begin_account_change("Account switched.");
+        assert!(abort.load(Ordering::SeqCst), "active server attempt must be aborted synchronously on account change");
+        drop(reg);
+        // While the account change barrier is closed, new server attempts cannot register, while local exports can.
+        assert!(Registration::try_new(&shared, "rec-2", false).is_none(), "server attempt blocked during account change");
+        let (local_reg, local_abort) = Registration::try_new(&shared, "rec-local", true).expect("local export stays allowed");
+        assert!(!local_abort.load(Ordering::SeqCst));
+        drop(local_reg);
+        change.finish();
     }
 }

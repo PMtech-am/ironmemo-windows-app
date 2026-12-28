@@ -693,7 +693,7 @@ impl IronMemoBackend {
         if let Mode::Parts(noted) = mode_of(resume) {
             return self.run_parts(request, resume, noted, progress);
         }
-        let stored = resume.upload_id.is_some()
+        let stored = resume.upload_id.as_deref().is_some_and(|id| !id.is_empty())
             && matches!(resume.completed_parts.as_slice(), [part] if part.part_number == 1 && part.sha256_hex == request.sha256_hex);
         // The fingerprint goes with the create and the session; a retry that only repeats finalize needs neither.
         let mut fingerprint = if resume.remote_recording_id.is_none() || !stored {
@@ -734,18 +734,30 @@ impl IronMemoBackend {
         if let Finalized::Done = self.finalize(&remote_id, &upload_id, request, &fingerprint)? {
             return Ok(receipt(remote_id, request));
         }
-        // The session ran out, typically while a long PUT was still running. Storage keeps the object under the
-        // recording's fixed key, so a fresh session is finalized without sending the file again.
+        // W-R2: the session ran out before finalize. Do not assume an undocumented fixed storage key survived
+        // session expiry with intact bytes: verify remote state, switch large files to resumable multipart, or
+        // create a fresh session and re-PUT the file before finalizing.
         match self.remote_state(&remote_id)? {
             Remote::Open => {}
             Remote::Stored => return Ok(receipt(remote_id, request)),
             Remote::Gone => return Err(recording_gone()),
         }
+        if request.file_size > self.part_size {
+            return Err(Stop::Retry {
+                after_ms: 0,
+                reason: format!("The upload session ran out before finalize; continuing in parts. {TO_PARTS_NOTE}"),
+                forget: Forget::ToParts,
+            });
+        }
         if fingerprint.is_empty() {
             fingerprint = fingerprint_v1(&request.file, request.file_size, FINGERPRINT_PART_SIZE)?;
         }
+        resume.upload_id = None;
+        resume.completed_parts.clear();
         let session = self.create_session(&remote_id, request, &fingerprint, false)?;
         resume.upload_id = Some(session.upload_id.clone());
+        let etag = self.put_file(&session, request, progress)?;
+        resume.completed_parts = vec![CompletedPart { part_number: 1, etag, sha256_hex: request.sha256_hex.clone() }];
         match self.finalize(&remote_id, &session.upload_id, request, &fingerprint)? {
             Finalized::Done => Ok(receipt(remote_id, request)),
             Finalized::SessionGone => Err(Stop::Retry {
@@ -1841,7 +1853,9 @@ fn duplicate_of(reply: &Reply) -> Option<String> {
 /// put the status back. That regression is logged with the server recording id.
 fn remote_from(v: &Value) -> Remote {
     let status = find_text(v, &["status"]).unwrap_or_default().to_ascii_lowercase();
-    if find_text(v, &["failure_reason"]).is_some() || matches!(status.as_str(), "error" | "failed" | "deleted") {
+    if find_text(v, &["failure_reason"]).is_some()
+        || matches!(status.as_str(), "error" | "failed" | "deleted" | "aborted" | "expired" | "cancelled")
+    {
         Remote::Gone
     } else if status == "uploading" && find_u64(v, &["file_size_bytes"]).is_some_and(|size| size > 0) {
         let remote = find_text(v, &["id", "recording_id"]).unwrap_or_default();
@@ -1850,10 +1864,27 @@ fn remote_from(v: &Value) -> Remote {
             "the server shows a recording that holds its file as uploading (session race, question 22 e); it counts as uploaded"
         );
         Remote::Stored
-    } else if matches!(status.as_str(), "" | "created" | "uploading") {
+    } else if matches!(status.as_str(), "" | "created" | "uploading" | "pending" | "initiated") {
         Remote::Open
-    } else {
+    } else if matches!(
+        status.as_str(),
+        "queued"
+            | "processing"
+            | "transcribing"
+            | "analyzing"
+            | "summarizing"
+            | "completed"
+            | "ready"
+            | "needs_payment"
+            | "uploaded"
+            | "stored"
+            | "done"
+    ) || find_u64(v, &["file_size_bytes"]).is_some_and(|size| size > 0)
+    {
         Remote::Stored
+    } else {
+        tracing::warn!(status = %status, "unrecognized server recording status without stored size; treating as open");
+        Remote::Open
     }
 }
 
@@ -1883,7 +1914,8 @@ fn check_finished(v: Option<&Value>, remote_id: &str, request: &UploadRequest, f
         v.and_then(|v| find_text(v, &["sha256", "sha256_hex"])).is_some_and(|hash| !hash.eq_ignore_ascii_case(&request.sha256_hex));
     let other_fingerprint =
         !fingerprint.is_empty() && v.and_then(|v| find_text(v, &["fingerprint"])).is_some_and(|f| !f.eq_ignore_ascii_case(fingerprint));
-    if other_sha || other_fingerprint {
+    let other_size = v.and_then(|v| find_u64(v, &["file_size_bytes"])).is_some_and(|size| size != request.file_size);
+    if other_sha || other_fingerprint || other_size {
         return Err(Stop::Reject { code: "client.finalize_mismatch".into(), message: OTHER_FILE_MESSAGE.into() });
     }
     if v.and_then(|v| find_text(v, &["status"])).is_some_and(|s| s.eq_ignore_ascii_case("uploading")) {
@@ -2536,6 +2568,25 @@ mod tests {
         assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":null}"#), Remote::Open);
         assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":0}"#), Remote::Open);
         assert_eq!(state(r#"{"id":"r","status":"uploading","file_size_bytes":12345,"failure_reason":"upload_abandoned"}"#), Remote::Gone);
+        // W-R2: unrecognized status without stored size is never silently treated as Stored.
+        assert_eq!(state(r#"{"id":"r","status":"mystery_state"}"#), Remote::Open);
+        assert_eq!(state(r#"{"id":"r","status":"mystery_state","file_size_bytes":12345}"#), Remote::Stored);
+        for status in ["aborted", "expired", "cancelled"] {
+            assert_eq!(state(&format!(r#"{{"id":"r","status":"{status}"}}"#)), Remote::Gone, "{status}");
+        }
+    }
+
+    #[test]
+    fn live_guest_entitlement_payload_parses_as_blocked_with_derived_rate() {
+        let v: Value = serde_json::from_str(
+            r#"{"full_length_allowed":false,"free_cap_seconds":0,"can_skip_payment":false,"reason":"email_required","free_used_seconds":0,"remaining_seconds":0,"credits_required":60,"credits_balance":null,"credits_shortfall":null,"covered_by":"none"}"#,
+        )
+        .expect("json");
+        let e = entitlement_from(&v);
+        assert_eq!(e.credits_balance, None);
+        assert_eq!(e.free_cap_seconds, Some(0));
+        assert_eq!(e.credits_per_minute, Some(1.0));
+        assert_eq!(e.can_record, Some(false));
     }
 
     #[test]
