@@ -278,11 +278,17 @@ fn is_loopback_host(host: &url::Host<&str>) -> bool {
     }
 }
 
-/// The API address (decision D97): `https` to [`API_DOMAIN`] or a subdomain of it, or plain `http` to this computer
-/// (`localhost`, `127.0.0.1`, `[::1]`: local test servers set in settings.json); no credentials, query or fragment.
-/// Checked for settings.json at load (a failing value falls back to the default) and for every value before it is
-/// saved; the window cannot change the address at all ([`screen_ipc_patch`]).
-pub fn validate_api_base_url(value: &str) -> Result<url::Url, String> {
+/// Whether this process may talk plain `http://` to a loopback API address (W-R4):
+/// always in debug or test builds, and in release builds only under the explicit test mode
+/// (`IRONMEMO_TEST_MODE=1` + `.ironmemo-test-data` in `IRONMEMO_DATA_DIR`).
+pub fn allow_loopback_api_for_run() -> bool {
+    cfg!(any(debug_assertions, test)) || crate::paths::test_mode_of_this_run().is_ok()
+}
+
+/// The API address (decision D97, hardened by W-R4): `https` to [`API_DOMAIN`] or a subdomain of it;
+/// plain `http` to this computer (`localhost`, `127.0.0.1`, `[::1]`) only when `allow_loopback` is
+/// `true` (debug/test builds or explicit release test mode). No credentials, query or fragment.
+pub fn validate_api_base_url_with(value: &str, allow_loopback: bool) -> Result<url::Url, String> {
     if value.len() > MAX_TEXT_LEN {
         return Err("API address is too long".to_string());
     }
@@ -295,13 +301,24 @@ pub fn validate_api_base_url(value: &str) -> Result<url::Url, String> {
     }
     let allowed = match (parsed.scheme(), parsed.host()) {
         ("https", Some(url::Host::Domain(name))) => is_api_host(name),
-        ("http", Some(host)) => is_loopback_host(&host),
+        ("http", Some(host)) => allow_loopback && is_loopback_host(&host),
         _ => false,
     };
     if !allowed {
-        return Err(format!("API address must be https on {API_DOMAIN} (plain http only to this computer)"));
+        return Err(if allow_loopback {
+            format!("API address must be https on {API_DOMAIN} (plain http only to this computer)")
+        } else {
+            format!("API address must be https on {API_DOMAIN}")
+        });
     }
     Ok(parsed)
+}
+
+/// The API address for this run (see [`validate_api_base_url_with`] and [`allow_loopback_api_for_run`]).
+/// Checked for settings.json at load (a failing value falls back to the default) and for every value before it is
+/// saved; the window cannot change the address at all ([`screen_ipc_patch`]).
+pub fn validate_api_base_url(value: &str) -> Result<url::Url, String> {
+    validate_api_base_url_with(value, allow_loopback_api_for_run())
 }
 
 /// Kind of an accepted absolute folder path.
@@ -786,6 +803,12 @@ mod tests {
         ] {
             assert!(validate_api_base_url(bad).is_err(), "{bad} must be refused");
         }
+        // W-R4: release builds outside explicit test mode refuse plain http even to loopback.
+        for loopback in ["http://127.0.0.1:8080", "http://localhost:3000", "http://[::1]:9000"] {
+            assert!(validate_api_base_url_with(loopback, false).is_err(), "{loopback} must be refused in release");
+            assert!(validate_api_base_url_with(loopback, true).is_ok(), "{loopback} must be accepted in test/debug mode");
+        }
+        assert!(validate_api_base_url_with("https://app.ironmemo.com", false).is_ok());
     }
 
     #[test]
