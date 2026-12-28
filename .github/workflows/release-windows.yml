@@ -198,7 +198,7 @@ jobs:
           retention-days: 30
 
       - name: tauri bundle, NSIS + MSI, unsigned (--no-sign)
-        run: npm run tauri bundle -- --bundles nsis,msi --no-sign --ci
+        run: npm run tauri bundle -- --bundles nsis,msi --no-sign --ci --config packaging/nsis/tauri.microsoftstore.conf.json
 
       - name: Test MSIX, channel C (makeappx + throwaway self-signed certificate)
         run: |
@@ -465,7 +465,7 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ steps.plan.outputs.method == 'artifact-signing' && secrets.AZURE_CLIENT_SECRET || '' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ steps.plan.outputs.updater == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.plan.outputs.updater == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-        run: npm run tauri bundle -- --bundles nsis,msi --ci --config "$env:RUNNER_TEMP\tauri-signing.json"
+        run: npm run tauri bundle -- --bundles nsis,msi --ci --config packaging/nsis/tauri.microsoftstore.conf.json --config "$env:RUNNER_TEMP\tauri-signing.json"
 
       - name: Remove the imported signing certificate (right after bundling, also after a failure)
         if: ${{ always() && steps.plan.outputs.method == 'pfx' }}
