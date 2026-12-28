@@ -94,8 +94,12 @@ export const en: Dict = {
     perMinute: (cpm: number, hours: number) =>
       `≈ ${num(cpm)} ${s(cpm, 'credit', 'credits')} per minute · enough for about ${num(hours)} h.`,
     unknown: 'Your credit balance appears after the account check.',
+    // D138: the server gave no price per minute, so nothing is worked out from a guess.
+    priceUnknown: (balance: number) =>
+      `Price unknown: you have ${num(balance)} ${s(balance, 'credit', 'credits')}, but the server did not give the price per minute, so how long they last cannot be worked out.`,
     topUp: 'Top up',
     live: (n: number) => `≈ ${num(n)} ${s(n, 'credit', 'credits')}`,
+    livePriceUnknown: 'Price unknown — the cost of this recording cannot be worked out',
     liveLocal: 'Local recording',
   },
   consent: {
@@ -178,7 +182,9 @@ export const en: Dict = {
     deleted: 'Local copy deleted',
     retrying: 'Retrying the upload…',
     cancelUpload: 'Cancel upload',
-    cancelUploadAsk: 'Cancel upload and delete the incomplete recording on the server? This cannot be undone.',
+    // D141: only what holds for both paths (one PUT and parts): a single PUT has no abort route.
+    cancelUploadAsk:
+      'Cancel the upload? The recording stays on this PC; what was already sent to the server is dropped, and sending starts again from the beginning. This cannot be undone.',
     cancelUploadConfirm: 'Cancel upload',
     cancelUploadKeep: 'Keep',
     menu: (title: string) => `Actions: ${title}`,
@@ -282,6 +288,8 @@ export const en: Dict = {
       'Windows Settings → Privacy & security → Microphone: turn on “Microphone access”, “Let apps access your microphone” and “Let desktop apps access your microphone”. Also check the mute button on the headset or laptop. If an antivirus protects the microphone, allow IronMemo in its settings.',
     lowDisk: 'Low disk space. If space runs out, the recording stops and is saved.',
     lowCredits: 'Credits may not cover processing of this recording. Recording continues; uploading will need a top-up.',
+    lowCreditsUnknown:
+      'The price or the credit balance is unknown, so whether credits cover processing of this recording cannot be checked. Recording continues; if credits run short, the upload waits for a top-up.',
     exclusiveMode: 'A sound device is used by another app in exclusive mode — its sound cannot be recorded.',
     exclusiveHelp:
       'Windows sound settings → device → Advanced: clear “Allow applications to take exclusive control of this device”.',

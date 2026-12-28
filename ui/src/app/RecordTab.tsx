@@ -23,7 +23,7 @@ import { defaultMicrophone, micOptions, microphoneRole, offersMicrophonePrivacy,
 import { isActive, useModel, type Model } from './model';
 import { SessionExpiredBanner } from './SignIn';
 import { canSignIn, sessionExpired } from './signInRules';
-import { warningKind, warningText, wholePcAlternatives } from './warnings';
+import { creditsUnknown, knownCreditsPerMinute, warningKind, warningText, wholePcAlternatives } from './warnings';
 
 // ---------------------------------------------------------------------------------------------
 // Sources
@@ -224,10 +224,6 @@ function MicSelect({ value }: { value: string }) {
 // Credits
 // ---------------------------------------------------------------------------------------------
 
-function creditsPerMinute(m: Model): number {
-  return m.account?.creditsPerMinute ?? 1;
-}
-
 function CreditsLine() {
   const m = useModel();
   const { t, account } = m;
@@ -235,16 +231,30 @@ function CreditsLine() {
   // The free allowance and the wallet both pay for processing (credits lift the free cap, D45): show both when known.
   const free = account.freeCapSeconds !== null ? <p className="muted">{t.credits.free(Math.round(account.freeCapSeconds / 60))}</p> : null;
   if (account.creditsBalance === null) return free ?? <p className="muted">{t.credits.unknown}</p>;
-  const minutes = Math.floor(account.creditsBalance / Math.max(creditsPerMinute(m), 0.0001));
+  const topUp = (
+    <button type="button" className="link" onClick={() => void call('open_link', { target: { kind: 'pricing' } }).catch(m.fail)}>
+      {t.credits.topUp}
+    </button>
+  );
+  // D138: without the server's price nothing is worked out (no guessed 1 credit per minute).
+  const perMinute = knownCreditsPerMinute(account);
+  if (perMinute === null) {
+    return (
+      <>
+        {free}
+        <p className="muted" data-credits="price-unknown">
+          {t.credits.priceUnknown(account.creditsBalance)} {topUp}
+        </p>
+      </>
+    );
+  }
+  const minutes = Math.floor(account.creditsBalance / perMinute);
   if (minutes < 60) {
     return (
       <>
         {free}
         <p className="muted">
-          {t.credits.low(Math.max(0, minutes))}{' '}
-          <button type="button" className="link" onClick={() => void call('open_link', { target: { kind: 'pricing' } }).catch(m.fail)}>
-            {t.credits.topUp}
-          </button>
+          {t.credits.low(Math.max(0, minutes))} {topUp}
         </p>
       </>
     );
@@ -252,7 +262,7 @@ function CreditsLine() {
   return (
     <>
       {free}
-      <p className="muted">{t.credits.perMinute(creditsPerMinute(m), Math.floor(minutes / 60))}</p>
+      <p className="muted">{t.credits.perMinute(perMinute, Math.floor(minutes / 60))}</p>
     </>
   );
 }
@@ -261,8 +271,10 @@ function LiveCredits() {
   const m = useModel();
   const elapsed = useElapsed(m.status, m.statusAt);
   if (!m.account?.signedIn) return <p className="muted">{m.t.credits.liveLocal}</p>;
+  const perMinute = knownCreditsPerMinute(m.account);
+  if (perMinute === null) return <p className="muted">{m.t.credits.livePriceUnknown}</p>;
   const minutes = Math.floor(elapsed / 60_000) + 1;
-  return <p className="muted">{m.t.credits.live(Math.max(1, Math.ceil(minutes * creditsPerMinute(m))))}</p>;
+  return <p className="muted">{m.t.credits.live(Math.max(1, Math.ceil(minutes * perMinute)))}</p>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -447,7 +459,7 @@ function WarningBanner({ warning, actions }: { warning: Warning; actions: Banner
   const app = m.status.sourceLabel ?? m.t.sources.wholePc;
   return (
     <Banner kind={warningKind(warning.code)} actions={actions} testId={`warning-${warning.code}`}>
-      {warningText(m.t, warning, app, m.status.sourceKind)}
+      {warningText(m.t, warning, app, m.status.sourceKind, creditsUnknown(m.account))}
     </Banner>
   );
 }

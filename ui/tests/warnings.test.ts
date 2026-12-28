@@ -4,8 +4,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import type { AppSource, Phase, RecorderStatus, Warning, WarningCode } from '../src/contract/ipc.ts';
+import type { Account, AppSource, Phase, RecorderStatus, Warning, WarningCode } from '../src/contract/ipc.ts';
 import {
+  creditsUnknown,
+  knownCreditsPerMinute,
   mergeStatusWarnings,
   WARNING_ORDER,
   warningKind,
@@ -177,4 +179,61 @@ test('the whole-PC silence banner offers to record the apps that play sound', ()
   assert.deepEqual(wholePcAlternatives([zoom, chrome, discord], 3), [zoom, chrome, discord]);
   assert.equal(ru.warnings.recordApp('Zoom'), 'Записывать Zoom');
   assert.equal(en.warnings.recordApp('Zoom'), 'Record Zoom');
+});
+
+function account(extra: Partial<Account> = {}): Account {
+  return {
+    signedIn: true,
+    localMode: false,
+    loginAvailable: true,
+    loginMethods: ['browser', 'emailCode'],
+    sessionExpired: false,
+    email: 'person@example.com',
+    plan: 'pro',
+    creditsBalance: 500,
+    freeCapSeconds: null,
+    creditsPerMinute: 2,
+    checkedAtMs: 1,
+    ...extra,
+  };
+}
+
+test('an unknown price or balance is shown as unknown, never as a guessed price (D138)', () => {
+  // The price: only a positive finite number counts.
+  assert.equal(knownCreditsPerMinute(account()), 2);
+  for (const price of [null, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(knownCreditsPerMinute(account({ creditsPerMinute: price })), null, String(price));
+  }
+  assert.equal(knownCreditsPerMinute(null), null);
+  // Unknown: signed in, and the balance or the price is missing.
+  assert.equal(creditsUnknown(account()), false, 'both known');
+  assert.equal(creditsUnknown(account({ creditsPerMinute: null })), true, 'price unknown');
+  assert.equal(creditsUnknown(account({ creditsBalance: null })), true, 'balance unknown');
+  assert.equal(creditsUnknown(account({ creditsBalance: null, creditsPerMinute: null })), true);
+  // Certainly short is not unknown: an empty wallet, or no balance with the free minutes used up.
+  assert.equal(creditsUnknown(account({ creditsBalance: 0, creditsPerMinute: null })), false);
+  assert.equal(creditsUnknown(account({ creditsBalance: null, freeCapSeconds: 0 })), false);
+  // Signed out or no account: the window shows the local line, not a credits warning.
+  assert.equal(creditsUnknown(account({ signedIn: false, creditsPerMinute: null })), false);
+  assert.equal(creditsUnknown(null), false);
+  // The words: the unknown variant says the check was impossible, and only for LowCredits.
+  for (const t of [ru, en]) {
+    const known = warningText(t, warning('lowCredits'), 'Zoom', 'processTree');
+    const unknown = warningText(t, warning('lowCredits'), 'Zoom', 'processTree', true);
+    assert.equal(known, t.warnings.lowCredits);
+    assert.equal(unknown, t.warnings.lowCreditsUnknown);
+    assert.notEqual(known, unknown);
+    assert.ok(unknown.endsWith('.'), unknown);
+    assert.equal(warningText(t, warning('lowDisk'), 'Zoom', 'processTree', true), t.warnings.lowDisk);
+  }
+  assert.match(ru.warnings.lowCreditsUnknown, /Тариф или остаток кредитов неизвестен/);
+  assert.match(en.warnings.lowCreditsUnknown, /^The price or the credit balance is unknown/);
+  assert.doesNotMatch(en.warnings.lowCreditsUnknown, /[а-яё]/i);
+  // The credits line names the balance and no price; the live line says the cost is unknown.
+  assert.match(ru.credits.priceUnknown(21), /^Тариф неизвестен: на счёте 21 кредит,/);
+  assert.match(ru.credits.priceUnknown(5), /5 кредитов,/);
+  assert.match(en.credits.priceUnknown(1), /^Price unknown: you have 1 credit,/);
+  assert.doesNotMatch(ru.credits.priceUnknown(21), /в минуту ·/);
+  assert.match(ru.credits.livePriceUnknown, /^Тариф неизвестен/);
+  assert.match(en.credits.livePriceUnknown, /^Price unknown/);
 });

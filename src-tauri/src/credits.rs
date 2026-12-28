@@ -1,8 +1,8 @@
 //! Credits check before and during a recording (PROTOCOL.md section 1.2).
 //!
 //! Before the start, [`precheck`] judges the last known numbers (fetched at startup, sign-in and during
-//! recordings) without network access; when they are low the recording starts with `WarningCode::LowCredits`
-//! raised. Then, when the user is signed in and the API is linked, a background thread reads `entitlement()`
+//! recordings) without network access; when they are low, or the balance or the price is unknown (D138), the
+//! recording starts with `WarningCode::LowCredits` raised. Then, when the user is signed in and the API is linked, a background thread reads `entitlement()`
 //! right after the start and every 5 minutes, refreshes the account pill and raises (or clears) the warning.
 //! Credits never block or delay a recording: only processing costs credits, and the local file is always kept.
 //!
@@ -28,19 +28,27 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(300);
 /// English fallback of the warning.
 pub const LOW_CREDITS_MESSAGE: &str = "Credits may not cover processing of this recording";
 
+/// How long a recording the server's `can_record: true` vouches for: the entitlement answer quotes one hour
+/// (`QUOTE_SECONDS` in audio-pipeline's `impls/ironmemo.rs`).
+pub const VOUCHED_MINUTES: f64 = 60.0;
+
 /// `true` when the credits will probably not cover processing the recording.
+///
+/// Fails closed (D138, review W-R8 / issue #8): without the balance or the price the minutes left cannot be worked
+/// out and the upload may end in a 402, so the warning is raised unless the server itself says the account may record
+/// and upload (`can_record: true`) and the recording is still within the hour that answer quoted.
 pub fn credits_low(entitlement: &Entitlement, recorded_minutes: f64) -> bool {
     if entitlement.can_record == Some(false) {
         return true;
     }
-    let Some(balance) = entitlement.credits_balance.filter(|b| b.is_finite()) else {
-        return false;
-    };
-    if balance <= 0.0 {
+    let balance = entitlement.credits_balance.filter(|b| b.is_finite());
+    if balance.is_some_and(|b| b <= 0.0) {
         return true;
     }
-    let Some(per_minute) = entitlement.credits_per_minute.filter(|c| c.is_finite() && *c > 0.0) else {
-        return false;
+    let per_minute = entitlement.credits_per_minute.filter(|c| c.is_finite() && *c > 0.0);
+    let (Some(balance), Some(per_minute)) = (balance, per_minute) else {
+        let vouched = entitlement.can_record == Some(true) && recorded_minutes <= VOUCHED_MINUTES;
+        return !vouched;
     };
     let needed = recorded_minutes.max(0.0) * per_minute;
     let minutes_left = (balance - needed) / per_minute;
@@ -298,8 +306,26 @@ mod tests {
         assert!(credits_low(&ent(Some(1000.0), Some(1.0), None), 800.0), "80 % of the balance consumed");
         assert!(credits_low(&ent(Some(0.0), None, None), 0.0));
         assert!(credits_low(&ent(None, None, Some(false)), 0.0));
-        assert!(!credits_low(&ent(None, Some(1.0), Some(true)), 600.0), "unknown balance: no warning");
-        assert!(!credits_low(&ent(Some(50.0), None, None), 0.0), "unknown price: no warning");
+        assert!(credits_low(&ent(Some(0.0), Some(1.0), Some(true)), 0.0), "an empty wallet is low whatever else is said");
+    }
+
+    #[test]
+    fn unknown_numbers_fail_closed_unless_the_server_vouches_for_the_quoted_hour() {
+        // D138 (issue #8): an unknown price or balance used to read as "enough" and let a 402 surprise the upload.
+        assert!(credits_low(&ent(Some(50.0), None, None), 0.0), "unknown price");
+        assert!(credits_low(&ent(Some(5_000.0), Some(f64::NAN), None), 0.0), "an unreadable price is an unknown one");
+        assert!(credits_low(&ent(Some(5_000.0), Some(-1.0), None), 0.0), "a negative price is an unknown one");
+        assert!(credits_low(&ent(None, Some(1.0), None), 0.0), "unknown balance");
+        assert!(credits_low(&ent(Some(f64::INFINITY), Some(1.0), None), 0.0), "an unreadable balance is an unknown one");
+        assert!(credits_low(&ent(None, None, None), 0.0), "nothing known");
+        // The server's own `can_record: true` covers the hour its answer quoted, and no longer.
+        assert!(!credits_low(&ent(Some(50.0), None, Some(true)), 0.0));
+        assert!(!credits_low(&ent(None, Some(1.0), Some(true)), VOUCHED_MINUTES));
+        assert!(credits_low(&ent(None, Some(1.0), Some(true)), VOUCHED_MINUTES + 1.0));
+        assert!(credits_low(&ent(Some(50.0), None, Some(true)), 600.0));
+        // Known numbers decide as before, whatever `can_record` says (short of false).
+        assert!(!credits_low(&ent(Some(1240.0), Some(1.0), Some(true)), 0.0));
+        assert!(credits_low(&ent(Some(20.0), Some(1.0), Some(true)), 0.0));
     }
 
     #[test]
@@ -312,6 +338,8 @@ mod tests {
         assert!(precheck(state), "5 minutes of credits left");
         lock(&state.account).entitlement = Some(ent(Some(1240.0), Some(1.0), None));
         assert!(!precheck(state));
+        lock(&state.account).entitlement = Some(ent(Some(1240.0), None, None));
+        assert!(precheck(state), "a known balance without a price: the start warns (D138)");
         lock(&state.account).entitlement = None;
         assert!(!precheck(state), "nothing known yet: the check after the start decides");
     }

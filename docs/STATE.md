@@ -1,8 +1,33 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-26 10:05 local (UTC-05:00).
+Updated: 2026-12-28 18:26 local (UTC-05:00).
 
 ## Last finished stage
+Git order and review gaps, 2026-12-28 (the founder's brief of 2026-12-28 with the [SYNC] issues ironmemo-windows-app#24
+and ironmemo-macos-app#13; split by message with the session «IronMemo macOS приложение», which took all macOS work,
+so this session did only Windows; decisions D138-D142). PR #25 (founder decisions В1-В4 and В8 of issue #24) was
+verified on its head b154bbc (the macOS session's run 17:40-17:46, its logs checked here: workspace 460 passed / 0
+failed / 21 ignored, the shell without the engine 171, clippy x3 and all gates clean; the founder-answers
+click-through failed on two stale link words), fixed in 53ae764 (FOUNDER
+ANSWERS UI CHECK OK) and merged pinned to that head: e20cc51. The local main had diverged with two commits never pushed
+(af7a6da Hardening v2, 9932ed4 founder B1-B4); origin holds the same rounds (944a3e2..5296b72 and PR #25), and the two
+lines differed only in docs/15-grok-4.7-review.md and that click-through. The old line is kept as branch
+backup/pre-sync-2026-12-28 (9932ed4), main = origin/main, and its full docs/15 (10209 bytes; origin's 37b37fe holds a
+4638-byte Russian summary of the same review) is restored. Review gaps closed without frozen files: D138 an unknown
+balance or price raises the low-credits warning and the window says the price is unknown; D139 no self-updater, with a
+guard test (a Store update may still close a running MSIX app unless the package defers it: docs/13 section 8); D140
+the server abort of an explicit Cancel on a thread of its own (the negative control caught the synchronous PR #25
+hook); D141 a Cancel confirmation that is true for both upload paths. Docs: PROTOCOL.md section 1.3 (the abort route
+and when it is sent), AUDIO-POLICY.md section 6 and KILL-CRITERIA.md K5 (compaction off by default), docs/13 sections
+4 (questions 23-24 for Victor), 5.4, 5.6, 8 and 9, QUESTIONS.md (D138-D142, the founder decisions of issue #24,
+questions 39-41 answered), STATUS.md, FINAL-REPORT steps 6, 7 and 14. Full verification 18:05-18:11 on e20cc51 plus
+this round's code (D:\CLAUDE PROJECT\Temp\ironmemo-win\verify-review-gaps\summary.log): 36 steps, all exit 0 -
+workspace 465 passed / 0 failed / 21 ignored, the shell without the engine 174, clippy x3, round and required tests,
+fmt, freeze, IPC, workflow, secrets, UI-OK (build, node tests, 4 click-throughs), the network self-test, eol 0. Not
+re-run: the hardware suites and the root ledger (R5 plays sound; a new yes is needed in this session). Found on
+2026-12-28: the repository is public since its creation on 2026-12-24 (GitHub: created_at and the PublicEvent both
+2026-12-24T15:05:20Z), while these docs said private; the choice is the founder's (docs/13 section 5.4).
+
 Founder-answers round, 2026-12-26 (the founder answered 30 of the 38 open questions; the answers verbatim and their
 reading: D:\CLAUDE PROJECT\Temp\ironmemo-win\CHECKPOINT-founder-answers.md and QUESTIONS.md; the outcome of every
 answer: docs/13-founder-answers.md; decisions D126-D137). Contract revision 2 (IPC v2, eccf6a6) and revision 3
@@ -151,16 +176,21 @@ installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca78
 -> 2992ea7 (D67, D68) -> 0276dc5 (D69-D75) -> 7593cd7 (docs/11) -> ba943b1 (D76-D81) -> 882da9d (round-2 docs)
 -> ddc9936 (missed-items pass) -> 8e81310 (review round D82-D125) -> bde201c (review-round docs)
 -> founder-answers round: eccf6a6 (contract revision 2) -> 78ccda0 -> 1554696 (revision 3, Freeze SHA) -> 3f1be9d -> 91a65d3 (merge wp-n) -> 45ee61f -> f485bf9 (wp-f) -> 89c9b20 (wp-a) -> 6848813 -> 9503e9b (wp-ui) -> a2bc443 -> 94568a3 (wp-ci) -> a6384e8 -> f3bad94 (wp-s) -> 6ef1f32 (wp-e) -> 87a5b2f -> e15ec5f (wp-u) -> 08e0182 -> 0ec9b2a (D136) -> ce535e4 (F1 note) -> 79bafe6 (round docs)
--> founder-answers STATE and FINAL-REPORT (this commit).
+-> 53f841d (founder-answers STATE and FINAL-REPORT)
+-> Hardening v2 (another orchestrator, W-R1..W-R9): 944a3e2 (STATUS.md) -> 37b37fe (docs/15) -> 9737aab -> 6eec59f -> ee380cb -> 29c5466 -> 58b3784 -> 2bfc1b0 -> c160cd9 -> 072a8a0 -> 5296b72
+-> PR #25 (founder decisions В1-В4, В8): 6fa05e1 -> 3b91630 -> d442840 -> 4d05471 -> c23afbc -> b154bbc -> 53ae764 -> e20cc51 (merge)
+-> git order and review gaps D138-D142 (this commit).
 After the third root run the folder was absent: the gates leave no trace in
-the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (private, account PMtech-am), created
-2026-12-24 at the founder's request; all five branches were pushed. After each commit on main,
+the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (account PMtech-am), created
+2026-12-24 at the founder's request and public since then (found on 2026-12-28: GitHub gives 2026-12-24T15:05:20Z for
+both created_at and the PublicEvent; these docs had called it private); all five branches were pushed. After each commit on main,
 push it and compare `git rev-parse main` with `git ls-remote origin refs/heads/main`. The GitHub default branch was
 leaf/1.3.1-capture-win (the first branch pushed); set to main on 2026-12-24 after the audio round
 (gh repo edit PMtech-am/ironmemo-windows-app --default-branch main). The global
-git config routes github.com to a helper whose token has no scopes, so push with the gh helper on the command line
-only (gh 2.108.0 in C:\Users\user\Tools\gh, scopes repo + workflow; never change the global git config):
-git -c credential.https://github.com.helper= -c "credential.https://github.com.helper=!'C:/Users/user/Tools/gh/bin/gh.exe' auth git-credential" push origin main
+git config routes github.com to a helper whose token has no scopes (never change the global git config). Since
+2026-12-28 the repository's own .git/config resets that list and uses gh (an empty `helper =`, then
+`helper = !'C:/Users/user/Tools/gh/bin/gh.exe' auth git-credential`; gh 2.108.0 in C:\Users\user\Tools\gh, scopes
+repo + workflow), so a plain `git push origin main` works.
 The four wave-3 worktrees were removed on 2026-12-24 (branches leaf/1.3.1..1.3.4 kept, all merged into main);
 their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-unlazy\.
 
@@ -173,19 +203,22 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 | GATES.md (root) | ALL MET 7/7 (2026-12-26 09:41-10:03 on 79bafe6; root-run-11.log; reran 7, previously met reverified 6 (R5 was unmet after root run 10)); root run 10 (09:14-09:36 on 79bafe6) UNMET 1 (R5: the two-output hardware test in leaves 1.3.1 and 1.4.1 G2, now skipped there by name); before: ALL MET 7/7 (2026-12-25 18:54-19:23 on 8e81310, root run 9) and ALL MET 7/7 (2026-12-25 10:48-11:11 on ddc9936, root run 8, the first with sound); root run 7 (2026-12-24 17:37-18:03 on 8b2bf51) UNMET 1 (network, open question 29); R6 reads node-1.5 with --status only |
 | .unlazy/backend-followup/GATES.md (round 2026-12-24/25) | G2-G5, G7, G8 met; G1 (root 7/7 on HEAD) and G6 (memory) close with gate-check after this commit is pushed |
 | .unlazy/review-hardening/GATES.md (round 2026-12-25) | G3 (30 languages), G4 (icons), G5 (triage) pass by command; G1, G2, G6-G9 close with gate-check after this commit is pushed |
-| .unlazy/founder-answers/GATES.md (round 2026-12-26) | G1, G3-G6, G8 pass by command; G7, G9, G11 manual with evidence (full verification, paid CI runs, live attack); G2 unmet (wp-a G5: a second audio output, founder step); G10 unmet (release for Viktor waits for the founder's three answers); G12-G14 close with gate-check after this commit is pushed |
+| .unlazy/founder-answers/GATES.md (round 2026-12-26) | G1, G3-G6, G8 pass by command; G7, G9, G11 manual with evidence (full verification, paid CI runs, live attack); G2 unmet (wp-a G5: a second audio output, founder step; the test itself passed on 2026-12-28 with a Bluetooth headset as the second output, issue #9 comment, but the ledger was not re-run); G10 unmet (release for Viktor waits for the founder's three answers); G12-G14 close with gate-check after this commit is pushed |
+| git order and review gaps (2026-12-28) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\verify-review-gaps-claude.sh (36 steps, all exit 0, 18:05-18:11) and gs-negative-abort.py (NEGATIVE CONTROL OK); the root ledger was not re-run (R5 plays sound: ask first) |
 
 ## Next action
-1. Founder: three answers for the release to Viktor (answer 36; docs/13 section 5.4, FINAL-REPORT step 6): which
-   private repository (owner and name, new or existing), Viktor's GitHub login (read access), the GitHub plan of
-   the repository owner and who may push v* tags; then the environment release-windows with the signing secrets.
-   Creating a repository, inviting Viktor, creating an environment or secrets, pushing a v* tag and publishing a
-   release each need the founder's explicit yes (round gate G10).
-2. Founder: connect a second audio output and run the two-output test (docs/13 section 5.6; wp-a G5, round gate G2).
-3. Founder: the Kaspersky exclusion for cargo.exe (answer 9 B; docs/13 section 5.1). Lawyer: the Terms for other
-   markets (answer 3 B) and the consent line for a sign-up by e-mail code (question 41).
-4. Founder decisions: new questions 39-41 (QUESTIONS.md, docs/13 section 9), unanswered 6, 8, 11, 12, 25-28; the
-   questions for Viktor are ready as text in docs/13 section 4. Backlog: docs/13 section 8 (answer 31 and others).
+1. Founder: the repository is public since its creation (2026-12-24): keep it public or make it private (on GitHub
+   Free a private repository gets no environments; docs/13 section 5.4). Say who `igorsaevets` is (write access since
+   2026-12-28 11:57 UTC; answer 36 asked for read access for Viktor). Then the environment release-windows with the
+   signing secrets, a required reviewer and v* tag protection. Inviting anyone, creating an environment or secrets,
+   pushing a v* tag and publishing a release each need the founder's explicit yes (round gate G10).
+2. With the founder: the live production test (issue #11: a real account, uploads below and above 10 MiB with a
+   network cut, the result checked on the server) and five minutes of live calls by docs/manual-test-checklist.md
+   (issue #9; its two-output test passed on 2026-12-28).
+3. Founder: the Kaspersky exclusion for cargo.exe (answer 9 B; docs/13 section 5.1; builds use toolchain 1.101.0
+   meanwhile). Lawyer: the Terms for other markets (answer 3 B) and the wording of the consent sentence (В3).
+4. Viktor: docs/13 section 4, questions 1-24 (issue #7). Unanswered founder questions 6, 8, 11, 12, 25-28. Backlog:
+   docs/13 section 8 (answer 31, the MSIX deferred update of D139 and others).
 5. After any later change to code or installers: re-run the affected leaf, then the root ledger through
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a
    mismatch). Its log must start with `start HH:MM:SS on <sha>` and end with `ROOT_EXIT=<n> end HH:MM:SS`
@@ -201,7 +234,7 @@ check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio r
 docs/09-audio-review.md); D36-D41 backend review (QUESTIONS.md, docs/10-backend-review.md); D42-D48 review of the
 backend fixes (G3); D49-D50 code style and the synthetic lockstep; D51-D68 second audio round
 (docs/11-audio-quality-review.md, AUDIO-POLICY.md); D69-D81 fixes from the second opinion G4 (uploads and the account
-D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137.
+D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142.
 
 ## Key facts
 - ureq 3.6: TlsProvider::NativeTls + RootCerts::PlatformVerifier (Rustls not compiled in).
@@ -243,7 +276,7 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
   On the 2026-12-26 builds the window came back after 0.5 s (cause not investigated); the RAM negative control
   therefore waits 0 s (D137).
 - Hung `cargo check --target aarch64-apple-darwin` processes of the macOS session (cargo 27048 and 63668 with rustc
-  5444 and 34988, since 2026-12-23/24) are not this project's: never stop them.
+  5444 and 34988, since 2026-12-23/24) are not this project's: never stop them (gone by 2026-12-28 17:41).
   Python write_text on Windows writes CRLF: edit with read_bytes/write_bytes, or run
   D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\restore-lf.py before committing.
 - On this PC WASAPI loopback delivers packets even in silence (282 blocks in 3.01 s, rms 0), so the D29 silence fill
@@ -256,11 +289,14 @@ D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12
   profile /auth/api/v1/me/, recordings at /recordings/api/. GitLab is readable only through the shared
   playwright-extension Chrome, which other sessions drive (do not switch their tabs); the stapel framework is public
   on GitHub (usestapel/*). ironmemo.rs and tests/upload.rs are stored with CRLF.
+- The repository is public (since 2026-12-24): code, history, issues and CI artifacts are visible to anyone; never
+  commit personal data, tokens or logs with addresses, and keep issue and PR text free of them too.
 
 ## Open bugs
-none known on main (2026-12-26: workspace 455 passed / 0 failed on 0ec9b2a, clippy clean, hardware suites green
-with sound; the two-output hardware test cannot run on this PC; open questions 39-41 and the unanswered ones are
-product, backend or legal decisions, not known bugs). Verified in `crates/audio-pipeline/src/impls/resample.rs` and `tests/resample.rs` (D63): rates `< 32 kHz` and `> 48 kHz` (8, 16, 96, 192 kHz) already use the 256-tap Blackman-Harris windowed-sinc anti-aliasing filter (>60 dB stopband rejection). Not changed (open question 12, unanswered): if microphone and output vanish together
+none known on main (2026-12-28: workspace 465 passed / 0 failed / 21 ignored on e20cc51 plus the D138-D141 code,
+clippy clean; the hardware suites were last green with sound on 2026-12-26; the two-output test passed on 2026-12-28
+with a Bluetooth headset, issue #9; the unanswered questions and those for Victor are product, backend or legal
+decisions, not known bugs). Verified in `crates/audio-pipeline/src/impls/resample.rs` and `tests/resample.rs` (D63): rates `< 32 kHz` and `> 48 kHz` (8, 16, 96, 192 kHz) already use the 256-tap Blackman-Harris windowed-sinc anti-aliasing filter (>60 dB stopband rejection). Not changed (open question 12, unanswered): if microphone and output vanish together
 and neither returns, the timeline waits (gaps over 120 s are cut). Residual risk after D23 (open question 7): a reader of
 the exe that holds it longer than 10 s, or appears in the milliseconds between the hook's last check and the stock
 check, still aborts a silent uninstall (Un.exe exit 2, nothing removed) or an update over the copy.

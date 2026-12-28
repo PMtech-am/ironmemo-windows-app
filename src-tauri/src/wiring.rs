@@ -16,7 +16,7 @@ use audio_pipeline::impls::engine::Engine;
 use audio_pipeline::impls::export::{export_recording, LocalExportBackend};
 use audio_pipeline::impls::ironmemo::IronMemoBackend;
 use audio_pipeline::impls::outbox::SqliteOutbox;
-use audio_pipeline::impls::uploader::{AccountGeneration, Uploader, UploaderHandle};
+use audio_pipeline::impls::uploader::{AccountGeneration, ServerAbortHook, Uploader, UploaderHandle};
 use audio_pipeline::ipc::{ExportFormat, ExportResult, IpcError};
 use audio_pipeline::{
     AccountApi, AudioPlatform, EngineConfig, EventSink, Outbox, Recorder, RecordingInfo, RecordingPatch, RecordingState,
@@ -149,6 +149,24 @@ impl Exporter for OutboxExporter {
     }
 }
 
+/// The server abort of an explicit Cancel (founder decision B1), fire and forget on a thread of its own: the DELETE
+/// never holds the uploader worker, and with it the local cancel, for up to the client's 60 s timeout on a bad network
+/// (D140, review of PR #25). Both copies of a session may be aborted; 2xx, 404 and 410 all count as done.
+fn server_abort_hook(backend: Arc<IronMemoBackend>) -> ServerAbortHook {
+    Arc::new(move |remote_id: &str, upload_id: Option<&str>| {
+        let backend = Arc::clone(&backend);
+        let (remote_id, upload_id) = (remote_id.to_string(), upload_id.map(str::to_string));
+        let spawned = std::thread::Builder::new().name("im-upload-abort".into()).spawn(move || {
+            if let Err(err) = backend.abort_upload(&remote_id, upload_id.as_deref()) {
+                tracing::warn!(error = %err, "explicit cancel: server abort failed; the local upload is still cancelled");
+            }
+        });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "explicit cancel: the server abort could not start; the local upload is still cancelled");
+        }
+    })
+}
+
 /// Construct the real services.
 pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
     let platform: Arc<dyn AudioPlatform> = Arc::new(WindowsAudioPlatform::new()?);
@@ -168,12 +186,7 @@ pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
     let tokens = Arc::clone(&ctx.tokens);
     let account: AccountGeneration = Arc::new(move || tokens.generation());
     let handle = Uploader::spawn_watching(Box::new(SqliteOutbox::open(&database)?), backends, ctx.events.clone(), Some(account));
-    let abort_backend = Arc::clone(&ironmemo);
-    handle.set_server_abort(Arc::new(move |remote_id, upload_id| {
-        if let Err(err) = abort_backend.abort_upload(remote_id, upload_id) {
-            tracing::warn!(error = %err, "explicit cancel: server abort failed; the local upload is still cancelled");
-        }
-    }));
+    handle.set_server_abort(server_abort_hook(Arc::clone(&ironmemo)));
     handle.set_vad_compaction(ctx.settings.vad_compaction);
     Ok(Services {
         platform,
@@ -203,6 +216,66 @@ mod tests {
 
     use super::*;
     use crate::test_support::{wait_until, Harness, TestDir};
+
+    struct TestCredential;
+
+    impl audio_pipeline::TokenProvider for TestCredential {
+        fn access_token(&self) -> PipelineResult<Option<String>> {
+            Ok(Some("test-access".into()))
+        }
+    }
+
+    /// D140: a server that takes the connection and never answers. The hook returns at once, and the DELETE still
+    /// reaches the server from the abort thread (before, the cancel waited up to 60 s on a bad network).
+    #[test]
+    fn the_server_abort_never_holds_the_cancel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("non-blocking accept");
+        let port = listener.local_addr().expect("address").port();
+        let backend = Arc::new(IronMemoBackend::new(&format!("http://127.0.0.1:{port}"), Arc::new(TestCredential)).expect("backend"));
+        let hook = server_abort_hook(backend);
+        let remote = "0b6f7a52-3c1d-4e8f-9a0b-1c2d3e4f5a6b";
+        let session = "7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+        let upload_id = format!("mp:{session}#{}", "ab".repeat(32));
+        let started = Instant::now();
+        hook(remote, Some(&upload_id));
+        let returned_after = started.elapsed();
+        assert!(returned_after < Duration::from_millis(500), "the hook returned after {returned_after:?}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("the abort thread never connected: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking read");
+        stream.set_read_timeout(Some(Duration::from_secs(20))).expect("read timeout");
+        let mut head = [0u8; 1024];
+        let n = std::io::Read::read(&mut stream, &mut head).expect("request bytes");
+        let request = String::from_utf8_lossy(&head[..n]);
+        let line = request.lines().next().unwrap_or_default();
+        assert_eq!(line, format!("DELETE /recordings/api/recordings/{remote}/multipart/{session}/abort HTTP/1.1"));
+        // Unanswered: dropping the stream ends the thread with a logged error; the local cancel never waited for it.
+    }
+
+    #[test]
+    fn the_server_abort_hook_sends_nothing_for_a_single_put() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("non-blocking accept");
+        let port = listener.local_addr().expect("address").port();
+        let backend = Arc::new(IronMemoBackend::new(&format!("http://127.0.0.1:{port}"), Arc::new(TestCredential)).expect("backend"));
+        let hook = server_abort_hook(backend);
+        hook("0b6f7a52-3c1d-4e8f-9a0b-1c2d3e4f5a6b", Some("2f9c1d7e-0a3b-4c5d-9e8f-7a6b5c4d3e2f"));
+        hook("0b6f7a52-3c1d-4e8f-9a0b-1c2d3e4f5a6b", None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a single-PUT session has no abort route: nothing may connect"
+        );
+    }
 
     /// A `savedLocal` recording of 2 s in one sealed segment (as the audio crate's upload tests make it).
     fn make_recording(outbox: &mut SqliteOutbox, root: &Path, id: &str) {

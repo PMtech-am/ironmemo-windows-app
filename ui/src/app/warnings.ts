@@ -1,7 +1,26 @@
 // The window's warnings: which ones stay across recordings (D107), which one is shown first, and their words. Plain
 // TypeScript with type-only imports, so `node --test ui/tests/warnings.test.ts` runs it without a build.
-import type { AppSource, Phase, RecorderStatus, SourceKind, Warning, WarningCode } from '../contract/ipc';
+import type { Account, AppSource, Phase, RecorderStatus, SourceKind, Warning, WarningCode } from '../contract/ipc';
 import type { Dict } from '../i18n';
+
+/** The server's price per minute, or null when it did not give a usable one (D138: nothing is computed from a guess). */
+export function knownCreditsPerMinute(account: Pick<Account, 'creditsPerMinute'> | null): number | null {
+  const price = account?.creditsPerMinute;
+  return typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null;
+}
+
+/**
+ * The credits check could not judge the account (D138): signed in, but the balance or the price is unknown. A wallet
+ * that is empty with no free minutes left is certainly short, not unknown.
+ */
+export function creditsUnknown(account: Pick<Account, 'signedIn' | 'creditsBalance' | 'creditsPerMinute' | 'freeCapSeconds'> | null): boolean {
+  if (!account?.signedIn) return false;
+  const balance = account.creditsBalance;
+  const known = typeof balance === 'number' && Number.isFinite(balance);
+  if (known && balance <= 0) return false;
+  if (!known && account.freeCapSeconds === 0) return false;
+  return !known || knownCreditsPerMinute(account) === null;
+}
 
 /** Warnings that outlive a recording. */
 export const PERSISTENT_WARNINGS: ReadonlySet<WarningCode> = new Set<WarningCode>(['offline', 'uploadFailed', 'processCaptureUnavailable']);
@@ -62,8 +81,9 @@ export function warningRank(code: WarningCode): number {
 /**
  * The words of a warning. `app` is the recorded source's label; `kind` its kind: for «Весь звук ПК» (systemOutput) the
  * silence warnings speak of output devices, because the sound may play on another output (founder answer 19).
+ * `unknownCredits` ([`creditsUnknown`]): the low-credits warning then says that the check was impossible (D138).
  */
-export function warningText(t: Dict, w: Warning, app: string, kind: SourceKind | null): string {
+export function warningText(t: Dict, w: Warning, app: string, kind: SourceKind | null, unknownCredits = false): string {
   const x = t.warnings;
   const wholePc = kind === 'systemOutput';
   switch (w.code) {
@@ -83,7 +103,7 @@ export function warningText(t: Dict, w: Warning, app: string, kind: SourceKind |
     case 'lowDisk':
       return x.lowDisk;
     case 'lowCredits':
-      return x.lowCredits;
+      return unknownCredits ? x.lowCreditsUnknown : x.lowCredits;
     case 'exclusiveMode':
       return x.exclusiveMode;
     case 'bluetoothMic':
