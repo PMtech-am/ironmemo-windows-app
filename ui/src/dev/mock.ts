@@ -197,7 +197,7 @@ function defaultSettings(): Settings {
     recordingsDir: 'D:\\IronMemo Recordings',
     maxDurationMinutes: 240,
     segmentSeconds: 30,
-    vadCompaction: true,
+    vadCompaction: false,
     autoUploadAfterStop: false,
     launchAtLogin: false,
     indicatorPosition: null,
