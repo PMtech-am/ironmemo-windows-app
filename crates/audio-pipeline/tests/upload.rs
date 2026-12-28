@@ -895,8 +895,9 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
     assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
     assert_eq!(*lists.lock().unwrap_or_else(|p| p.into_inner()), 2, "the workspace was looked up again");
 
-    // Finalize after the 15-minute session ran out (400 upload_session_expired), typically at the end of a long PUT:
-    // storage keeps the object under the recording's fixed key, so a fresh session is finalized without a second PUT.
+    // W-R2: Finalize after the 15-minute session ran out (400 upload_session_expired): do not trust an
+    // undocumented fixed storage key across sessions; check remote state, create a fresh session, re-PUT the file
+    // (<= part_size), and finalize again.
     let fresh = || request_for(&file, &data, UploadResume::default());
     let queued = || json_answer(200, json!({ "id": "rec-42", "status": "queued" }));
     let server = session_change_server(|| recording_answer("uploading"), session_expired, queued);
@@ -911,9 +912,10 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
         route("POST", FINALIZE),
         route("GET", RECORDING),
         route("POST", SESSION),
+        route("PUT", STORAGE),
         route("POST", FINALIZE_AGAIN),
     ];
-    assert_eq!(server.routes(), full_run, "one PUT: the second session is finalized on the object already stored");
+    assert_eq!(server.routes(), full_run, "second session re-PUTs the file before finalizing");
 
     // The second session runs out as well: the next attempt sends the file again into the same recording.
     let waiting = UploadResume { remote_recording_id: Some("rec-42".into()), upload_id: None, completed_parts: vec![] };
@@ -927,6 +929,18 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
         other => panic!("expected a retry, got {other:?}"),
     }
     assert_eq!(server.routes(), full_run);
+
+    // W-R2: When file_size > part_size and the session expires before finalize, switch to resumable multipart.
+    let server = session_change_server(|| recording_answer("uploading"), session_expired, queued);
+    let backend = IronMemoBackend::new(&server.base, Credentials::new(&[Some("test-access")])).expect("backend").with_part_size(4);
+    match backend.upload(&fresh(), &|_, _| {}).expect("outcome") {
+        UploadOutcome::RetryLater { reason, resume, .. } => {
+            assert!(reason.contains("parts"), "{reason}");
+            assert_eq!(resume.remote_recording_id.as_deref(), Some("rec-42"));
+            assert_eq!(resume.upload_id.as_deref(), Some("mp:"));
+        }
+        other => panic!("expected multipart retry, got {other:?}"),
+    }
 
     // Storage had no object (409 recording_invalid_state; the server dropped the session): the file is sent again.
     let server = session_change_server(
@@ -1010,12 +1024,13 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
     assert!(matches!(outcome, UploadOutcome::Uploaded(ref r) if r.remote_id == "rec-42"), "got {outcome:?}");
     assert_eq!(server.routes(), vec![route("POST", FINALIZE), route("GET", RECORDING)]);
 
-    // Still waiting for its file there: a fresh session is finalized on the stored object, with the fingerprint the
+    // W-R2: Still waiting for its file there: a fresh session re-PUTs the file and finalizes, with the fingerprint the
     // finalize-only retry had skipped.
     let server = MockServer::start(|req, base| match (req.method.as_str(), req.path()) {
         ("POST", FINALIZE) => stapel_error(404, "error.404.upload_session_not_found", "Upload session not found.", json!({})),
         ("GET", RECORDING) => recording_answer("uploading"),
         ("POST", SESSION) => session_answer_for(base, "up-8"),
+        ("PUT", STORAGE) => empty_answer(200, &[]),
         ("POST", FINALIZE_AGAIN) => json_answer(200, json!({ "id": "rec-42", "status": "queued" })),
         _ => json_answer(418, json!({ "code": "test.unexpected_request" })),
     });
@@ -1025,8 +1040,14 @@ fn ironmemo_backend_recovers_from_workspace_and_session_changes() {
     let seen = server.requests();
     assert_eq!(
         seen.iter().map(Seen::route).collect::<Vec<_>>(),
-        vec![route("POST", FINALIZE), route("GET", RECORDING), route("POST", SESSION), route("POST", FINALIZE_AGAIN)],
-        "no PUT"
+        vec![
+            route("POST", FINALIZE),
+            route("GET", RECORDING),
+            route("POST", SESSION),
+            route("PUT", STORAGE),
+            route("POST", FINALIZE_AGAIN),
+        ],
+        "re-PUTs before finalizing the fresh session"
     );
     let session = seen.iter().find(|r| r.path() == SESSION).expect("the session request");
     assert_eq!(session.json()["fingerprint"], FINGERPRINT_4K);
