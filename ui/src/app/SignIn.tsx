@@ -296,13 +296,15 @@ export function SignInFlow({ onSignedIn }: { onSignedIn?: () => void }) {
         </label>
         <p className="muted" id="siNewAccount">
           {s.newAccount}{' '}
+          {s.agreeLead}
           <button type="button" className="link" id="siTerms" onClick={() => openLink({ kind: 'terms' })}>
             {s.terms}
           </button>
-          {' · '}
+          {s.agreeJoin}
           <button type="button" className="link" id="siPrivacy" onClick={() => openLink({ kind: 'privacy' })}>
             {s.privacy}
           </button>
+          {s.agreeTail}
         </p>
         <ErrorLine text={issue ?? failed} />
         <div className="acts">
