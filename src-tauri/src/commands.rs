@@ -198,7 +198,8 @@ pub async fn cancel_upload(state: State<'_, Shared>, id: String) -> Result<Recor
     let state = state.inner().clone();
     blocking(move || {
         validate_id(&id)?;
-        state.services()?.uploads.cancel(&id)?;
+        // Explicit user Cancel only. delete_local_recording still calls cancel and does not abort on the server.
+        state.services()?.uploads.cancel_explicit(&id)?;
         recording_or_not_found(&state, &id)
     })
     .await

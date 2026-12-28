@@ -16,11 +16,13 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
   const { t } = m;
   const [menu, setMenu] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const [cancelAsk, setCancelAsk] = useState(false);
   const pill = statusPill(t, r, uploadPercent(m, r.id));
   const running = r.state === 'recording' || r.state === 'paused';
   // A recording without audio (an engine error before anything was sealed) has nothing to upload or export (D103).
   const uploadable = r.durationMs > 0;
   const canSend = uploadable && (r.state === 'savedLocal' || r.state === 'interrupted' || r.state === 'queued');
+  const canCancelUpload = r.state === 'uploading' || r.state === 'queued';
   // The cause of a failed upload (a sign-in change in the window's words, founder answer 30 А), or of the engine error
   // that stopped an `interrupted` recording (D103). A recording repaired after a crash carries the repair text
   // instead, which its pill already says (WP2a2).
@@ -48,6 +50,16 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
     } finally {
       setConfirm(false);
       setMenu(false);
+    }
+  };
+  const cancelSend = async () => {
+    try {
+      await call('cancel_upload', { id: r.id });
+      m.refreshRecordings();
+    } catch (err) {
+      m.fail(err);
+    } finally {
+      setCancelAsk(false);
     }
   };
 
@@ -82,6 +94,16 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
         >
           {r.state === 'uploaded' ? t.history.deleteConfirmUploaded : t.history.deleteConfirm}
         </Banner>
+      ) : cancelAsk ? (
+        <Banner
+          kind="warn"
+          actions={[
+            { label: t.history.cancelUploadConfirm, onClick: () => void cancelSend() },
+            { label: t.history.cancelUploadKeep, onClick: () => setCancelAsk(false) },
+          ]}
+        >
+          {t.history.cancelUploadAsk}
+        </Banner>
       ) : (
         <div className="grid">
           {r.state === 'failed' && uploadable && (
@@ -92,6 +114,11 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
           {canSend && (
             <button type="button" className="btn" data-send={r.id} onClick={() => void send()}>
               {t.history.send}
+            </button>
+          )}
+          {canCancelUpload && (
+            <button type="button" className="btn" data-cancel-upload={r.id} onClick={() => setCancelAsk(true)}>
+              {t.history.cancelUpload}
             </button>
           )}
           {uploadable && (
@@ -111,7 +138,7 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
           </button>
         </div>
       )}
-      {menu && !confirm && (
+      {menu && !confirm && !cancelAsk && (
         <div className="menu" role="menu">
           {uploadable && (
             <button type="button" role="menuitem" onClick={() => void exportRecording(m, r.id, 'wav')} disabled={running}>

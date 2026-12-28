@@ -51,6 +51,10 @@ pub trait UploadQueue: Send + Sync {
     fn enqueue(&self, id: &str) -> PipelineResult<()>;
     /// Cancel a queued or running upload.
     fn cancel(&self, id: &str) -> PipelineResult<()>;
+    /// Explicit user cancel: also asks the server to abort an incomplete multipart upload.
+    fn cancel_explicit(&self, id: &str) -> PipelineResult<()> {
+        self.cancel(id)
+    }
     /// Retry due jobs now ("Повторить сейчас").
     fn kick(&self);
     /// "Compress pauses when uploading": applies to upload copies assembled from now on.

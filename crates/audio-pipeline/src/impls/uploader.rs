@@ -26,6 +26,9 @@
 //!   even when the recording is already deleted). An attempt of that recording in flight is told to stop
 //!   ([`attempt_aborted`], D90): a backend that asks sends nothing more and never finalizes; the result is discarded
 //!   unless it already uploaded.
+//! * [`UploaderHandle::cancel_explicit`] is the only path that also asks the server to delete an incomplete
+//!   multipart upload ([`UploaderHandle::set_server_abort`]). [`UploaderHandle::cancel`] (a local delete), sign-out,
+//!   [`UploaderHandle::begin_account_change`], park and shutdown do not.
 //! * Warnings (D91): `offline` is raised whenever an attempt is retried because the server could not be reached
 //!   (a backend reports it with [`note_transport_failure`], or returns a network error), and cleared once an attempt
 //!   reaches the server again or no waiting job is left; `uploadFailed` is raised while any recording is `failed`
@@ -318,6 +321,7 @@ impl Uploader {
             wake: Condvar::new(),
             parked: Condvar::new(),
             compaction: AtomicBool::new(true),
+            server_abort: Mutex::new(None),
         });
         let worker = Worker { outbox, backends, events, shared: Arc::clone(&shared), account, offline: false, upload_failed: false };
         let join = match std::thread::Builder::new().name("im-uploader".into()).spawn(move || worker.run()) {
@@ -359,6 +363,33 @@ impl UploaderHandle {
             }
         }
         self.shared.wake.notify_all();
+    }
+
+    /// Cancel like [`Self::cancel`], and ask the server to delete an incomplete multipart upload.
+    ///
+    /// A local export, a missing remote id, or a single-PUT session still cancels locally and does not fail.
+    /// Sign-out, a local delete, a network retry, park and shutdown stay on [`Self::cancel`] and do not call the hook.
+    pub fn cancel_explicit(&self, recording_id: &str) {
+        {
+            let mut control = lock(&self.shared.control);
+            if !control.cancels.iter().any(|id| id == recording_id) {
+                control.cancels.push(recording_id.to_string());
+            }
+            if !control.explicit.iter().any(|id| id == recording_id) {
+                control.explicit.push(recording_id.to_string());
+            }
+            if let Some((current, _, abort)) = &control.attempt {
+                if current == recording_id {
+                    abort.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        self.shared.wake.notify_all();
+    }
+
+    /// Hook invoked only from [`Self::cancel_explicit`]. `None` still cancels the local job.
+    pub fn set_server_abort(&self, hook: ServerAbortHook) {
+        *lock(&self.shared.server_abort) = Some(hook);
     }
 
     /// Park every server job ([`UploadJournal::park_server_jobs`]): it becomes `failed` with `message`, forgets the
@@ -492,12 +523,18 @@ fn request_park(shared: &Shared, message: &str, release: bool) {
     shared.wake.notify_all();
 }
 
+/// `(remote_recording_id, resume upload_id)` of an explicit user cancel. Best-effort: a failure must not keep the
+/// local job. Unset for a local delete, sign-out, park and shutdown.
+pub type ServerAbortHook = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
+
 struct Shared {
     control: Mutex<Control>,
     wake: Condvar,
     /// Signalled when a park was stored ([`Control::parked_epoch`]).
     parked: Condvar,
     compaction: AtomicBool,
+    /// Set only by [`UploaderHandle::cancel_explicit`].
+    server_abort: Mutex<Option<ServerAbortHook>>,
 }
 
 #[derive(Default)]
@@ -505,6 +542,8 @@ struct Control {
     kicked: bool,
     stop: bool,
     cancels: Vec<String>,
+    /// Explicit user cancels (a subset of `cancels`) that also abort an incomplete server upload.
+    explicit: Vec<String>,
     /// Message of a requested park that the worker has not taken yet.
     park: Option<String>,
     /// Number of the latest park request and of the latest one stored.
@@ -595,12 +634,22 @@ impl Worker {
         // A park the journal refused: retried, and nothing is dispatched until it is stored (D69, fail closed).
         let mut pending: Option<(String, u64)> = None;
         loop {
-            let (stop, cancels, requested) = {
+            let (stop, cancels, explicit, requested) = {
                 let mut control = lock(&self.shared.control);
                 control.kicked = false;
                 let epoch = control.park_epoch;
-                (control.stop, std::mem::take(&mut control.cancels), control.park.take().map(|message| (message, epoch)))
+                (
+                    control.stop,
+                    std::mem::take(&mut control.cancels),
+                    std::mem::take(&mut control.explicit),
+                    control.park.take().map(|message| (message, epoch)),
+                )
             };
+            // Journal resume first. An attempt still in flight aborts again from its fresh resume in `apply`
+            // (that copy is not in the journal until the attempt returns, and a cancel discards it).
+            for id in &explicit {
+                self.abort_job(id);
+            }
             for id in &cancels {
                 self.apply_cancel(id);
             }
@@ -702,6 +751,29 @@ impl Worker {
 
     fn cancel_requested(&self, recording_id: &str) -> bool {
         lock(&self.shared.control).cancels.iter().any(|id| id == recording_id)
+    }
+
+    fn explicit_requested(&self, recording_id: &str) -> bool {
+        lock(&self.shared.control).explicit.iter().any(|id| id == recording_id)
+    }
+
+    /// Best-effort server abort. A missing job, a read error or a local export does not fail the local cancel.
+    fn abort_job(&self, id: &str) {
+        match self.outbox.upload_job(id) {
+            Ok(Some(job)) if !is_local(&job.backend) => self.abort_resume(&job.resume),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(recording = %id, error = %e, "cannot read the upload job for the server abort; the local cancel continues");
+            }
+        }
+    }
+
+    fn abort_resume(&self, resume: &UploadResume) {
+        let hook = lock(&self.shared.server_abort).as_ref().cloned();
+        if let Some(hook) = hook {
+            let remote = resume.remote_recording_id.as_deref().unwrap_or("");
+            hook(remote, resume.upload_id.as_deref());
+        }
     }
 
     /// Bring the recording states in line with the journal (D89): a previous run can end during an upload (crash,
@@ -920,7 +992,17 @@ impl Worker {
                 removed.is_ok()
             }
             // A cancel during the attempt wins over every other result (the next loop pass applies it).
-            _ if cancelled => true,
+            // An explicit cancel also aborts from the resume this attempt just reported: the journal copy is older.
+            _ if cancelled => {
+                if self.explicit_requested(&id) && !is_local(&job.backend) {
+                    let resume = match &step {
+                        Step::Retry { resume: Some(resume), .. } | Step::Interrupted { resume: Some(resume) } => resume.clone(),
+                        _ => job.resume.clone(),
+                    };
+                    self.abort_resume(&resume);
+                }
+                true
+            }
             Step::Park { message } => {
                 // The server recording and session belong to the sign-in that started the attempt (D70).
                 job.resume = UploadResume::default();
@@ -1279,6 +1361,7 @@ mod tests {
             wake: Condvar::new(),
             parked: Condvar::new(),
             compaction: AtomicBool::new(true),
+            server_abort: Mutex::new(None),
         });
         let handle = UploaderHandle { shared: Arc::clone(&shared), join: None };
         let (reg, abort) = Registration::try_new(&shared, "rec-1", false).expect("server attempt registers");
@@ -1292,5 +1375,25 @@ mod tests {
         assert!(!local_abort.load(Ordering::SeqCst));
         drop(local_reg);
         change.finish();
+    }
+
+    #[test]
+    fn explicit_cancel_is_the_only_server_abort_request() {
+        let shared = Arc::new(Shared {
+            control: Mutex::new(Control::default()),
+            wake: Condvar::new(),
+            parked: Condvar::new(),
+            compaction: AtomicBool::new(true),
+            server_abort: Mutex::new(None),
+        });
+        let handle = UploaderHandle { shared: Arc::clone(&shared), join: None };
+        handle.cancel("rec-delete");
+        handle.cancel_explicit("rec-user");
+        {
+            let control = lock(&shared.control);
+            assert_eq!(control.cancels, vec!["rec-delete".to_string(), "rec-user".to_string()]);
+            assert_eq!(control.explicit, vec!["rec-user".to_string()]);
+            assert!(control.attempt.is_none());
+        }
     }
 }

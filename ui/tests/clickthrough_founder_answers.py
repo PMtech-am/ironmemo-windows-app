@@ -281,7 +281,14 @@ def walk_signin_email(page: Page) -> None:
         f"new-account line: {text(page, '#siNewAccount')!r}",
     )
     expect(page, "#siTerms", "Условия использования", "Terms link")
-    expect(page, "#siPrivacy", "Политика конфиденциальности", "Privacy link")
+    # B3 (question 41 A): the links sit inside the consent sentence, so the privacy link takes the accusative.
+    expect(page, "#siPrivacy", "Политику конфиденциальности", "Privacy link")
+    ct.check(
+        " ".join(text(page, "#siNewAccount").split()).endswith(
+            "Продолжая, вы принимаете Условия использования и Политику конфиденциальности."
+        ),
+        f"consent sentence: {text(page, '#siNewAccount')!r}",
+    )
     ct.check(page.locator("#siSend").is_disabled(), "no code for an empty address")
     start = log_len(page)
     page.click("#siTerms")
@@ -425,8 +432,15 @@ def walk_signin_english(page: Page) -> None:
         text(page, "#siNewAccount").startswith("No account yet? One will be created for this e-mail."),
         f"new-account line in English: {text(page, '#siNewAccount')!r}",
     )
-    expect(page, "#siTerms", "Terms of Service", "Terms link in English")
+    # B3: "Terms of Use" matches the Russian «Условия использования».
+    expect(page, "#siTerms", "Terms of Use", "Terms link in English")
     expect(page, "#siPrivacy", "Privacy Policy", "Privacy link in English")
+    ct.check(
+        " ".join(text(page, "#siNewAccount").split()).endswith(
+            "By continuing, you agree to the Terms of Use and Privacy Policy."
+        ),
+        f"consent sentence in English: {text(page, '#siNewAccount')!r}",
+    )
     page.fill("#siEmail", "busy@example.com")
     page.click("#siSend")
     page.wait_for_selector("#siError", timeout=3000)

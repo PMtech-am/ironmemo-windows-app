@@ -1,6 +1,6 @@
 //! Persisted settings (`settings.json` in the data folder).
 //!
-//! Defaults are private (docs/03, docs/05 section 3.5): auto-upload OFF, launch at login OFF, compaction ON,
+//! Defaults are private (docs/03, docs/05 section 3.5): auto-upload OFF, launch at login OFF, compaction OFF,
 //! 240-minute cap, the Windows default communications microphone (question 20), built-in microphone preferred over
 //! a Bluetooth headset. Loading
 //! is tolerant (unknown keys ignored, each bad field falls back to its default, a corrupt file is set aside as
@@ -70,7 +70,7 @@ pub fn default_settings(recordings_dir: &Path) -> Settings {
         recordings_dir: recordings_dir.to_string_lossy().into_owned(),
         max_duration_minutes: MAX_DURATION_MINUTES_DEFAULT,
         segment_seconds: SEGMENT_SECONDS_DEFAULT,
-        vad_compaction: true,
+        vad_compaction: false,
         auto_upload_after_stop: false,
         launch_at_login: false,
         indicator_position: None,
@@ -697,7 +697,7 @@ mod tests {
         let s = defaults();
         assert!(!s.launch_at_login, "autostart must be off by default");
         assert!(!s.auto_upload_after_stop, "auto-upload must be off by default");
-        assert!(s.vad_compaction);
+        assert!(!s.vad_compaction);
         assert_eq!(s.max_duration_minutes, 240);
         assert_eq!(s.segment_seconds, 30);
         assert_eq!(s.microphone_id, "");

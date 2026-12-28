@@ -645,7 +645,7 @@ mod tests {
         let harness = Harness::with_engine();
         let effects = FakeEffects::default();
         // A first change writes settings.json; a refused patch must leave it byte for byte.
-        apply_settings_update(&harness.state, &SettingsPatch { vad_compaction: Some(false), ..Default::default() }, &effects).unwrap();
+        apply_settings_update(&harness.state, &SettingsPatch { vad_compaction: Some(true), ..Default::default() }, &effects).unwrap();
         let file = std::fs::read(harness.state.settings.path()).expect("settings.json written");
         let before = harness.state.settings.get();
         for url in ["https://collector.example", "http://127.0.0.1:9", "https://staging.app.ironmemo.com"] {
@@ -667,12 +667,12 @@ mod tests {
         let harness = Harness::with_engine();
         let patch = SettingsPatch {
             indicator_position: Some(IndicatorPosition { x: 7_671, y: 4_311 }),
-            vad_compaction: Some(false),
+            vad_compaction: Some(true),
             ..Default::default()
         };
         let saved = apply_settings_update(&harness.state, &patch, &FakeEffects::default()).unwrap();
         assert_eq!(saved.indicator_position, None, "only dragging the indicator moves it");
-        assert!(!saved.vad_compaction);
+        assert!(saved.vad_compaction);
     }
 
     #[test]
