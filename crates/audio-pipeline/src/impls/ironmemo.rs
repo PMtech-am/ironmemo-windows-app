@@ -46,7 +46,8 @@
 //!   parts the store holds in `completed_parts`. An attempt continues the session it noted, finds a lost one by the
 //!   fingerprint, or starts one; the store's own part list decides which parts are sent (again); each part gets an
 //!   address bound to its SHA-256 and goes up with exactly the headers the server named; complete names every part
-//!   with its ETag and SHA-256. The abort endpoint is never called: on this server it deletes the recording.
+//!   with its ETag and SHA-256. An attempt never calls the abort endpoint (on this server it deletes the recording).
+//!   Only [`IronMemoBackend::abort_upload`], and only from an explicit user cancel, sends that DELETE.
 //! * The account change of an upload that stopped because the stored sign-in expired
 //!   ([`TokenProvider::session_expired`]) is noted for the uploader, which then says that the session expired
 //!   (founder, question 30).
@@ -378,6 +379,7 @@ pub struct IronMemoBackend {
 enum Method {
     Get,
     Post,
+    Delete,
 }
 
 /// A response read to the end.
@@ -436,6 +438,29 @@ fn parts_id(session: Option<&PartsSession>) -> String {
     match session {
         Some(s) => format!("{PARTS_MARK}{}#{}", s.upload_id, s.fingerprint),
         None => PARTS_MARK.to_string(),
+    }
+}
+
+/// Session id of a well-formed multipart resume (`mp:<plain id>#<sha256>`).
+///
+/// A single-PUT id, a bare `mp:`, or `mp:<id>` without a fingerprint is not a session the abort route can name.
+/// The returned id is the path segment, never the `mp:` wrapper.
+fn multipart_session_for_abort(upload_id: Option<&str>) -> Option<&str> {
+    let rest = upload_id?.strip_prefix(PARTS_MARK)?;
+    let (id, fingerprint) = rest.rsplit_once('#')?;
+    if is_plain_id(id) && is_sha256_hex(fingerprint) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn stop_to_error(stop: Stop) -> PipelineError {
+    match stop {
+        Stop::Fail(e) => e,
+        Stop::Retry { reason, .. } => PipelineError::Network(reason),
+        Stop::Reject { code, message } => PipelineError::UploadRejected { code, message },
+        Stop::AlreadyStored { remote_id } => PipelineError::InvalidState(format!("the recording {remote_id} is already stored")),
     }
 }
 
@@ -591,6 +616,38 @@ impl IronMemoBackend {
         self.base.as_str()
     }
 
+    /// Best-effort abort of an incomplete multipart upload. For an explicit user cancel only.
+    ///
+    /// Sends `DELETE /recordings/api/recordings/{remote_id}/multipart/{session}/abort` when `upload_id` is a
+    /// well-formed multipart session (`mp:<session>#<sha256>`). The trailing `abort` segment is the view that
+    /// soft-deletes a recording with no file (`MultipartUploadAbortView`). A missing remote id, a remote id that
+    /// is not a path segment, a single-PUT session, or parts mode before a session exists returns `Ok` and sends
+    /// nothing. `2xx` (including 204), 404 and 410 count as done. Anything else is returned; the caller still
+    /// cancels the local job. Attempts, retries, sign-out and a local delete never call this.
+    pub fn abort_upload(&self, remote_id: &str, upload_id: Option<&str>) -> Result<()> {
+        let Some(session) = multipart_session_for_abort(upload_id) else {
+            return Ok(());
+        };
+        if remote_id.is_empty() {
+            return Ok(());
+        }
+        if !is_plain_id(remote_id) {
+            tracing::warn!("explicit cancel: remote id is not a path segment; the local upload is still cancelled");
+            return Ok(());
+        }
+        let url = self.url(&["recordings", "api", "recordings", remote_id, "multipart", session, "abort"])?;
+        tracing::info!(remote_id, session, "explicit cancel: aborting the incomplete multipart upload");
+        let reply = match self.api(Method::Delete, &url, None, None) {
+            Ok(reply) => reply,
+            Err(stop) => return Err(stop_to_error(stop)),
+        };
+        if is_success(reply.status) || matches!(reply.status, 404 | 410) {
+            return Ok(());
+        }
+        let (code, message) = api_error(&reply.body, reply.status);
+        Err(PipelineError::UploadRejected { code, message })
+    }
+
     /// Base URL plus percent-encoded path segments (`""` as the last segment gives a trailing slash).
     fn url(&self, segments: &[&str]) -> Result<Url> {
         let mut url = self.base.clone();
@@ -668,6 +725,13 @@ impl IronMemoBackend {
                     None => request.send_empty(),
                 }
             }
+            Method::Delete => self
+                .agent
+                .delete(url.as_str())
+                .header("Authorization", &header)
+                .header("Accept", "application/json")
+                .header("X-IronMemo-Client", CLIENT_TAG)
+                .call(),
         };
         match result {
             Ok(response) => read_reply(response),
@@ -1071,8 +1135,8 @@ impl IronMemoBackend {
     /// earlier attempt noted continues while it lives and was started for this very copy (same fingerprint, same
     /// parts); one an attempt lost is found by the fingerprint; otherwise one is started (which supersedes any other).
     /// The store's own part list decides which parts go up (again); complete names every part with its ETag and
-    /// SHA-256. Never a single-PUT session and never the abort endpoint: the first would supersede the parts, the second
-    /// deletes the recording.
+    /// SHA-256. Never a single-PUT session, and an attempt never calls the abort endpoint: the first would supersede
+    /// the parts, and the second deletes the recording. An explicit user cancel calls [`Self::abort_upload`] instead.
     fn run_parts(
         &self,
         request: &UploadRequest,
@@ -3003,6 +3067,26 @@ mod tests {
         assert_eq!(mismatched_part(r#"{"localizable_error":"error.409.recording_upload_part_mismatch","params":{"part_number":0}}"#), 0);
         assert_eq!(mismatched_part(r#"{"params":{}}"#), 0);
         assert_eq!(mismatched_part("not json"), 0);
+    }
+
+    #[test]
+    fn abort_upload_sends_nothing_without_a_multipart_session() {
+        let backend = IronMemoBackend::new("https://app.ironmemo.com", Arc::new(OneCredential)).expect("backend");
+        let fp = "ab".repeat(32);
+        let session = format!("mp:session-1#{fp}");
+        assert_eq!(multipart_session_for_abort(None), None);
+        assert_eq!(multipart_session_for_abort(Some("")), None);
+        assert_eq!(multipart_session_for_abort(Some("mp:")), None);
+        assert_eq!(multipart_session_for_abort(Some("up-7")), None);
+        assert_eq!(multipart_session_for_abort(Some("mp:session-1")), None);
+        assert_eq!(multipart_session_for_abort(Some(&format!("mp:#{fp}"))), None);
+        assert_eq!(multipart_session_for_abort(Some(&session)), Some("session-1"));
+        // None of these open a socket. A regression that always DELETEs would block on the network.
+        assert!(backend.abort_upload("", None).is_ok());
+        assert!(backend.abort_upload("rec-1", Some("up-7")).is_ok());
+        assert!(backend.abort_upload("rec-1", None).is_ok());
+        assert!(backend.abort_upload("", Some(&session)).is_ok());
+        assert!(backend.abort_upload("rec/1", Some(&session)).is_ok());
     }
 
     /// Standard base64 with padding, for the store's digests in these tests.
