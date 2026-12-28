@@ -101,6 +101,13 @@ impl UploadQueue for UploaderQueue {
         Ok(())
     }
 
+    fn cancel_explicit(&self, id: &str) -> PipelineResult<()> {
+        if let Some(handle) = lock(&self.handle).as_ref() {
+            handle.cancel_explicit(id);
+        }
+        Ok(())
+    }
+
     fn kick(&self) {
         if let Some(handle) = lock(&self.handle).as_ref() {
             handle.kick();
@@ -161,6 +168,12 @@ pub fn build(ctx: &ServiceContext<'_>) -> Result<Services, IpcError> {
     let tokens = Arc::clone(&ctx.tokens);
     let account: AccountGeneration = Arc::new(move || tokens.generation());
     let handle = Uploader::spawn_watching(Box::new(SqliteOutbox::open(&database)?), backends, ctx.events.clone(), Some(account));
+    let abort_backend = Arc::clone(&ironmemo);
+    handle.set_server_abort(Arc::new(move |remote_id, upload_id| {
+        if let Err(err) = abort_backend.abort_upload(remote_id, upload_id) {
+            tracing::warn!(error = %err, "explicit cancel: server abort failed; the local upload is still cancelled");
+        }
+    }));
     handle.set_vad_compaction(ctx.settings.vad_compaction);
     Ok(Services {
         platform,
