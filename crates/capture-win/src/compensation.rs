@@ -48,6 +48,14 @@ pub const FULL_SCALE_LIMIT: f32 = 0.999;
 pub const TAP_PROOF_MARGIN_DB: f32 = 3.0;
 /// A new target gain is reached within this time.
 pub const RAMP: Duration = Duration::from_millis(20);
+/// Fast click-free ramp used on the block that proves a pre-volume tap (W-R1).
+pub const PROOF_RAMP: Duration = Duration::from_millis(5);
+/// Ceiling on the proving block (-1 dBFS) so the transition neither hits full scale nor overshoots Opus (W-R1).
+pub const PROOF_CEILING_DBFS: f32 = -1.0;
+/// Minimum consecutive blocks above [`Compensator::proof_threshold`] required to prove a pre-volume tap (W-R1).
+pub const TAP_PROOF_MIN_BLOCKS: u32 = 3;
+/// Minimum sustained audio duration above [`Compensator::proof_threshold`] required to prove a pre-volume tap (W-R1).
+pub const TAP_PROOF_DURATION: Duration = Duration::from_millis(80);
 /// A higher volume read earlier still counts for the proof for this long of stream time.
 pub const VOLUME_MEMORY: Duration = Duration::from_millis(500);
 
@@ -102,6 +110,8 @@ pub fn peak(samples: &[f32]) -> f32 {
 pub struct Compensator {
     reading: EndpointReading,
     ramp_frames: u64,
+    proof_ramp_frames: u64,
+    proof_min_frames: u64,
     memory_frames: u64,
     /// Frames of stream time so far.
     position: u64,
@@ -111,7 +121,10 @@ pub struct Compensator {
     ramp_goal: f64,
     ramp_step: f64,
     ramp_left: u64,
-    /// A block proved that the tap sits before the volume: no compensation for the rest of the stream.
+    /// Sustained candidate proof counters: consecutive blocks and frames exceeding [`Self::proof_threshold`].
+    proof_blocks: u32,
+    proof_frames: u64,
+    /// Sustained blocks proved that the tap sits before the volume: no compensation for the rest of the stream.
     tap_before_volume: bool,
     /// No frame has passed yet: the first target is taken at once (there is nothing to ramp from).
     fresh: bool,
@@ -128,12 +141,16 @@ impl Compensator {
         Self {
             reading: EndpointReading::default(),
             ramp_frames: (rate * RAMP.as_millis() as u64 / 1_000).max(1),
+            proof_ramp_frames: (rate * PROOF_RAMP.as_millis() as u64 / 1_000).max(1),
+            proof_min_frames: (rate * TAP_PROOF_DURATION.as_millis() as u64 / 1_000).max(1),
             memory_frames: rate * VOLUME_MEMORY.as_millis() as u64 / 1_000,
             position: 0,
             gain: 1.0,
             ramp_goal: 1.0,
             ramp_step: 1.0,
             ramp_left: 0,
+            proof_blocks: 0,
+            proof_frames: 0,
             tap_before_volume: false,
             fresh: true,
             remembered_factor: 0.0,
@@ -148,6 +165,9 @@ impl Compensator {
                 let still = if self.position <= self.remembered_until { self.remembered_factor } else { 0.0 };
                 self.remembered_factor = old.max(still);
                 self.remembered_until = self.position + self.memory_frames;
+                // Candidate evidence from before a volume change is cleared; a proven latch stays monotone.
+                self.proof_blocks = 0;
+                self.proof_frames = 0;
             }
         }
         self.reading = reading;
@@ -208,26 +228,47 @@ impl Compensator {
     /// delivered it, before a surround fold (a fold adds channels up, which no volume would explain). Returns
     /// the volume factor the peak was compared with when this block proved that the tap sits before the volume.
     pub fn process(&mut self, samples: &mut [f32], channels: usize, raw_peak: f32) -> Option<f32> {
+        let channels = channels.max(1);
+        let frames = samples.len() / channels;
+        // W-R1: require sustained consecutive blocks and stream duration above the proof threshold before
+        // latching `tap_before_volume`, so a single transient spike cannot kill compensation for the stream.
         let proved = match self.proof_threshold() {
             Some(threshold) if raw_peak > threshold => {
-                self.tap_before_volume = true;
-                Some(threshold / db_to_gain(TAP_PROOF_MARGIN_DB))
+                self.proof_blocks = self.proof_blocks.saturating_add(1);
+                self.proof_frames = self.proof_frames.saturating_add(frames as u64);
+                if self.proof_blocks >= TAP_PROOF_MIN_BLOCKS && self.proof_frames >= self.proof_min_frames {
+                    self.tap_before_volume = true;
+                    self.proof_blocks = 0;
+                    self.proof_frames = 0;
+                    Some(threshold / db_to_gain(TAP_PROOF_MARGIN_DB))
+                } else {
+                    None
+                }
             }
-            _ => None,
+            _ => {
+                self.proof_blocks = 0;
+                self.proof_frames = 0;
+                None
+            }
         };
-        let channels = channels.max(1);
         let block_peak = peak(samples);
-        // The gain may lift the block's peak to the limit, never above it, and never attenuates.
-        let limit = if block_peak > 0.0 { (FULL_SCALE_LIMIT / block_peak).max(1.0) } else { f32::INFINITY };
+        // The gain may lift the block's peak to the ceiling, never above it, and never attenuates.
+        // On the block that proves a pre-volume tap, cap at -1 dBFS and ramp smoothly down to 0 dB over
+        // `PROOF_RAMP` (5 ms) to avoid both a 0.999 full-scale slam and a 22 dB step discontinuity.
+        let ceiling = if proved.is_some() { db_to_gain(PROOF_CEILING_DBFS) } else { FULL_SCALE_LIMIT };
+        let limit = if block_peak > 0.0 { (ceiling / block_peak).max(1.0) } else { f32::INFINITY };
         let goal = self.target().min(limit);
         if self.fresh {
             self.jump_to(goal);
         } else if self.gain > f64::from(limit) {
-            // Attack at the first sample of the block: every sample of it must stay under the limit.
+            // Attack at the first sample of the block: every sample of it must stay under the ceiling.
             self.jump_to(limit);
         }
-        self.retarget(goal);
-        let frames = samples.len() / channels;
+        if proved.is_some() {
+            self.retarget_over(goal, self.proof_ramp_frames);
+        } else {
+            self.retarget(goal);
+        }
         for frame in samples.chunks_exact_mut(channels) {
             // The clamp only absorbs rounding: the ramp never leaves [1, limit] by itself.
             let gain = self.next_gain().clamp(1.0, limit);
@@ -253,6 +294,8 @@ impl Compensator {
         if frames == 0 {
             return;
         }
+        self.proof_blocks = 0;
+        self.proof_frames = 0;
         let goal = self.target();
         if self.fresh {
             self.jump_to(goal);
@@ -280,7 +323,13 @@ impl Compensator {
 
     /// Head for `goal` within [`RAMP`], unless the running ramp already goes there.
     fn retarget(&mut self, goal: f32) {
+        self.retarget_over(goal, self.ramp_frames);
+    }
+
+    /// Head for `goal` within `over_frames`, unless the running ramp already goes there.
+    fn retarget_over(&mut self, goal: f32, over_frames: u64) {
         let goal = f64::from(goal);
+        let over_frames = over_frames.max(1);
         if self.ramp_left > 0 && (goal / self.ramp_goal - 1.0).abs() <= SAME_GAIN {
             return;
         }
@@ -291,8 +340,8 @@ impl Compensator {
             return;
         }
         self.ramp_goal = goal;
-        self.ramp_left = self.ramp_frames;
-        self.ramp_step = (goal / self.gain).powf(1.0 / self.ramp_frames as f64);
+        self.ramp_left = over_frames;
+        self.ramp_step = (goal / self.gain).powf(1.0 / over_frames as f64);
     }
 
     /// The gain for the current frame; moves the ramp one frame on.
@@ -423,17 +472,40 @@ mod tests {
         c.process(&mut quiet, 2, 1e-3);
         assert!((c.gain_db() - 29.72).abs() < 0.01, "still compensating: {} dB", c.gain_db());
 
-        // A peak that cannot have passed the volume: the tap sits before it. Compensation off for good.
+        // W-R1: a single transient block above the threshold must NOT latch tap_before_volume.
         let raw = threshold * 1.001;
-        let mut block = vec![raw; 960];
-        let compared = c.process(&mut block, 2, raw).expect("the peak proves the tap sits before the volume");
+        let mut transient = vec![raw; 960]; // 10 ms stereo
+        assert_eq!(c.process(&mut transient, 2, raw), None, "a single 10 ms spike must not prove a pre-volume tap");
+        assert_eq!(c.tap_after_volume(), None);
+        // Followed by a normal quiet block: candidate counter resets, compensation stays active.
+        let mut quiet_reset = vec![1e-3f32; 960 * 2];
+        c.process(&mut quiet_reset, 2, 1e-3);
+        assert_eq!(c.tap_after_volume(), None);
+        assert!((c.gain_db() - 29.72).abs() < 0.01, "compensation recovers after transient: {} dB", c.gain_db());
+
+        // Sustained peaks (>= TAP_PROOF_MIN_BLOCKS and >= TAP_PROOF_DURATION = 80 ms): the tap sits before volume.
+        let mut compared = None;
+        let mut last_block = Vec::new();
+        for _ in 0..8 {
+            let mut block = vec![raw; 960]; // 10 ms stereo per block -> 8 blocks = 80 ms
+            if let Some(val) = c.process(&mut block, 2, raw) {
+                compared = Some(val);
+                last_block = block;
+                break;
+            }
+        }
+        let compared = compared.expect("sustained peaks over 80 ms prove the tap sits before the volume");
         assert!((compared - factor).abs() < 1e-6, "compared with the volume factor {factor}, got {compared}");
         assert_eq!(c.tap_after_volume(), Some(false));
         assert_eq!(c.conditions().tap_after_volume, Some(false));
-        assert!(peak(&block) <= FULL_SCALE_LIMIT, "the proving block itself is not pushed over full scale");
-        let mut quiet = vec![1e-3f32; 960 * 2];
-        c.process(&mut quiet, 2, 1e-3);
-        assert!(c.gain_db().abs() < 1e-3, "back to 0 dB within 20 ms: {} dB", c.gain_db());
+        let proof_ceiling = db_to_gain(PROOF_CEILING_DBFS);
+        assert!(
+            peak(&last_block) <= proof_ceiling * (1.0 + 1e-5),
+            "the proving block stays under -1 dBFS ({proof_ceiling}), got {}",
+            peak(&last_block)
+        );
+        // After the 5 ms proof ramp finishes within the 10 ms proving block, gain is already back to 0 dB.
+        assert!(c.gain_db().abs() < 1e-3, "back to 0 dB within 5 ms proof ramp: {} dB", c.gain_db());
         c.set_reading(reading(false, -40.0));
         let mut later = vec![1e-3f32; 960 * 2];
         c.process(&mut later, 2, 1e-3);
@@ -441,7 +513,7 @@ mod tests {
         assert!(later.iter().all(|&s| s == 1e-3), "samples pass unchanged");
 
         // A block rendered before a volume decrease (still in the queue) proves nothing: the higher volume
-        // counts for 0.5 s of stream time, then the new one alone.
+        // counts for 0.5 s of stream time, then the new one alone (once sustained).
         let mut c = Compensator::new(RATE);
         c.set_reading(reading(false, -6.0));
         let mut warm = vec![0.2f32; 960];
@@ -450,8 +522,15 @@ mod tests {
         let mut late = vec![0.4f32; 960];
         assert_eq!(c.process(&mut late, 2, 0.4), None, "rendered at -6 dB before the decrease");
         c.advance(u64::from(RATE / 2));
-        let mut loud = vec![0.4f32; 960];
-        assert!(c.process(&mut loud, 2, 0.4).is_some(), "0.5 s later only the new volume counts");
+        let mut proved_after_memory = false;
+        for _ in 0..8 {
+            let mut loud = vec![0.4f32; 960];
+            if c.process(&mut loud, 2, 0.4).is_some() {
+                proved_after_memory = true;
+                break;
+            }
+        }
+        assert!(proved_after_memory, "0.5 s later only the new volume counts once sustained");
 
         // Muted, unknown volume, or a volume where no sample can exceed the threshold: nothing is proven.
         for r in
@@ -459,8 +538,10 @@ mod tests {
         {
             let mut c = Compensator::new(RATE);
             c.set_reading(r);
-            let mut full = vec![1.0f32; 960];
-            assert_eq!(c.process(&mut full, 2, 1.0), None, "{r:?}");
+            for _ in 0..10 {
+                let mut full = vec![1.0f32; 960];
+                assert_eq!(c.process(&mut full, 2, 1.0), None, "{r:?}");
+            }
             assert_eq!(c.tap_after_volume(), None, "{r:?}");
         }
     }
