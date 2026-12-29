@@ -77,6 +77,9 @@ Paste as is:
 Manifest facts the reviewer may check (`packaging/msix/AppxManifest.xml`): `<rescap:Capability
 Name="runFullTrust"/>` comes before `<DeviceCapability Name="microphone"/>` (schema order); deep link
 `uap:Protocol Name="ironmemo"` (sign-in callback); `desktop:StartupTask Enabled="false"`; no other capabilities.
+`<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` in `<Properties>` (uap17 is listed in IgnorableNamespaces;
+MaxVersionTested 10.0.26100.0): on Windows 11 24H2 and later a Store update waits until the app is closed instead of
+closing a recording in progress; required Windows updates and restarts still close the app.
 
 ## 5. Privacy policy and data disclosures
 

@@ -8,7 +8,9 @@
     1. stages target\release\ironmemo-recorder.exe, packaging\msix\AppxManifest.xml (Identity stamped through the
        XML DOM) and packaging\msix\Assets\*.png into <OutDir>\layout-<arch>;
     2. indexes the qualified assets with makepri (resources.pri);
-    3. runs makeappx pack /h SHA256 /d <layout> /p <out.msix>;
+    3. runs makeappx pack /h SHA256 /d <layout> /p <out.msix>, then reads AppxManifest.xml back from the package
+       and refuses (and deletes) a package without uap17:UpdateWhileInUse = defer, uap17 in IgnorableNamespaces
+       and MaxVersionTested 10.0.26100.0 or higher (D143: a Store update must not close a running recorder);
     4. channel Test only: creates a temporary self-signed code-signing certificate in Cert:\CurrentUser\My
        (non-exportable key), signs with signtool /fd SHA256 /sha1 <thumbprint> /s My, exports the PUBLIC
        certificate (.cer, no private key) next to the package, and ALWAYS deletes the certificate together with
@@ -233,6 +235,47 @@ function Assert-PackageContents([string]$MsixPath, [string[]]$Required) {
     return $names.Count
 }
 
+function Assert-DeferredUpdate([string]$MsixPath) {
+    # D143: the manifest inside the package must keep the Store update deferral - exactly one
+    # uap17:UpdateWhileInUse = defer in Properties, uap17 declared and ignorable (older Windows skips it), and every
+    # MaxVersionTested at 10.0.26100.0 or higher (below that Windows treats uap17 as inapplicable and ignores it).
+    # Returns the MaxVersionTested it checked.
+    $uap17 = 'http://schemas.microsoft.com/appx/manifest/uap/windows10/17'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $doc = New-Object System.Xml.XmlDocument
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($MsixPath)
+    try {
+        $entry = $zip.GetEntry('AppxManifest.xml')
+        if (-not $entry) { throw "the package has no AppxManifest.xml" }
+        $stream = $entry.Open()
+        try { $doc.Load($stream) } finally { $stream.Dispose() }
+    } finally {
+        $zip.Dispose()
+    }
+    $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('m', $FoundationNs)
+    $ns.AddNamespace('u17', $uap17)
+    $defer = @($doc.SelectNodes('/m:Package/m:Properties/u17:UpdateWhileInUse', $ns))
+    if ($defer.Count -ne 1 -or $defer[0].InnerText -cne 'defer') {
+        throw "the packed manifest needs exactly one uap17:UpdateWhileInUse = defer inside Properties (D143)"
+    }
+    $root = $doc.DocumentElement
+    $ignorable = @($root.GetAttribute('IgnorableNamespaces') -split '\s+' | Where-Object { $_ })
+    if ($root.GetNamespaceOfPrefix('uap17') -ne $uap17 -or $ignorable -notcontains 'uap17') {
+        throw "the packed manifest must declare uap17 as $uap17 and list it in IgnorableNamespaces (D143)"
+    }
+    $families = @($doc.SelectNodes('/m:Package/m:Dependencies/m:TargetDeviceFamily', $ns))
+    if ($families.Count -eq 0) { throw "the packed manifest has no TargetDeviceFamily" }
+    foreach ($family in $families) {
+        $tested = $family.GetAttribute('MaxVersionTested')
+        $parsed = $null
+        if (-not [version]::TryParse($tested, [ref]$parsed) -or $parsed -lt [version]'10.0.26100.0') {
+            throw "the packed manifest has MaxVersionTested '$tested'; below 10.0.26100.0 Windows ignores uap17:UpdateWhileInUse (D143)"
+        }
+    }
+    return $families[0].GetAttribute('MaxVersionTested')
+}
+
 $exitCode = 0
 try {
     $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -321,6 +364,9 @@ try {
     if ($extraPri.Count -gt 0) { throw "makepri wrote unexpected files: $($extraPri.Name -join ', ')" }
 
     Invoke-Tool $tools.makeappx @('pack', '/h', 'SHA256', '/d', $layout, '/p', $msixPath, '/o') 'makeappx'
+    # Checked before signing; a package that would let an update close a running recorder is not left behind.
+    try { $testedChecked = Assert-DeferredUpdate $msixPath } catch { Remove-Item -LiteralPath $msixPath -Force -ErrorAction SilentlyContinue; throw }
+    Write-Step "manifest    : packed AppxManifest.xml has uap17:UpdateWhileInUse = defer, MaxVersionTested $testedChecked (D143)"
     $required = @('AppxManifest.xml', 'AppxBlockMap.xml', '[Content_Types].xml', $ExeName, 'resources.pri')
 
     if ($Channel -eq 'Test') {

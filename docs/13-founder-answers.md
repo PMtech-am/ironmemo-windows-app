@@ -333,7 +333,20 @@ Realtek (комментарий в issue #9 от 2026-12-28 13:56 UTC: `TWO-OUTP
   закрыть работающее MSIX-приложение ради обновления, если пакет не просит отложить его: элемент
   `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` в `<Properties>` манифеста (Windows 11 24H2, сборка 26100
   и новее; ради обязательных обновлений самой Windows и перезагрузки приложение всё равно закрывается). Добавить в
-  `packaging/msix` до первой отправки в Store и проверить сборку пакета.
+  `packaging/msix` до первой отправки в Store и проверить сборку пакета. **Сделано 2026-12-29 (D143): элемент в
+  манифесте, `MaxVersionTested` не ниже 10.0.26100.0 (ниже Windows элемент не читает); его проверяют ворота
+  `check-msix-manifest.mjs` и сама сборка: пакет без элемента `build-msix.ps1` удаляет и падает.**
+- Проверить отложенное обновление на настоящей установке из Store (D143), когда будет аккаунт Partner Center: на
+  Windows 11 24H2 или новее поставить версию из Store, начать запись, выпустить следующую версию и убедиться, что
+  запись не оборвалась, а обновление встало после выхода из программы или перезагрузки. Что смотреть:
+  `Get-AppxPackageManifest` у установленного пакета (элемент на месте); событие 638 «Force update deferred by
+  package: true» в журнале Microsoft-Windows-AppXDeploymentServer/Operational; нет события 216 «Declared namespace …
+  is inapplicable» в Microsoft-Windows-AppxPackaging/Operational. Сообщение MicrosoftDocs/winrt-related #410 (на 25H2
+  элемент «не действует») не подтверждено; вероятная причина — низкий `MaxVersionTested` у автора.
+- Подсказка «перезапустить для обновления» (D143): программа живёт в трее и может не закрываться неделями, а
+  отложенное обновление встаёт только после выхода из неё или перезагрузки. Когда программа простаивает (не пишет и
+  не отправляет), спросить Store через StoreContext, есть ли обновление, и предложить полный перезапуск (не скрытие в
+  трей). Код только для канала B.
 
 ## 9. Новые вопросы основателю
 
@@ -353,6 +366,13 @@ Realtek (комментарий в issue #9 от 2026-12-28 13:56 UTC: `TWO-OUTP
     письма; шага «принимаю условия» в коде входа нет, согласие на рекламу записывается как «неизвестно». Окно сейчас
     показывает под строкой про новый аккаунт ссылки на Условия и Политику, без слов о согласии и без галочки. Нужен текст от юриста и решение: А) строка «Продолжая, вы принимаете Условия и Политику
     конфиденциальности» со ссылками; Б) попросить Виктора добавить шаг принятия условий на сервере.
+42. **Пакет из Store и Windows 11 до 24H2 (D143).** Пакет MSIX просит отложить обновление из Store, пока программа
+    работает, но это действует только на Windows 11 24H2 (сборка 26100) и новее; на 21H2–23H2 обновление из Store
+    по-прежнему может закрыть программу и оборвать запись. Все версии Windows 11 до 24H2 уже не получают обновлений
+    безопасности (Home и Pro 23H2 — с ноября 2025, Enterprise и Education 23H2 — с ноября 2026; страницы жизненного
+    цикла Microsoft, открыты 29.12.2026). А) оставить `MinVersion` 10.0.22000.0, как сейчас; Б) поднять до
+    10.0.26100.0: из Store программу поставят только 24H2 и новее, остальным — установщики NSIS и MSI с сайта.
+    Рекомендую Б: пакет в Store ещё не выходил, поменять сейчас ничего не стоит.
 
 ## 10. Источники
 
@@ -372,3 +392,10 @@ Realtek (комментарий в issue #9 от 2026-12-28 13:56 UTC: `TWO-OUTP
 | [Microsoft Learn: Disabling the Default Ducking Experience (обновлено 11.03.2025)](https://learn.microsoft.com/en-us/windows/win32/coreaudio/disabling-the-ducking-experience) | T1 | 26.12.2026 | `SetDuckingPreference` выводит из приглушения только сессию, которая его вызвала; действует после перезапуска потока |
 | [Форум Kaspersky: PDM Trojan Win 32 generic](https://forum.kaspersky.com/topic/pdm-trojan-win-32-generic-50370/) | T4 | 26.12.2026 | подсказка: `PDM` — срабатывание на подозрительное действие программы, возможна ложная тревога |
 | Код сервера в GitLab (только чтение): iron-note-backend `bf019fbe`, stapel-recordings `44182c0`, stapel-auth `352623b` | T1 | 26.12.2026 | ответы раздела 3 и вопросы раздела 4 |
+| [Microsoft Learn: uap17:UpdateWhileInUse (обновлено 17.06.2026)](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap17-updatewhileinuse) | T1 | 29.12.2026 | родитель `Properties`; Windows 11 24H2 (сборка 26100) и новее; с `defer` обновление ждёт перезапуска программы или перезагрузки, ради обязательных обновлений Windows программа закрывается всё равно |
+| [microsoft/terminal PR #18252](https://github.com/microsoft/terminal/pull/18252) | T1 | 28.12.2026 | элемент из нового пространства имён действует только с `MaxVersionTested` не ниже сборки, где оно появилось |
+| [PowerShell/PowerShell issue #28272](https://github.com/PowerShell/PowerShell/issues/28272) | T2 | 29.12.2026 | сборка 26300: без элемента обновление из Store закрыло pwsh (события 638 и 9643 в AppXDeploymentServer/Operational), Windows Terminal с `defer` обновление отложил; закрыт PR #28275 |
+| [microsoft/WindowsAppSDK issue #6797](https://github.com/microsoft/WindowsAppSDK/issues/6797) | T2 | 29.12.2026 | проба на сборке 26200: с `defer` обновление отклонено (0x80073D02, событие 638 «… true»), процесс не закрыт |
+| [MicrosoftDocs/winrt-related issue #410](https://github.com/MicrosoftDocs/winrt-related/issues/410) | T3 | 28.12.2026 | на 25H2 (26200.7623) элемент «не действует», uap17 пропущен; `MaxVersionTested` автора не указан |
+| [Microsoft Lifecycle: Windows 11 Home and Pro (обновлено 29.09.2026)](https://learn.microsoft.com/en-us/lifecycle/products/windows-11-home-and-pro) | T1 | 29.12.2026 | 23H2 — до 12.11.2025, 24H2 — до 14.10.2026, 25H2 — до 13.10.2027 |
+| [Microsoft Lifecycle: Windows 11 Enterprise and Education (обновлено 06.10.2026)](https://learn.microsoft.com/en-us/lifecycle/products/windows-11-enterprise-and-education) | T1 | 29.12.2026 | 23H2 — до 11.11.2026, 24H2 — до 13.10.2027 |

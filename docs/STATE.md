@@ -1,8 +1,34 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-28 18:26 local (UTC-05:00).
+Updated: 2026-12-29 08:48 local (UTC-05:00).
 
 ## Last finished stage
+MSIX deferred update, 2026-12-28/29 (decision D143, the follow-up of D139 for channel B, founder decision В8; founder
+question 42). The MSIX manifest declares `xmlns:uap17`, lists uap17 in IgnorableNamespaces and sets
+`<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` in Properties: on Windows 11 24H2 (build 26100) and later a
+Store update waits until the app is closed or the PC restarts instead of closing a running recording; required Windows
+updates and restarts still close the app (D34 seals the recording on WM_ENDSESSION); Windows 11 before 24H2 skips the
+element. MinVersion stays 10.0.22000.0 (question 42 asks the founder about 10.0.26100.0: every Windows 11 version
+before 24H2 is out of servicing) and MaxVersionTested 10.0.26100.0, which must not drop: below the build that brought
+uap17, Windows treats the namespace as inapplicable and ignores the element (makeappx 10.0.26100.9457 says so for
+10.0.22000.0; microsoft/terminal PR #18252). scripts/gates/check-msix-manifest.mjs checks the namespace, the ignorable
+entry, one element inside Properties, the value defer and MaxVersionTested >= 10.0.26100.0 (GATE CONTROLS OK 15/15);
+packaging/msix/build-msix.ps1 reads the manifest back from the packed .msix before signing and deletes a package
+without it (BUILD CHECK CONTROLS OK 9/9; an end-to-end build without the element: exit 1, no package left, the
+template restored byte for byte). A Store-channel build passed (MSIX BUILT, 7391219 bytes). Second opinion, simple
+panel: 9 of 13 channels answered (7 families), $0.0659; all 7 families kept the XML and MaxVersionTested
+10.0.26100.0. Docs: QUESTIONS.md (D143, the В8 row, question 42), docs/13 sections 8, 9 and 10, STATUS.md section 5,
+PACKAGING.md section 3, packaging/README.md section 2, docs/ms-store-submission-pack.md, FINAL-REPORT section 9. Not
+verified: a real Store install and update on 24H2 or later (no Store account yet; docs/13 section 8 lists what to look
+at). Logs and scripts: D:\CLAUDE PROJECT\Temp\ironmemo-win\msix-defer-check\ and
+D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\msix-defer-*.
+Full verification 08:49-08:54 on 018ecb0 plus this round's change
+(D:\CLAUDE PROJECT\Temp\ironmemo-win\verify-msix-defer\summary.log): 38 steps, all exit 0 - workspace 465 passed / 0 failed / 21
+ignored, the shell without the engine 174, clippy x3, round and required tests, fmt, freeze, IPC, workflow, the MSIX
+gate and its two control sets, secrets, UI-OK, the network self-test, eol 0; the end-to-end build without the element
+again failed as it must (BUILD NEGATIVE CONTROL OK, 08:48). Not re-run: the hardware suites and the root ledger (R5
+plays sound; a new yes is needed).
+
 Git order and review gaps, 2026-12-28 (the founder's brief of 2026-12-28 with the [SYNC] issues ironmemo-windows-app#24
 and ironmemo-macos-app#13; split by message with the session «IronMemo macOS приложение», which took all macOS work,
 so this session did only Windows; decisions D138-D142). PR #25 (founder decisions В1-В4 and В8 of issue #24) was
@@ -179,7 +205,8 @@ installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca78
 -> 53f841d (founder-answers STATE and FINAL-REPORT)
 -> Hardening v2 (another orchestrator, W-R1..W-R9): 944a3e2 (STATUS.md) -> 37b37fe (docs/15) -> 9737aab -> 6eec59f -> ee380cb -> 29c5466 -> 58b3784 -> 2bfc1b0 -> c160cd9 -> 072a8a0 -> 5296b72
 -> PR #25 (founder decisions В1-В4, В8): 6fa05e1 -> 3b91630 -> d442840 -> 4d05471 -> c23afbc -> b154bbc -> 53ae764 -> e20cc51 (merge)
--> git order and review gaps D138-D142 (this commit).
+-> git order and review gaps D138-D142: 018ecb0
+-> MSIX deferred update D143 (this commit).
 After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (account PMtech-am), created
 2026-12-24 at the founder's request and public since then (found on 2026-12-28: GitHub gives 2026-12-24T15:05:20Z for
@@ -205,6 +232,7 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 | .unlazy/review-hardening/GATES.md (round 2026-12-25) | G3 (30 languages), G4 (icons), G5 (triage) pass by command; G1, G2, G6-G9 close with gate-check after this commit is pushed |
 | .unlazy/founder-answers/GATES.md (round 2026-12-26) | G1, G3-G6, G8 pass by command; G7, G9, G11 manual with evidence (full verification, paid CI runs, live attack); G2 unmet (wp-a G5: a second audio output, founder step; the test itself passed on 2026-12-28 with a Bluetooth headset as the second output, issue #9 comment, but the ledger was not re-run); G10 unmet (release for Viktor waits for the founder's three answers); G12-G14 close with gate-check after this commit is pushed |
 | git order and review gaps (2026-12-28) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\verify-review-gaps-claude.sh (36 steps, all exit 0, 18:05-18:11) and gs-negative-abort.py (NEGATIVE CONTROL OK); the root ledger was not re-run (R5 plays sound: ask first) |
+| MSIX deferred update (2026-12-28/29) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\msix-defer-gate-controls.py (GATE CONTROLS OK 15/15), msix-defer-buildcheck-controls.ps1 (BUILD CHECK CONTROLS OK 9/9), msix-defer-build-negative.py (BUILD NEGATIVE CONTROL OK) the Store-channel build (MSIX BUILT) and verify-msix-defer.sh (38 steps, all exit 0, 08:49-08:54); the root ledger was not re-run (R5 plays sound: ask first) |
 
 ## Next action
 1. Founder: the repository is public since its creation (2026-12-24): keep it public or make it private (on GitHub
@@ -217,8 +245,9 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
    (issue #9; its two-output test passed on 2026-12-28).
 3. Founder: the Kaspersky exclusion for cargo.exe (answer 9 B; docs/13 section 5.1; builds use toolchain 1.101.0
    meanwhile). Lawyer: the Terms for other markets (answer 3 B) and the wording of the consent sentence (В3).
-4. Viktor: docs/13 section 4, questions 1-24 (issue #7). Unanswered founder questions 6, 8, 11, 12, 25-28. Backlog:
-   docs/13 section 8 (answer 31, the MSIX deferred update of D139 and others).
+4. Viktor: docs/13 section 4, questions 1-24 (issue #7). Unanswered founder questions 6, 8, 11, 12, 25-28 and 42
+   (MinVersion of the Store package, D143). Backlog: docs/13 section 8 (answer 31, the check of the MSIX deferred update
+   on a real Store install and the idle restart-to-update prompt of D143, and others).
 5. After any later change to code or installers: re-run the affected leaf, then the root ledger through
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a
    mismatch). Its log must start with `start HH:MM:SS on <sha>` and end with `ROOT_EXIT=<n> end HH:MM:SS`
@@ -234,9 +263,12 @@ check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio r
 docs/09-audio-review.md); D36-D41 backend review (QUESTIONS.md, docs/10-backend-review.md); D42-D48 review of the
 backend fixes (G3); D49-D50 code style and the synthetic lockstep; D51-D68 second audio round
 (docs/11-audio-quality-review.md, AUDIO-POLICY.md); D69-D81 fixes from the second opinion G4 (uploads and the account
-D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142.
+D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142; D143 the MSIX package defers a Store update while the app runs, 2026-12-29 (QUESTIONS.md, docs/13 sections 8 and 9).
 
 ## Key facts
+- MSIX manifest (D143): MaxVersionTested stays 10.0.26100.0 or higher, or Windows treats uap17 as inapplicable and
+  silently ignores `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>`; the gate and build-msix.ps1 refuse a
+  lower value. The order inside Properties is free (xs:all in the SDK 26100 schema).
 - ureq 3.6: TlsProvider::NativeTls + RootCerts::PlatformVerifier (Rustls not compiled in).
 - Kaspersky: [profile.release.build-override] strip=false/debug-assertions/overflow-checks keeps release builds alive.
 - The shell transport collapses double backslashes in Bash heredocs: write Python edit scripts with the Write tool.

@@ -92,12 +92,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps
 4. строит `resources.pri` (`makepri`), чтобы `Assets\Square44x44Logo.png` и другие ссылки манифеста
    разрешались в файлы нужного масштаба;
 5. `makeappx pack /h SHA256 /d <layout> /p <out>.msix`;
-6. канал Test: создаёт временный самоподписанный сертификат `CN=Oxford Construction LLC TEST` в
+6. читает `AppxManifest.xml` из готового `.msix`; если в `<Properties>` нет ровно одного
+   `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>`, `uap17` не указан в `IgnorableNamespaces` или
+   `MaxVersionTested` ниже 10.0.26100.0, удаляет пакет и падает (D143: обновление из Store не должно обрывать идущую
+   запись);
+7. канал Test: создаёт временный самоподписанный сертификат `CN=Oxford Construction LLC TEST` в
    `Cert:\CurrentUser\My` (ключ неэкспортируемый), подписывает `signtool sign /fd SHA256 /sha1 <отпечаток> /s My`,
    кладёт рядом только публичную часть (`.cer`) и **всегда** удаляет сертификат вместе с ключом в блоке
    `finally` (проверяет, что контейнера ключа больше нет). PFX не создаётся, в Root / TrustedPeople и в хранилища
    LocalMachine ничего не добавляется;
-7. печатает `MSIX BUILT <полный путь>.msix <размер> bytes` (или `MSIX BUILD FAILED: …` и код 1).
+8. печатает `MSIX BUILT <полный путь>.msix <размер> bytes` (или `MSIX BUILD FAILED: …` и код 1).
 
 **Только для тестов (канал C):** такой MSIX подписан одноразовым сертификатом, которого больше нет; каждая
 сборка — новый сертификат. Чтобы поставить его на машину тестера, администратор этой машины сам
@@ -113,6 +117,9 @@ identity в Partner Center. Пакет не подписывается: Store п
 `ironmemo` и автозапуск объявлены в манифесте; автозапуск `Enabled="false"`); удаление пакета стирает его
 AppData; апдейтер приложения в MSIX выключен (обновляет Store); `MinVersion` = Windows 11 (10.0.22000.0),
 потому что MSIX не может нести установщик WebView2, а в Windows 11 он встроен.
+На Windows 11 24H2 и новее обновление из Store ждёт, пока программа закроется
+(`<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>`, D143); обязательные обновления Windows и перезагрузка
+закрывают её всё равно. `MaxVersionTested` не опускать ниже 10.0.26100.0: тогда Windows молча пропускает этот элемент.
 
 Картинки: `python -I packaging/msix/make-assets.py` перегенерирует `Assets\` из иконки 1024 px;
 `--check` сравнивает с закоммиченными по пикселям и падает, если они устарели. PNG закоммичены, поэтому

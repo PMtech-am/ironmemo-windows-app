@@ -17,14 +17,20 @@
   - the ironmemo deep link and the startup task are declared in the manifest because registry writes to HKCU
     from inside an MSIX are virtualized;
   - the startup task is disabled by default (autostart OFF); the app may request it only after the user agrees;
-  - removing the package deletes its virtualized AppData.
+  - removing the package deletes its virtualized AppData;
+  - uap17:UpdateWhileInUse = defer (D143): on Windows 11 24H2 (build 26100) and later an app update from the Store
+    waits until the app restarts or the PC reboots instead of closing a running recorder mid-call; required
+    Windows updates and reboots still close it. Older Windows ignores the element because uap17 is listed in
+    IgnorableNamespaces. MaxVersionTested must stay 10.0.26100.0 or higher: below that Windows treats the uap17
+    namespace as inapplicable and silently ignores the element.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap desktop rescap">
+  xmlns:uap17="http://schemas.microsoft.com/appx/manifest/uap/windows10/17"
+  IgnorableNamespaces="uap desktop rescap uap17">
 
   <Identity
     Name="OxfordConstructionLLC.IronMemoRecorder"
@@ -37,6 +43,7 @@
     <PublisherDisplayName>Oxford Construction LLC</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <Description>Records your microphone and one meeting app, then uploads to IronMemo.</Description>
+    <uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>
   </Properties>
 
   <Dependencies>

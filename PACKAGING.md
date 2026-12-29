@@ -45,8 +45,14 @@ npm run tauri build
   виртуализуются, поэтому deep link и автозапуск — только через манифест).
 - Порядок в `<Capabilities>`: сначала `<rescap:Capability Name="runFullTrust" />`, затем
   `<DeviceCapability Name="microphone" />`.
+- В `<Properties>`: `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` (D143); `uap17` объявлен в `<Package>` и
+  указан в `IgnorableNamespaces`. На Windows 11 24H2 (сборка 26100) и новее обновление из Store ждёт, пока программа
+  закроется или ПК перезагрузится, и не обрывает запись; обязательные обновления Windows и перезагрузка закрывают её
+  всё равно; Windows 11 до 24H2 элемент пропускает. `MaxVersionTested` — не ниже 10.0.26100.0: ниже Windows считает
+  uap17 неприменимым и молча пропускает элемент. Это проверяют ворота `scripts/gates/check-msix-manifest.mjs` и сам
+  `build-msix.ps1` (читает манифест из готового пакета и не оставляет пакет без элемента).
 - Скрипт `packaging/msix/build-msix.ps1`: собрать staging из `target\release` + иконки `Square*Logo.png`,
-  `StoreLogo.png` → `makepri` (`resources.pri`) → `makeappx pack /h SHA256 /d <staging> /p <out>.msix` → для
+  `StoreLogo.png` → `makepri` (`resources.pri`) → `makeappx pack /h SHA256 /d <staging> /p <out>.msix` → проверка `AppxManifest.xml` внутри пакета (D143) → для
   канала C подпись `signtool sign /fd SHA256 /sha1 <отпечаток> /s My` тестовым сертификатом (`/tr <TSA> /td SHA256`
   только с `-TimestampUrl`). Сертификат одноразовый: `New-SelfSignedCertificate` создаёт его в
   `Cert:\CurrentUser\My` с неэкспортируемым ключом (`-KeyExportPolicy NonExportable`). Рядом с пакетом
