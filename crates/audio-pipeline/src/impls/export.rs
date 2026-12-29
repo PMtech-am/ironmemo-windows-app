@@ -6,6 +6,12 @@
 //! encoder lookahead from segment 0 and the end-of-stream granule trims the stream to the recorded duration.
 //! The `.wav` export decodes that stream to 48 kHz 16-bit stereo of exactly the recorded duration.
 //!
+//! None of them holds the recording in memory (D144, founder answer 31). A plan pass reads the segments one at a
+//! time, checks each against its stored SHA-256 and keeps only what the header needs (pre-skip, durations, the
+//! compaction cuts) and each segment's digest; the write pass reads them again one at a time, each still the file
+//! the plan pass read, and streams the kept packets into the file. The largest buffer is one segment (at most
+//! [`crate::SEGMENT_SECONDS_MAX`] seconds), whatever the length of the recording.
+//!
 //! Silence compaction (upload copy only, the local files are never touched): every pause of at least
 //! [`SILENCE_COMPACT_MIN_MS`] between speech spans keeps [`SILENCE_COMPACT_KEEP_MS`] (half before, half
 //! after) and loses the whole Opus packets in between. Bookmarks are remapped onto the shorter timeline and
@@ -43,7 +49,7 @@ pub const TAG_COMPACTED: &str = "IRONMEMO_COMPACTED";
 /// Tag: duration of the copy in ms.
 pub const TAG_DURATION_MS: &str = "IRONMEMO_DURATION_MS";
 
-/// Audio packets of a whole recording.
+/// Audio packets of a whole recording, all in memory ([`read_recording`]; tests and tools only).
 #[derive(Debug, Clone)]
 pub struct RecordingPackets {
     /// The recording row.
@@ -69,31 +75,34 @@ fn ogg_err(e: impl std::fmt::Display) -> PipelineError {
 /// Start of the storage error a segment gives when it no longer matches its stored SHA-256 (D94).
 pub(crate) const INTEGRITY_ERROR_PREFIX: &str = "integrity check failed: ";
 
-/// True for the error [`read_recording`] returns when a segment fails its checksum (D94); retrying cannot help.
+/// True for the error reading a segment returns when the segment fails its checksum (D94); retrying cannot help.
 pub(crate) fn is_integrity_error(e: &PipelineError) -> bool {
     matches!(e, PipelineError::Storage(m) if m.starts_with(INTEGRITY_ERROR_PREFIX))
 }
 
-/// Compare a sealed segment's bytes with the SHA-256 stored when it was sealed or repaired (D94). Both store the hash
+fn segment_file_name(seg: &SegmentMeta) -> String {
+    seg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Compare a sealed segment's SHA-256 with the one stored when it was sealed or repaired (D94). Both store the hash
 /// of the final file (`SegmentWriter::seal` after `sync_all`, `repair_segment` after the repair), so any difference
 /// means the file changed on disk afterwards, even when every Ogg page still has a valid CRC.
-fn verify_segment(seg: &SegmentMeta, data: &[u8]) -> Result<()> {
+fn verify_segment(seg: &SegmentMeta, digest: &[u8; 32]) -> Result<()> {
     let Some(stored) = seg.sha256_hex.as_deref() else {
         return Ok(());
     };
-    if sha256_hex(data).eq_ignore_ascii_case(stored) {
+    if hex::encode(digest).eq_ignore_ascii_case(stored) {
         return Ok(());
     }
-    let name = seg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Err(PipelineError::Storage(format!(
-        "{INTEGRITY_ERROR_PREFIX}segment {} ({name}) does not match the checksum stored when it was recorded; the file was changed or damaged on disk",
-        seg.index
+        "{INTEGRITY_ERROR_PREFIX}segment {} ({}) does not match the checksum stored when it was recorded; the file was changed or damaged on disk",
+        seg.index,
+        segment_file_name(seg)
     )))
 }
 
-/// Read the audio packets of every sealed segment with an independent Ogg reader (CRC-checked) after checking each
-/// file against its stored SHA-256 (D94).
-pub fn read_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<RecordingPackets> {
+/// The recording row and its segment rows, refused when there is no audio or a segment is still open.
+fn sealed_segments(outbox: &dyn Outbox, recording_id: &str) -> Result<(RecordingInfo, Vec<SegmentMeta>)> {
     let info = outbox.get_recording(recording_id)?.ok_or_else(|| PipelineError::NotFound(format!("recording {recording_id}")))?;
     let segments = outbox.segments(recording_id)?;
     if segments.is_empty() {
@@ -102,6 +111,67 @@ pub fn read_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<Recordi
     if let Some(open) = segments.iter().find(|s| !s.sealed) {
         return Err(PipelineError::InvalidState(format!("segment {} is still open; repair the recording first", open.index)));
     }
+    Ok((info, segments))
+}
+
+/// One item of a segment file, in file order.
+enum SegmentItem {
+    /// The segment's `OpusHead` (channel count already checked): its pre-skip.
+    Head(u16),
+    /// One audio packet and its decoder output samples.
+    Audio { data: Vec<u8>, samples: u32 },
+}
+
+/// Read one sealed segment whole, check it against the SHA-256 stored when it was sealed or repaired (D94) and, when
+/// `expected` is given, against the digest an earlier pass saw; then hand its items to `on_item` in file order, read
+/// with an independent, CRC-checked Ogg reader. A segment holds at most [`crate::SEGMENT_SECONDS_MAX`] seconds of
+/// audio, so this is the largest buffer an export holds. Returns the segment's SHA-256.
+fn read_segment(seg: &SegmentMeta, expected: Option<&[u8; 32]>, mut on_item: impl FnMut(SegmentItem) -> Result<()>) -> Result<[u8; 32]> {
+    let data = fs::read(&seg.path)?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&Sha256::digest(&data));
+    verify_segment(seg, &digest)?;
+    if expected.is_some_and(|seen| *seen != digest) {
+        // Only possible for a segment row without a stored hash: with one, `verify_segment` refused the change above.
+        return Err(PipelineError::Storage(format!(
+            "segment {} ({}) changed on disk while this file was being assembled; try again",
+            seg.index,
+            segment_file_name(seg)
+        )));
+    }
+    let mut reader = ogg::reading::PacketReader::new(Cursor::new(data));
+    let mut n = 0usize;
+    while let Some(packet) = reader.read_packet().map_err(ogg_err)? {
+        match n {
+            0 => {
+                let head = OpusHead::parse(&packet.data)?;
+                if u16::from(head.channels) != OUTPUT_CHANNELS {
+                    return Err(PipelineError::Format(format!("segment {} has {} channels", seg.index, head.channels)));
+                }
+                on_item(SegmentItem::Head(head.pre_skip))?;
+            }
+            1 => {
+                OpusTags::parse(&packet.data)?;
+            }
+            _ => {
+                let samples = packet_samples(&packet.data)?;
+                on_item(SegmentItem::Audio { data: packet.data, samples })?;
+            }
+        }
+        n += 1;
+    }
+    if n < 2 && seg.duration_samples > 0 {
+        return Err(PipelineError::Format(format!("segment {} lacks its headers", seg.index)));
+    }
+    Ok(digest)
+}
+
+/// Read the audio packets of every sealed segment into memory, each segment checked against its stored SHA-256
+/// (D94) and read with an independent, CRC-checked Ogg reader. The whole recording ends up in memory, so the copy,
+/// the exports and the decode never call this (they read one segment at a time); it stays for tests and tools that
+/// want the packets themselves.
+pub fn read_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<RecordingPackets> {
+    let (info, segments) = sealed_segments(outbox, recording_id)?;
     let mut out = RecordingPackets {
         info,
         packets: Vec::new(),
@@ -112,34 +182,20 @@ pub fn read_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<Recordi
         remote_rate: segments[0].remote_sample_rate,
     };
     for (i, seg) in segments.iter().enumerate() {
-        let data = fs::read(&seg.path)?;
-        verify_segment(seg, &data)?;
-        let mut reader = ogg::reading::PacketReader::new(Cursor::new(data));
-        let mut n = 0usize;
-        while let Some(packet) = reader.read_packet().map_err(ogg_err)? {
-            match n {
-                0 => {
-                    let head = OpusHead::parse(&packet.data)?;
-                    if u16::from(head.channels) != OUTPUT_CHANNELS {
-                        return Err(PipelineError::Format(format!("segment {} has {} channels", seg.index, head.channels)));
-                    }
+        read_segment(seg, None, |item| {
+            match item {
+                SegmentItem::Head(pre_skip) => {
                     if i == 0 {
-                        out.pre_skip = head.pre_skip;
+                        out.pre_skip = pre_skip;
                     }
                 }
-                1 => {
-                    OpusTags::parse(&packet.data)?;
-                }
-                _ => {
-                    out.packet_samples.push(packet_samples(&packet.data)?);
-                    out.packets.push(packet.data);
+                SegmentItem::Audio { data, samples } => {
+                    out.packet_samples.push(samples);
+                    out.packets.push(data);
                 }
             }
-            n += 1;
-        }
-        if n < 2 && seg.duration_samples > 0 {
-            return Err(PipelineError::Format(format!("segment {} lacks its headers", seg.index)));
-        }
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -208,37 +264,105 @@ fn silence_drops(spans: &[SpeechSpan], duration: u64) -> Vec<(u64, u64)> {
     drops
 }
 
-/// Packet-aligned plan: indices of the packets to drop and the resulting map.
-fn plan_compaction(rec: &RecordingPackets, spans: &[SpeechSpan]) -> (Vec<bool>, CompactionMap) {
-    let drops = silence_drops(spans, rec.duration_samples);
-    let mut keep = vec![true; rec.packets.len()];
-    let mut map = CompactionMap::default();
-    if drops.is_empty() {
-        return (keep, map);
+/// Packet-aligned compaction plan, one packet at a time in stream order: a packet is dropped when it lies wholly
+/// inside a wanted removal, and dropped neighbours merge into one cut. The plan pass runs it to learn the cuts the
+/// header needs; the write pass runs it again over the same packets and gets the same decisions without one stored
+/// flag per packet.
+struct Compactor<'a> {
+    drops: &'a [(u64, u64)],
+    next: usize,
+    pos: i64,
+    map: CompactionMap,
+}
+
+impl<'a> Compactor<'a> {
+    fn new(drops: &'a [(u64, u64)], pre_skip: u16) -> Self {
+        Self { drops, next: 0, pos: -i64::from(pre_skip), map: CompactionMap::default() }
     }
-    let lookahead = i64::from(rec.pre_skip);
-    let mut pos = -lookahead;
-    let mut d = 0usize;
-    for (i, &n) in rec.packet_samples.iter().enumerate() {
-        let start = pos;
-        let end = pos + i64::from(n);
-        pos = end;
-        while d < drops.len() && (drops[d].1 as i64) <= start {
-            d += 1;
+
+    /// Whether the next packet, `n` decoder samples long, stays in the copy.
+    fn keep(&mut self, n: u32) -> bool {
+        if self.next >= self.drops.len() {
+            return true;
         }
-        let Some(&(a, b)) = drops.get(d) else {
-            break;
+        let start = self.pos;
+        let end = start + i64::from(n);
+        self.pos = end;
+        while self.next < self.drops.len() && (self.drops[self.next].1 as i64) <= start {
+            self.next += 1;
+        }
+        let Some(&(a, b)) = self.drops.get(self.next) else {
+            return true;
         };
         if start >= a as i64 && end <= b as i64 {
-            keep[i] = false;
             let s = start as u64;
-            match map.cuts.last_mut() {
+            match self.map.cuts.last_mut() {
                 Some(last) if last.0 + last.1 == s => last.1 += u64::from(n),
-                _ => map.cuts.push((s, u64::from(n))),
+                _ => self.map.cuts.push((s, u64::from(n))),
             }
+            return false;
         }
+        true
     }
-    (keep, map)
+}
+
+/// What the plan pass learned about a recording; the write pass needs nothing else.
+struct CopyPlan {
+    info: RecordingInfo,
+    segments: Vec<SegmentMeta>,
+    /// SHA-256 of each segment as the plan pass read it.
+    digests: Vec<[u8; 32]>,
+    /// Encoder lookahead (pre-skip of the joined stream).
+    pre_skip: u16,
+    /// Recorded samples (sum of the sealed segment durations).
+    duration_samples: u64,
+    mic_rate: u32,
+    remote_rate: u32,
+    /// Wanted removals; empty without compaction.
+    drops: Vec<(u64, u64)>,
+    map: CompactionMap,
+}
+
+/// Plan pass: check and parse every segment once, one at a time, keeping only the digests, the pre-skip and the
+/// compaction cuts. Every check of the old whole-recording read happens here, before anything is written.
+fn plan_copy(outbox: &dyn Outbox, recording_id: &str, compaction: bool) -> Result<CopyPlan> {
+    let (info, segments) = sealed_segments(outbox, recording_id)?;
+    let duration_samples: u64 = segments.iter().map(|s| s.duration_samples).sum();
+    let drops = if compaction { silence_drops(&outbox.speech_spans(recording_id)?, duration_samples) } else { Vec::new() };
+    let mut pre_skip = 0u16;
+    let mut digests = Vec::with_capacity(segments.len());
+    let map = {
+        // Created at the first audio packet: by then the pre-skip of segment 0 is known.
+        let mut compactor: Option<Compactor<'_>> = None;
+        for (i, seg) in segments.iter().enumerate() {
+            let digest = read_segment(seg, None, |item| {
+                match item {
+                    SegmentItem::Head(p) => {
+                        if i == 0 {
+                            pre_skip = p;
+                        }
+                    }
+                    SegmentItem::Audio { samples, .. } => {
+                        compactor.get_or_insert_with(|| Compactor::new(&drops, pre_skip)).keep(samples);
+                    }
+                }
+                Ok(())
+            })?;
+            digests.push(digest);
+        }
+        compactor.map(|c| c.map).unwrap_or_default()
+    };
+    Ok(CopyPlan {
+        mic_rate: segments[0].mic_sample_rate,
+        remote_rate: segments[0].remote_sample_rate,
+        info,
+        segments,
+        digests,
+        pre_skip,
+        duration_samples,
+        drops,
+        map,
+    })
 }
 
 /// Deterministic stream serial of a recording's copies (same input, same bytes, same SHA-256).
@@ -253,16 +377,18 @@ struct WrittenCopy {
     duration_samples: u64,
 }
 
-/// Write the single-stream copy of `rec` to `path` (through `<path>.part` and a rename).
-fn write_copy(rec: &RecordingPackets, keep: &[bool], map: &CompactionMap, path: &Path) -> Result<WrittenCopy> {
-    let duration = rec.duration_samples.saturating_sub(map.removed_samples());
+/// Write pass: the single-stream copy of `plan` to `path` (through `<path>.part` and a rename), the segments read
+/// again one at a time, each still the file the plan pass read.
+fn write_copy(plan: &CopyPlan, path: &Path) -> Result<WrittenCopy> {
+    let map = &plan.map;
+    let duration = plan.duration_samples.saturating_sub(map.removed_samples());
     let mut tags_out = OpusTags::new(vendor_string());
-    tags_out.push("TITLE", rec.info.title.clone());
-    tags_out.push(tags::RECORDING_ID, rec.info.id.clone());
+    tags_out.push("TITLE", plan.info.title.clone());
+    tags_out.push(tags::RECORDING_ID, plan.info.id.clone());
     tags_out.push(tags::CHANNELS, tags::CHANNEL_LAYOUT);
-    tags_out.push(tags::MIC_RATE, rec.mic_rate.to_string());
-    tags_out.push(tags::REMOTE_RATE, rec.remote_rate.to_string());
-    tags_out.push(tags::ENCODER_DELAY, rec.pre_skip.to_string());
+    tags_out.push(tags::MIC_RATE, plan.mic_rate.to_string());
+    tags_out.push(tags::REMOTE_RATE, plan.remote_rate.to_string());
+    tags_out.push(tags::ENCODER_DELAY, plan.pre_skip.to_string());
     tags_out.push(TAG_DURATION_MS, samples_to_ms(duration).to_string());
     if !map.cuts().is_empty() {
         tags_out.push(TAG_COMPACTED, "1");
@@ -270,7 +396,7 @@ fn write_copy(rec: &RecordingPackets, keep: &[bool], map: &CompactionMap, path: 
             tags_out.push(TAG_CUT, format!("{}+{}", samples_to_ms(start), samples_to_ms(len)));
         }
     }
-    for b in &rec.info.bookmarks {
+    for b in &plan.info.bookmarks {
         let at = map.map_ms(b.at_ms);
         let value = match &b.label {
             Some(label) => format!("{at} {}", label.replace(['\r', '\n'], " ")),
@@ -284,16 +410,25 @@ fn write_copy(rec: &RecordingPackets, keep: &[bool], map: &CompactionMap, path: 
     let part = part_path(path);
     let file = create_part(&part)?;
     let result = (|| -> Result<(u64, String)> {
-        let head = OpusHead::new(OUTPUT_CHANNELS as u8, rec.pre_skip);
-        let mut writer = OggOpusWriter::new(BufWriter::new(file), copy_serial(&rec.info.id), &head, &tags_out)?;
+        let head = OpusHead::new(OUTPUT_CHANNELS as u8, plan.pre_skip);
+        let mut writer = OggOpusWriter::new(BufWriter::new(file), copy_serial(&plan.info.id), &head, &tags_out)?;
         let mut decoded = 0u64;
-        for (packet, _) in rec.packets.iter().zip(keep).filter(|(_, k)| **k) {
-            decoded += u64::from(writer.push_packet(packet)?);
-            if writer.pending_packets() >= PACKETS_PER_PAGE {
-                writer.flush()?;
-            }
+        let mut compactor = Compactor::new(&plan.drops, plan.pre_skip);
+        for (seg, digest) in plan.segments.iter().zip(&plan.digests) {
+            read_segment(seg, Some(digest), |item| {
+                if let SegmentItem::Audio { data, samples } = item {
+                    if compactor.keep(samples) {
+                        decoded += u64::from(writer.push_packet(&data)?);
+                        if writer.pending_packets() >= PACKETS_PER_PAGE {
+                            writer.flush()?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
-        let granule = decoded.min(u64::from(rec.pre_skip) + duration);
+        debug_assert_eq!(&compactor.map, map, "the write pass makes the cuts of the plan pass");
+        let granule = decoded.min(u64::from(plan.pre_skip) + duration);
         let out = writer.finish(granule)?;
         let mut file = out.into_inner().map_err(|e| PipelineError::Io(e.into_error()))?;
         file.sync_all()?;
@@ -364,62 +499,59 @@ fn recordings_root(rec_dir_of_first_segment: &Path) -> Result<PathBuf> {
 
 /// Compaction map the upload copy of `recording_id` would use.
 pub fn compaction_map(outbox: &dyn Outbox, recording_id: &str) -> Result<CompactionMap> {
-    let rec = read_recording(outbox, recording_id)?;
-    let spans = outbox.speech_spans(recording_id)?;
-    Ok(plan_compaction(&rec, &spans).1)
+    Ok(plan_copy(outbox, recording_id, true)?.map)
 }
 
 /// Build the upload copy (one logical Ogg Opus stream, optionally silence-compacted) in
-/// `<recordings dir>/.staging/<id>-upload.opus`.
+/// `<recordings dir>/.staging/<id>-upload.opus`, one segment in memory at a time.
 pub fn assemble_upload_copy(outbox: &dyn Outbox, recording_id: &str, compaction: bool) -> Result<UploadRequest> {
-    let rec = read_recording(outbox, recording_id)?;
-    let first = outbox
-        .segments(recording_id)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| PipelineError::InvalidState("the recording has no audio".into()))?;
-    let (keep, map) = if compaction {
-        let spans = outbox.speech_spans(recording_id)?;
-        plan_compaction(&rec, &spans)
-    } else {
-        (vec![true; rec.packets.len()], CompactionMap::default())
-    };
-    let path = recordings_root(&first.path)?.join(STAGING_DIR).join(staging_file_name(recording_id));
-    let written = write_copy(&rec, &keep, &map, &path)?;
+    let plan = plan_copy(outbox, recording_id, compaction)?;
+    let path = recordings_root(&plan.segments[0].path)?.join(STAGING_DIR).join(staging_file_name(recording_id));
+    let written = write_copy(&plan, &path)?;
     Ok(UploadRequest {
         recording_id: recording_id.to_string(),
         file: path,
         file_size: written.bytes,
         sha256_hex: written.sha256_hex,
         content_type: CONTENT_TYPE.to_string(),
-        filename: format!("{}.opus", sanitize_file_stem(&rec.info.title, "recording")),
+        filename: format!("{}.opus", sanitize_file_stem(&plan.info.title, "recording")),
         duration_ms: samples_to_ms(written.duration_samples),
         resume: UploadResume::default(),
     })
 }
 
-/// Decode a recording and hand interleaved stereo blocks of exactly the recorded duration to `sink`.
+/// Decode a recording and hand interleaved stereo blocks of exactly the recorded duration to `sink`. Every segment
+/// is checked before `sink` sees any audio; the decode then reads them again one at a time.
 pub fn decode_recording_with(outbox: &dyn Outbox, recording_id: &str, mut sink: impl FnMut(&[f32]) -> Result<()>) -> Result<u64> {
-    let rec = read_recording(outbox, recording_id)?;
+    let plan = plan_copy(outbox, recording_id, false)?;
     let ch = usize::from(OUTPUT_CHANNELS);
     let mut decoder = LibopusDecoder::new(OUTPUT_CHANNELS)?;
-    let mut skip = u64::from(rec.pre_skip);
-    let mut left = rec.duration_samples;
+    let mut skip = u64::from(plan.pre_skip);
+    let mut left = plan.duration_samples;
     let mut pcm = Vec::with_capacity(5_760 * ch);
-    for packet in &rec.packets {
+    for (seg, digest) in plan.segments.iter().zip(&plan.digests) {
         if left == 0 {
             break;
         }
-        pcm.clear();
-        let n = decoder.decode(packet, &mut pcm)? as u64;
-        let drop = skip.min(n);
-        skip -= drop;
-        let take = (n - drop).min(left);
-        if take > 0 {
-            let a = drop as usize * ch;
-            sink(&pcm[a..a + take as usize * ch])?;
-            left -= take;
-        }
+        read_segment(seg, Some(digest), |item| {
+            let SegmentItem::Audio { data, .. } = item else {
+                return Ok(());
+            };
+            if left == 0 {
+                return Ok(());
+            }
+            pcm.clear();
+            let n = decoder.decode(&data, &mut pcm)? as u64;
+            let drop = skip.min(n);
+            skip -= drop;
+            let take = (n - drop).min(left);
+            if take > 0 {
+                let a = drop as usize * ch;
+                sink(&pcm[a..a + take as usize * ch])?;
+                left -= take;
+            }
+            Ok(())
+        })?;
     }
     // A repaired recording can end a few milliseconds early (the encoder lookahead was never flushed).
     let silence = vec![0.0f32; 4_800 * ch];
@@ -428,7 +560,7 @@ pub fn decode_recording_with(outbox: &dyn Outbox, recording_id: &str, mut sink: 
         sink(&silence[..n as usize * ch])?;
         left -= n;
     }
-    Ok(rec.duration_samples)
+    Ok(plan.duration_samples)
 }
 
 /// Decode a whole recording into memory (tests and short clips).
@@ -471,9 +603,9 @@ pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportF
     let stem = sanitize_file_stem(&info.title, "recording");
     let path = match format {
         ExportFormat::Opus => {
-            let rec = read_recording(outbox, recording_id)?;
+            let plan = plan_copy(outbox, recording_id, false)?;
             let path = unique_path(dir, &stem, "opus");
-            write_copy(&rec, &vec![true; rec.packets.len()], &CompactionMap::default(), &path)?;
+            write_copy(&plan, &path)?;
             path
         }
         ExportFormat::Wav => {
@@ -618,6 +750,138 @@ mod tests {
         assert_eq!(map.map_ms(6_000), 3_000);
         // inside the second cut: mapped to where the cut starts on the compacted timeline
         assert_eq!(map.map_ms(5_500), 3_000);
+    }
+
+    /// The whole-recording plan the copy used before D144 (`plan_compaction` at 2f41d97), word for word but for its
+    /// inputs: the oracle of the streaming [`Compactor`].
+    fn reference_plan(packet_samples: &[u32], pre_skip: u16, drops: &[(u64, u64)]) -> (Vec<bool>, CompactionMap) {
+        let mut keep = vec![true; packet_samples.len()];
+        let mut map = CompactionMap::default();
+        if drops.is_empty() {
+            return (keep, map);
+        }
+        let lookahead = i64::from(pre_skip);
+        let mut pos = -lookahead;
+        let mut d = 0usize;
+        for (i, &n) in packet_samples.iter().enumerate() {
+            let start = pos;
+            let end = pos + i64::from(n);
+            pos = end;
+            while d < drops.len() && (drops[d].1 as i64) <= start {
+                d += 1;
+            }
+            let Some(&(a, b)) = drops.get(d) else {
+                break;
+            };
+            if start >= a as i64 && end <= b as i64 {
+                keep[i] = false;
+                let s = start as u64;
+                match map.cuts.last_mut() {
+                    Some(last) if last.0 + last.1 == s => last.1 += u64::from(n),
+                    _ => map.cuts.push((s, u64::from(n))),
+                }
+            }
+        }
+        (keep, map)
+    }
+
+    /// xorshift64*: a fixed sequence, so a failure names a case that reproduces.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn the_streaming_compactor_makes_the_whole_recording_plan() {
+        // Every Opus frame size at 48 kHz (2.5 to 60 ms), pre-skips up to 80 ms, drops anywhere (also before the
+        // first sample, past the end, touching each other) or derived from speech maps as the copy derives them.
+        const FRAMES: [u32; 6] = [120, 240, 480, 960, 1_920, 2_880];
+        let mut rng = Rng(0x1A0D_2026_1229_0031);
+        let mut compacted = 0;
+        for case in 0..3_000 {
+            let len = rng.below(400) as usize;
+            let packets: Vec<u32> = (0..len).map(|_| if rng.below(4) == 0 { FRAMES[rng.below(6) as usize] } else { 960 }).collect();
+            let pre_skip = if rng.below(3) == 0 { rng.below(3_841) as u16 } else { 312 };
+            let total: u64 = packets.iter().map(|&n| u64::from(n)).sum();
+            let drops: Vec<(u64, u64)> = if case % 2 == 0 {
+                let mut drops = Vec::new();
+                let mut at = rng.below(48_000);
+                for _ in 0..rng.below(8) {
+                    let a = at + rng.below(96_000);
+                    let b = a + rng.below(200_000);
+                    drops.push((a, b));
+                    at = b + if rng.below(5) == 0 { 0 } else { rng.below(96_000) };
+                }
+                drops
+            } else {
+                let mut spans = Vec::new();
+                let mut ms = rng.below(5_000);
+                for _ in 0..rng.below(10) {
+                    let end = ms + 1 + rng.below(4_000);
+                    spans.push(SpeechSpan { start_ms: ms, end_ms: end });
+                    ms = end + rng.below(9_000);
+                }
+                silence_drops(&spans, total)
+            };
+            let (want_keep, want_map) = reference_plan(&packets, pre_skip, &drops);
+            let mut compactor = Compactor::new(&drops, pre_skip);
+            let got_keep: Vec<bool> = packets.iter().map(|&n| compactor.keep(n)).collect();
+            assert_eq!(got_keep, want_keep, "case {case}: keep flags ({len} packets, pre-skip {pre_skip}, drops {drops:?})");
+            assert_eq!(compactor.map, want_map, "case {case}: cuts");
+            if !want_map.cuts().is_empty() {
+                compacted += 1;
+            }
+        }
+        assert!(compacted > 1_000, "most cases cut something: {compacted}");
+    }
+
+    #[test]
+    fn a_segment_that_changes_between_the_passes_is_refused() {
+        // A row without a stored hash cannot catch a change by itself: the digest of the plan pass does, with an
+        // error that lets the uploader try again. A row with a stored hash gives the integrity error first (D94).
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        fs::create_dir_all(&target).expect("target tmp");
+        let dir = tempfile::Builder::new().prefix("export-passes").tempdir_in(&target).expect("temp dir");
+        let path = dir.path().join("seg-00003.opus");
+        let mut seen = [0u8; 32];
+        seen.copy_from_slice(&Sha256::digest(b"bytes of the plan pass"));
+        fs::write(&path, b"bytes of the write pass").expect("write");
+        let mut seg = SegmentMeta {
+            recording_id: "rec".into(),
+            index: 3,
+            path,
+            start_sample: 0,
+            duration_samples: 48_000,
+            mic_sample_rate: 48_000,
+            remote_sample_rate: 48_000,
+            output_sample_rate: 48_000,
+            channels: 2,
+            bytes: 23,
+            sha256_hex: None,
+            sealed: true,
+        };
+        let mut items = 0;
+        let changed = read_segment(&seg, Some(&seen), |_| {
+            items += 1;
+            Ok(())
+        })
+        .expect_err("refused");
+        assert_eq!(items, 0, "nothing of the changed file is used");
+        assert!(matches!(&changed, PipelineError::Storage(m) if m.contains("segment 3 (seg-00003.opus) changed on disk")), "{changed:?}");
+        assert!(!is_integrity_error(&changed), "trying again can help: {changed:?}");
+        seg.sha256_hex = Some(sha256_hex(b"bytes of the plan pass"));
+        let integrity = read_segment(&seg, Some(&seen), |_| Ok(())).expect_err("refused");
+        assert!(is_integrity_error(&integrity), "{integrity:?}");
     }
 
     #[test]

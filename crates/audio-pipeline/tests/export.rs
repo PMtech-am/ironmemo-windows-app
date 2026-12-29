@@ -435,3 +435,108 @@ fn a_segment_changed_on_disk_fails_export_and_upload_copy_with_an_integrity_erro
     fs::write(&first.path, &original).expect("restore");
     export_recording(&outbox, &id, ExportFormat::Opus, &out_dir).expect("export after the restore");
 }
+
+/// The copy as it was assembled before D144: the whole recording read into memory (`read_recording`) and the kept
+/// packets written in one go. The oracle of the streamed copy, byte for byte: the same comments in the same order, the
+/// same serial, the same pages and the same final granule.
+fn in_memory_copy(outbox: &dyn Outbox, id: &str, compaction: bool) -> Vec<u8> {
+    use audio_pipeline::impls::export::CompactionMap;
+    use audio_pipeline::impls::oggopus::OggOpusWriter;
+    use audio_pipeline::impls::segment::{vendor_string, PACKETS_PER_PAGE};
+    use audio_pipeline::impls::util::sha256_hex;
+    use std::io::Cursor;
+    let rec = read_recording(outbox, id).expect("read");
+    let map = if compaction { compaction_map(outbox, id).expect("map") } else { CompactionMap::default() };
+    // Cuts are made of whole packets: a packet is cut when it lies wholly inside one.
+    let mut pos = -i64::from(rec.pre_skip);
+    let keep: Vec<bool> = rec
+        .packet_samples
+        .iter()
+        .map(|&n| {
+            let (start, end) = (pos, pos + i64::from(n));
+            pos = end;
+            !map.cuts().iter().any(|&(s, len)| start >= s as i64 && end <= (s + len) as i64)
+        })
+        .collect();
+    let duration = rec.duration_samples.saturating_sub(map.removed_samples());
+    let mut comments = OpusTags::new(vendor_string());
+    comments.push("TITLE", rec.info.title.clone());
+    comments.push(tags::RECORDING_ID, rec.info.id.clone());
+    comments.push(tags::CHANNELS, tags::CHANNEL_LAYOUT);
+    comments.push(tags::MIC_RATE, rec.mic_rate.to_string());
+    comments.push(tags::REMOTE_RATE, rec.remote_rate.to_string());
+    comments.push(tags::ENCODER_DELAY, rec.pre_skip.to_string());
+    comments.push(TAG_DURATION_MS, samples_to_ms(duration).to_string());
+    if !map.cuts().is_empty() {
+        comments.push(TAG_COMPACTED, "1");
+        for &(start, len) in map.cuts() {
+            comments.push(TAG_CUT, format!("{}+{}", samples_to_ms(start), samples_to_ms(len)));
+        }
+    }
+    for b in &rec.info.bookmarks {
+        let at = map.map_ms(b.at_ms);
+        let value = match &b.label {
+            Some(label) => format!("{at} {}", label.replace(['\r', '\n'], " ")),
+            None => at.to_string(),
+        };
+        comments.push(TAG_BOOKMARK, value);
+    }
+    let serial = u32::from_str_radix(&sha256_hex(id.as_bytes())[..8], 16).expect("hex serial");
+    let head = OpusHead::new(2, rec.pre_skip);
+    let mut writer = OggOpusWriter::new(Cursor::new(Vec::new()), serial, &head, &comments).expect("writer");
+    let mut decoded = 0u64;
+    for (packet, _) in rec.packets.iter().zip(&keep).filter(|(_, k)| **k) {
+        decoded += u64::from(writer.push_packet(packet).expect("packet"));
+        if writer.pending_packets() >= PACKETS_PER_PAGE {
+            writer.flush().expect("page");
+        }
+    }
+    writer.finish(decoded.min(u64::from(rec.pre_skip) + duration)).expect("finish").into_inner()
+}
+
+#[test]
+fn the_streamed_copy_is_byte_for_byte_the_in_memory_assembly() {
+    // D144: the upload copy and the `.opus` export are written one segment at a time. Pauses across the 10 s segment
+    // boundaries give cuts that start in one segment and end in another, and the bookmarks fall before, inside and
+    // after them; the bytes are still those of the whole-recording assembly, with and without compaction.
+    let clip = speech_clip();
+    let mic = Signal::Sequence(vec![
+        (secs(3.0), Signal::Speech { clip: clip.clone(), gain: 1.0 }),
+        (secs(14.0), Signal::Silence),
+        (secs(3.0), Signal::Speech { clip: clip.clone(), gain: 1.0 }),
+        (secs(12.0), Signal::Silence),
+        (secs(3.0), Signal::Speech { clip, gain: 1.0 }),
+    ]);
+    let builder = SyntheticPlatform::builder().unpaced().gated().microphone(SourceScript::new(mic, 16_000, 1)).app(SourceScript::new(
+        Signal::Silence,
+        48_000,
+        2,
+    ));
+    let mut rig = Rig::new(builder, "copy-oracle");
+    let info = rig.engine.start(&request(SyntheticPlatform::app_spec())).expect("start");
+    rig.run_to(secs(2.0));
+    rig.engine.add_bookmark(Some("before".into())).expect("bookmark");
+    rig.run_to(secs(12.0));
+    rig.engine.add_bookmark(Some("inside the\r\ncut".into())).expect("bookmark");
+    rig.run_to(secs(18.5));
+    rig.engine.add_bookmark(None).expect("bookmark");
+    rig.run_to(secs(35.0));
+    rig.engine.stop().expect("stop");
+    let id = info.id;
+    let outbox = rig.outbox();
+    assert_eq!(outbox.segments(&id).expect("segments").len(), 4, "four 10 s segments");
+    let map = compaction_map(&outbox, &id).expect("map");
+    let boundaries = [480_000u64, 960_000, 1_440_000];
+    assert!(
+        map.cuts().iter().any(|&(s, len)| boundaries.iter().any(|&b| s < b && b < s + len)),
+        "a cut runs across a segment boundary: {:?}",
+        map.cuts()
+    );
+    for compaction in [false, true] {
+        let copy = assemble_upload_copy(&outbox, &id, compaction).expect("copy");
+        let streamed = fs::read(&copy.file).expect("copy file");
+        assert!(streamed == in_memory_copy(&outbox, &id, compaction), "compaction {compaction}: the streamed copy differs");
+    }
+    let export = export_recording(&outbox, &id, ExportFormat::Opus, &rig.dir.path().join("exports")).expect("export");
+    assert!(fs::read(&export.path).expect("export file") == in_memory_copy(&outbox, &id, false), "the .opus export differs");
+}

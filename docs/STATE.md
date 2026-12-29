@@ -1,8 +1,39 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-29 08:48 local (UTC-05:00).
+Updated: 2026-12-29 09:42 local (UTC-05:00).
 
 ## Last finished stage
+Upload copy streaming, 2026-12-29 (decision D144, founder answer 31, review item LA6). The upload copy, the .opus
+export, compaction_map and the decode for .wav read the segments in two passes, one segment (at most 60 s) in memory
+at a time: the plan pass checks each segment against its stored SHA-256 (D94, the same error) and keeps only the header
+facts, the compaction cuts (a streaming Compactor makes the old plan's decisions packet by packet) and each segment's
+digest; the write pass reads the segments again, refuses one whose digest changed since the plan pass (a storage error
+the uploader retries; with a stored hash the D94 integrity error comes first) and streams the kept packets into the
+writer. read_recording (the whole recording in memory) stays for tests and tools. The copy is byte for byte the same
+(D42): the SHA-256 of 42 outputs of 6 engine recordings kept on disk were equal before and after the change (HASHES
+IDENTICAL 42 of 42). New tests: the_streamed_copy_is_byte_for_byte_the_in_memory_assembly,
+the_streaming_compactor_makes_the_whole_recording_plan (3000 layouts), a_segment_that_changes_between_the_passes_is_refused
+and tests/upload_copy_memory.rs (its own binary, counting allocator: peak 236-332 KB for 6 and 24 min recordings,
+growth at most 25.9 KB; read_recording grew by 10.4 MB). Negative controls 3/3: the old export.rs fails the memory
+test, a page flushed one packet early fails the byte test, a Compactor without the pre-skip fails the property test;
+export.rs restored byte for byte each time. Open (D144): the comment header of the copy carries the app version, so its
+bytes change with every version bump and a multipart upload interrupted across an update starts over (docs/13
+section 8). Docs: QUESTIONS.md (D144, question 31), docs/13 section 8, docs/12 (LA6), STATUS.md section 6,
+FINAL-REPORT section 9. Logs and scripts: D:\CLAUDE PROJECT\Temp\ironmemo-win\ucs-*.log, ucs-controls\ and
+scripts\ucs-*.
+Full verification 09:55-10:03 on 2f41d97 plus this round's change
+(D:\CLAUDE PROJECT\Temp\ironmemo-win\verify-ucs\summary.log): 40 steps, all exit 0 - workspace 469 passed / 0 failed /
+21 ignored, the shell without the engine 174, clippy x3, round and required tests (the four new ones by name), the
+memory test (PEAK HEAP FLAT) and the three negative controls (NEGATIVE CONTROLS OK 3/3), fmt, freeze, IPC, workflow,
+the MSIX gate and its two control sets, secrets, UI-OK, the network self-test, eol 0, locks unchanged. The first full
+run (09:42-09:50, logs in verify-ucs\run1\) had 39 of 40 steps at exit 0: round-tests failed once on the
+timing-sensitive engine test stalled_disk_raises_disk_not_responding (no tone in 61-69 s, "written after the drive
+answered"); it passed in the same run's workspace tests and required tests, in 5 of 5 single reruns and in a rerun of
+the step (ROUND-TESTS-OK, 47 round tests); the decode at its end (export.rs, changed in this round) hands the decoder
+the same packets in the same order as before, so the same files give the same samples (decode hashes equal 42 of 42):
+the missing tone lies in what the engine wrote (backlog item in docs/13 section 8). Not re-run: the hardware suites
+and the root ledger (R5 plays sound; a new yes is needed).
+
 MSIX deferred update, 2026-12-28/29 (decision D143, the follow-up of D139 for channel B, founder decision В8; founder
 question 42). The MSIX manifest declares `xmlns:uap17`, lists uap17 in IgnorableNamespaces and sets
 `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` in Properties: on Windows 11 24H2 (build 26100) and later a
@@ -206,7 +237,8 @@ installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca78
 -> Hardening v2 (another orchestrator, W-R1..W-R9): 944a3e2 (STATUS.md) -> 37b37fe (docs/15) -> 9737aab -> 6eec59f -> ee380cb -> 29c5466 -> 58b3784 -> 2bfc1b0 -> c160cd9 -> 072a8a0 -> 5296b72
 -> PR #25 (founder decisions В1-В4, В8): 6fa05e1 -> 3b91630 -> d442840 -> 4d05471 -> c23afbc -> b154bbc -> 53ae764 -> e20cc51 (merge)
 -> git order and review gaps D138-D142: 018ecb0
--> MSIX deferred update D143 (this commit).
+-> MSIX deferred update D143: 2f41d97
+-> upload copy streaming D144 (this commit).
 After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (account PMtech-am), created
 2026-12-24 at the founder's request and public since then (found on 2026-12-28: GitHub gives 2026-12-24T15:05:20Z for
@@ -233,6 +265,7 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 | .unlazy/founder-answers/GATES.md (round 2026-12-26) | G1, G3-G6, G8 pass by command; G7, G9, G11 manual with evidence (full verification, paid CI runs, live attack); G2 unmet (wp-a G5: a second audio output, founder step; the test itself passed on 2026-12-28 with a Bluetooth headset as the second output, issue #9 comment, but the ledger was not re-run); G10 unmet (release for Viktor waits for the founder's three answers); G12-G14 close with gate-check after this commit is pushed |
 | git order and review gaps (2026-12-28) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\verify-review-gaps-claude.sh (36 steps, all exit 0, 18:05-18:11) and gs-negative-abort.py (NEGATIVE CONTROL OK); the root ledger was not re-run (R5 plays sound: ask first) |
 | MSIX deferred update (2026-12-28/29) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\msix-defer-gate-controls.py (GATE CONTROLS OK 15/15), msix-defer-buildcheck-controls.ps1 (BUILD CHECK CONTROLS OK 9/9), msix-defer-build-negative.py (BUILD NEGATIVE CONTROL OK) the Store-channel build (MSIX BUILT) and verify-msix-defer.sh (38 steps, all exit 0, 08:49-08:54); the root ledger was not re-run (R5 plays sound: ask first) |
+| Upload copy streaming (2026-12-29) | no ledger of its own; checks: the before/after hash run (HASHES IDENTICAL 42 of 42; D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\ucs-zz_copy_hashes.rs.txt, ucs-hashes-before.txt, ucs-hash-verify-final.log), tests/upload_copy_memory.rs (PEAK HEAP FLAT), scripts\ucs-negative-controls.py (NEGATIVE CONTROLS OK 3/3) and verify-ucs.sh (40 steps, all exit 0, 09:55-10:03; the first run 09:42-09:50 had one timing failure of an engine test, see the stage paragraph); the root ledger was not re-run (R5 plays sound: ask first) |
 
 ## Next action
 1. Founder: the repository is public since its creation (2026-12-24): keep it public or make it private (on GitHub
@@ -246,8 +279,9 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 3. Founder: the Kaspersky exclusion for cargo.exe (answer 9 B; docs/13 section 5.1; builds use toolchain 1.101.0
    meanwhile). Lawyer: the Terms for other markets (answer 3 B) and the wording of the consent sentence (В3).
 4. Viktor: docs/13 section 4, questions 1-24 (issue #7). Unanswered founder questions 6, 8, 11, 12, 25-28 and 42
-   (MinVersion of the Store package, D143). Backlog: docs/13 section 8 (answer 31, the check of the MSIX deferred update
-   on a real Store install and the idle restart-to-update prompt of D143, and others).
+   (MinVersion of the Store package, D143). Backlog: docs/13 section 8 (the check of the MSIX deferred update on a real
+   Store install and the idle restart-to-update prompt of D143, the app version in the comment header of the upload
+   copy found with D144, and others).
 5. After any later change to code or installers: re-run the affected leaf, then the root ledger through
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a
    mismatch). Its log must start with `start HH:MM:SS on <sha>` and end with `ROOT_EXIT=<n> end HH:MM:SS`
@@ -263,9 +297,12 @@ check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio r
 docs/09-audio-review.md); D36-D41 backend review (QUESTIONS.md, docs/10-backend-review.md); D42-D48 review of the
 backend fixes (G3); D49-D50 code style and the synthetic lockstep; D51-D68 second audio round
 (docs/11-audio-quality-review.md, AUDIO-POLICY.md); D69-D81 fixes from the second opinion G4 (uploads and the account
-D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142; D143 the MSIX package defers a Store update while the app runs, 2026-12-29 (QUESTIONS.md, docs/13 sections 8 and 9).
+D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142; D143 the MSIX package defers a Store update while the app runs, 2026-12-29 (QUESTIONS.md, docs/13 sections 8 and 9); D144 the upload copy, the .opus export and the decode read one segment at a time, 2026-12-29 (QUESTIONS.md, docs/13 section 8, docs/12 LA6).
 
 ## Key facts
+- Upload copy (D144): the copy, the .opus export, compaction_map and decode_recording_with read one segment at a time
+  in two passes; read_recording keeps the whole recording in memory and is for tests and tools only. The bytes of the
+  copy include the app version (the vendor string in its OpusTags).
 - MSIX manifest (D143): MaxVersionTested stays 10.0.26100.0 or higher, or Windows treats uap17 as inapplicable and
   silently ignores `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>`; the gate and build-msix.ps1 refuse a
   lower value. The order inside Properties is free (xs:all in the SDK 26100 schema).
