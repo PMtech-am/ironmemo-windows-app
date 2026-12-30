@@ -53,14 +53,22 @@ published at <https://github.com/PMtech-am/ironmemo-windows-app>.
    npm run tauri build
    ```
 
-## How this satisfies LGPL-3.0 §4(d)(1)
+## How this satisfies LGPL-2.0 §6(a) + LGPL-3.0 §4(d)(1)
 
-LGPL-3.0 section 4(d) requires one of two things for statically linked
-copyleft libraries: either (d)(0) ship a shared library the user can swap, or
-(d)(1) ship the application's complete source code "in a form suitable for,
-and under terms that permit, the user to recombine or relink the Application
-with a modified version of the Linked Version to produce a modified Combined
-Work."
+LAME is distributed under LGPL version 2 (its own `COPYING` file, SPDX
+identifier `LGPL-2.0-or-later`). The corresponding relinking obligation is
+**LGPL-2.0 section 6(a)**: distribute either the complete machine-readable
+source code of the work that uses the library, or a written offer to supply
+it, in object code and under terms that let the recipient modify the library
+and relink.
+
+The Rust crate wrappers `mp3lame-sys` and `mp3lame-encoder` are themselves
+under LGPL-3.0. LGPL-3.0 section 4(d) requires one of two things for
+statically linked copyleft libraries: either (d)(0) ship a shared library the
+user can swap, or (d)(1) ship the application's complete source code "in a
+form suitable for, and under terms that permit, the user to recombine or
+relink the Application with a modified version of the Linked Version to
+produce a modified Combined Work."
 
 This IronMemo Recorder for Windows build chooses option (d)(1): the full
 source tree is public on GitHub, is distributed under terms that permit local

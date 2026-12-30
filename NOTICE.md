@@ -5,15 +5,23 @@ IronMemo Recorder for Windows is proprietary software
 bundled with the installer, their licences, and the obligations they place on
 redistribution.
 
-## LAME 3.100 (MP3 encoder) — LGPL-3.0
+## LAME 3.100 (MP3 encoder) -- LGPL-2.0 (LAME library) + LGPL-3.0 (Rust crate wrapper)
 
 The MP3 export feature (D149) statically links LAME 3.100 through the Rust
 crates [`mp3lame-encoder`](https://github.com/DoumanAsh/mp3lame-encoder) and
-[`mp3lame-sys`](https://github.com/DoumanAsh/mp3lame-sys). Both are licensed
-under the GNU Lesser General Public License, version 3.0 or later
-(**LGPL-3.0-or-later**). The full text of LGPL-3.0 and GPL-3.0 is available at
-<https://www.gnu.org/licenses/lgpl-3.0.txt> and
-<https://www.gnu.org/licenses/gpl-3.0.txt>.
+[`mp3lame-sys`](https://github.com/DoumanAsh/mp3lame-sys). The licensing is
+split in two layers:
+
+- **LAME 3.100 library itself (the C code that does the encoding)**: GNU
+  Library General Public License version 2 (LAME's own `COPYING` file,
+  distributed since June 1991). Modern SPDX label: **LGPL-2.0-or-later**.
+  Full text in `LICENSES/LGPL-2.0.txt` (and the superseding `LGPL-2.1.txt`).
+- **Rust crate wrappers (`mp3lame-sys` and `mp3lame-encoder`)**: **LGPL-3.0**
+  (upstream crate choice). Full text in `LICENSES/LGPL-3.0.txt` and its
+  predecessor `LICENSES/GPL-3.0.txt`.
+
+Both layers permit distribution of statically linked binaries provided the
+user can relink the combined work against a modified LAME.
 
 LAME upstream: <https://lame.sourceforge.io/>.
 

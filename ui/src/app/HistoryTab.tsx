@@ -122,7 +122,7 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
             </button>
           )}
           {uploadable && (
-            <button type="button" className="btn" data-exp={r.id} disabled={running} onClick={() => void exportRecording(m, r.id, 'opus')}>
+            <button type="button" className="btn" data-exp={r.id} disabled={running} onClick={() => void exportRecording(m, r.id, 'mp3')}>
               {t.history.export}
             </button>
           )}
@@ -140,6 +140,11 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
       )}
       {menu && !confirm && !cancelAsk && (
         <div className="menu" role="menu">
+          {uploadable && (
+            <button type="button" role="menuitem" data-exp-opus={r.id} onClick={() => void exportRecording(m, r.id, 'opus')} disabled={running}>
+              {t.saved.exportOpus}
+            </button>
+          )}
           {uploadable && (
             <button type="button" role="menuitem" onClick={() => void exportRecording(m, r.id, 'wav')} disabled={running}>
               {t.saved.exportWav}
