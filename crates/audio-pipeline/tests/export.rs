@@ -147,9 +147,9 @@ fn export_wav_matches_duration() {
 }
 
 #[test]
-fn export_mp3_is_valid_cbr_at_64_kbps_mono_48khz() {
-    // D154 Rev 5 listening mix: record 25 s via the synthetic platform, export MP3, verify the file is a valid
-    // MP3 frame stream and its bytes match 64 kbps CBR mono within a few percent (LAME writes a small
+fn export_mp3_is_valid_cbr_at_48_kbps_mono_16khz() {
+    // D155 Rev 5 listening mix: record 25 s via the synthetic platform, export MP3, verify the file is a valid
+    // MP3 frame stream and its bytes match 48 kbps CBR mono at 16 kHz within a few percent (LAME writes a small
     // VBR/Info tag frame at the start, so pure math is a lower bound).
     let mut rig = Rig::new(default_platform(), "export-mp3");
     let id = record_for(&mut rig, secs(25.0));
@@ -164,9 +164,9 @@ fn export_mp3_is_valid_cbr_at_64_kbps_mono_48khz() {
     assert_eq!(path.extension().and_then(|e| e.to_str()), Some("mp3"));
     assert_eq!(result.bytes, fs::metadata(path).expect("file").len());
 
-    // Size target: 64 kbps * 25 s / 8 = 200_000 bytes. LAME adds a small Info/VBR tag frame at the start
+    // Size target: 48 kbps * 25 s / 8 = 150_000 bytes. LAME adds a small Info/VBR tag frame at the start
     // (about 400 bytes) and end padding, so tolerate +/- 10%.
-    let expected: i64 = 64_000 * 25 / 8;
+    let expected: i64 = 48_000 * 25 / 8;
     let diff = (result.bytes as i64 - expected).abs();
     assert!(
         diff * 10 < expected,

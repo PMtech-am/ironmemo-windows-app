@@ -5,6 +5,7 @@
 pub mod engine;
 pub mod export;
 pub mod ironmemo;
+pub mod mixdown;
 pub mod oggopus;
 pub mod opus;
 pub mod outbox;
