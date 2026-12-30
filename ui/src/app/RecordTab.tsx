@@ -443,7 +443,7 @@ export function ConsentFooter({ source, mic }: { source: SourceRow; mic: string 
           disabled={disabled}
           onClick={() => void start()}
         >
-          <span />
+          {busy ? t.record.starting : t.record.start}
         </button>
       </div>
     </div>
