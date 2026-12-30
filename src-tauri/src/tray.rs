@@ -7,10 +7,14 @@
 //! animations are off. Menus per state follow docs/05; deviations: Offline and Error also offer Open/Quit or
 //! Stop so the user is never stuck, and "Quit" while uploading is a submenu whose single item confirms. The tracker
 //! starts from the stored recordings (D109), and "Retry" makes every waiting upload due now (D104).
+//!
+//! In the Store package the thread also keeps [`crate::store_update`] (D145): it asks the Store on a worker when a
+//! check falls due, shows the restart question on another worker, adds "Restart to update" to the idle menus while an
+//! update waits, and restarts only while the app is quiet.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audio_pipeline::ipc::{AppEvent, Phase, TrayState, View, EVENT_APP};
 use tauri::image::Image;
@@ -20,6 +24,7 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use crate::i18n::{self, Lang};
 use crate::state::AppState;
+use crate::store_update::{self, Advisor, AfterRestart, Answer, Probe, UpdateSource};
 use crate::tray_icons::{self, ICON_SIZE, PULSE_FRAMES, PULSE_FRAME_MS};
 use crate::tray_state::{startup_tracker, EndWatcher, ReactorMsg, TrayTracker, TrayView};
 
@@ -39,6 +44,7 @@ mod ids {
     pub const BOOKMARK: &str = "bookmark";
     pub const STOP: &str = "stop";
     pub const RETRY: &str = "retry";
+    pub const RESTART_UPDATE: &str = "restart-update";
 }
 
 /// Which menu a view needs (rebuilt only when this changes).
@@ -47,10 +53,12 @@ struct MenuKey {
     state: TrayState,
     recording: bool,
     lang: Lang,
+    /// A Store update waits for a restart (D145).
+    update: bool,
 }
 
-fn menu_key(view: &TrayView, lang: Lang) -> MenuKey {
-    MenuKey { state: view.state, recording: view.phase != Phase::Idle, lang }
+fn menu_key(view: &TrayView, lang: Lang, update: bool) -> MenuKey {
+    MenuKey { state: view.state, recording: view.phase != Phase::Idle, lang, update }
 }
 
 fn build_menu(app: &AppHandle, key: MenuKey) -> tauri::Result<Menu<Wry>> {
@@ -58,6 +66,13 @@ fn build_menu(app: &AppHandle, key: MenuKey) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     let separator = || PredefinedMenuItem::separator(app);
+    // D145: offered in the menus of a quiet app only (never while recording or uploading).
+    let restart_update = || -> tauri::Result<()> {
+        if key.update {
+            menu.append(&item(ids::RESTART_UPDATE, t.restart_update)?)?;
+        }
+        Ok(())
+    };
     match (key.state, key.recording) {
         (TrayState::Idle, _) => {
             menu.append(&item(ids::START, t.start)?)?;
@@ -65,6 +80,7 @@ fn build_menu(app: &AppHandle, key: MenuKey) -> tauri::Result<Menu<Wry>> {
             menu.append(&item(ids::HISTORY, t.history)?)?;
             menu.append(&item(ids::SETTINGS, t.settings)?)?;
             menu.append(&separator()?)?;
+            restart_update()?;
             menu.append(&item(ids::QUIT, t.quit)?)?;
         }
         (TrayState::Recording, _) => {
@@ -93,6 +109,7 @@ fn build_menu(app: &AppHandle, key: MenuKey) -> tauri::Result<Menu<Wry>> {
             menu.append(&item(ids::HISTORY, t.history)?)?;
             menu.append(&separator()?)?;
             menu.append(&item(ids::OPEN, t.open)?)?;
+            restart_update()?;
             menu.append(&item(ids::QUIT, t.quit)?)?;
         }
         (TrayState::Error, true) => {
@@ -103,6 +120,7 @@ fn build_menu(app: &AppHandle, key: MenuKey) -> tauri::Result<Menu<Wry>> {
             menu.append(&item(ids::OPEN, t.open)?)?;
             menu.append(&item(ids::HISTORY, t.history)?)?;
             menu.append(&separator()?)?;
+            restart_update()?;
             menu.append(&item(ids::QUIT, t.quit)?)?;
         }
     }
@@ -116,7 +134,7 @@ fn icon(view: &TrayView, frame: Option<usize>) -> Image<'static> {
 /// Create the tray icon in its idle state.
 pub fn create(app: &AppHandle, lang: Lang) -> tauri::Result<TrayIcon> {
     let view = TrayTracker::new().view();
-    let menu = build_menu(app, menu_key(&view, lang))?;
+    let menu = build_menu(app, menu_key(&view, lang, false))?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon(&view, None))
         .tooltip(i18n::tooltip(lang, &view))
@@ -160,6 +178,10 @@ fn menu_action(app: &AppHandle, state: &AppState, id: &str) -> Result<(), audio_
         ids::BOOKMARK => crate::recording::bookmark(state, None).map(drop),
         ids::STOP => crate::recording::stop(state).map(drop),
         ids::RETRY => crate::commands::retry_queued_uploads(state).map(drop),
+        ids::RESTART_UPDATE => {
+            state.reactor.restart_for_update();
+            Ok(())
+        }
         ids::QUIT | ids::QUIT_CONFIRM => {
             crate::shell::quit(app, state);
             Ok(())
@@ -200,6 +222,54 @@ struct Reactor {
     animate: bool,
     indicator_open: bool,
     ended: EndWatcher,
+    /// The Store package's update watch (D145); `None` in every other channel.
+    updates: Option<Updates>,
+}
+
+/// Where the Store answer comes from and when to ask (D145).
+struct Updates {
+    source: Arc<dyn UpdateSource>,
+    advisor: Advisor,
+}
+
+/// Watch Windows staging a newer version of the Store package (D145), on a short-lived thread: the subscription itself
+/// lasts for the process, and its events reach the tray thread through `handle`.
+fn start_staging_watch(handle: crate::tray_state::ReactorHandle) {
+    let spawned = std::thread::Builder::new().name("store-watch".to_string()).spawn(move || {
+        let staged = handle.clone();
+        match crate::os::watch_store_staging(move |version| staged.update_staged(version)) {
+            Ok(()) => tracing::info!("watching for Store updates staged while the app runs"),
+            Err(why) => tracing::info!(reason = %why, "Store updates staged while the app runs are not watched"),
+        }
+    });
+    if let Err(err) = spawned {
+        tracing::warn!(error = %err, "the Store update watch could not start");
+    }
+}
+
+/// Read the memo a restart for a Store update left (D145): log whether the update applied, and keep the restart
+/// question away for a day either way (a restart that did not apply it must not bring the question back at once).
+fn after_update_restart(state: &AppState, advisor: &mut Advisor) {
+    let Some(memo) = store_update::take_restart_memo(&state.paths.update_restart_memo()) else {
+        return;
+    };
+    let version = crate::os::package_version();
+    match store_update::after_restart(&memo, version.as_deref(), store_update::unix_now()) {
+        Some(AfterRestart::Applied { from }) => {
+            tracing::info!(from = %from, version = ?version, "the Store update applied with the restart")
+        }
+        Some(AfterRestart::NotApplied) => {
+            tracing::warn!(version = ?version, "the restart did not apply the Store update; the restart question waits a day")
+        }
+        Some(AfterRestart::Unknown) => {
+            tracing::info!(version = ?version, "restarted for a Store update; the versions could not be compared")
+        }
+        None => {
+            tracing::debug!("an old restart memo was removed");
+            return;
+        }
+    }
+    advisor.snooze_after_restart(Instant::now());
 }
 
 impl Reactor {
@@ -207,6 +277,12 @@ impl Reactor {
         // Seeded on this thread, before the first refresh (D109): the outbox read never delays the start-up.
         let tracker = startup_tracker(&state);
         let shown = tracker.view();
+        let mut updates = store_update::platform_source(&crate::os::distribution())
+            .map(|source| Updates { source, advisor: Advisor::new(Instant::now()) });
+        if let Some(updates) = updates.as_mut() {
+            start_staging_watch(state.reactor.clone());
+            after_update_restart(&state, &mut updates.advisor);
+        }
         Self {
             app,
             state,
@@ -220,6 +296,7 @@ impl Reactor {
             animate: crate::os::animations_enabled(),
             indicator_open: false,
             ended: EndWatcher::default(),
+            updates,
         }
     }
 
@@ -230,7 +307,10 @@ impl Reactor {
     fn run(&mut self, rx: &Receiver<ReactorMsg>) {
         self.refresh();
         loop {
-            let timeout = if self.pulsing() { Duration::from_millis(PULSE_FRAME_MS) } else { Duration::from_secs(3600) };
+            let now = Instant::now();
+            self.updates_tick(now);
+            let base = if self.pulsing() { Duration::from_millis(PULSE_FRAME_MS) } else { Duration::from_secs(3600) };
+            let timeout = self.updates.as_ref().and_then(|u| u.advisor.next_wake(now)).map_or(base, |wake| wake.min(base));
             match rx.recv_timeout(timeout) {
                 Ok(ReactorMsg::Event(event)) => {
                     if let Some(id) = self.ended.observe(&event) {
@@ -250,6 +330,10 @@ impl Reactor {
                     self.tracker.forget_recording(&id);
                     self.refresh();
                 }
+                Ok(ReactorMsg::StoreChecked(probe)) => self.store_checked(probe),
+                Ok(ReactorMsg::UpdateStaged(version)) => self.update_staged(&version),
+                Ok(ReactorMsg::UpdateAnswer(answer)) => self.update_answer(answer),
+                Ok(ReactorMsg::RestartForUpdate) => self.restart_for_update(),
                 Ok(ReactorMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     if self.pulsing() {
@@ -320,7 +404,8 @@ impl Reactor {
             }
         }
         self.set_icon(state_changed || phase_changed);
-        let key = menu_key(&self.shown, self.lang);
+        let update = self.updates.as_ref().is_some_and(|u| u.advisor.ready().is_some());
+        let key = menu_key(&self.shown, self.lang, update);
         if self.menu != Some(key) {
             match build_menu(&self.app, key) {
                 Ok(menu) => {
@@ -342,6 +427,90 @@ impl Reactor {
                 }
             }
             self.tooltip = tooltip;
+        }
+    }
+
+    /// D145: tell the advisor whether the app is quiet, then send out a Store check or the restart question when one
+    /// falls due. Both run on short-lived workers and answer through the tray channel.
+    fn updates_tick(&mut self, now: Instant) {
+        let quiet = store_update::quiet(&self.shown);
+        let lang = self.lang;
+        let handle = self.state.reactor.clone();
+        let quitting = self.state.is_quitting();
+        let Some(updates) = self.updates.as_mut().filter(|_| !quitting) else {
+            return;
+        };
+        updates.advisor.observe(quiet, now);
+        if updates.advisor.check_due(now) {
+            updates.advisor.check_started(now);
+            let (source, answer_to) = (updates.source.clone(), handle.clone());
+            let spawned =
+                std::thread::Builder::new().name("store-check".to_string()).spawn(move || answer_to.store_checked(source.probe()));
+            if let Err(err) = spawned {
+                tracing::warn!(error = %err, "the Store update check could not start");
+                updates.advisor.check_finished(&Probe::NoAnswer("no thread".to_string()));
+            }
+        }
+        if updates.advisor.prompt_due(now) {
+            updates.advisor.prompt_shown();
+            let texts = i18n::update_prompt(lang);
+            let spawned = std::thread::Builder::new().name("update-question".to_string()).spawn(move || {
+                let answer = if crate::os::ask_restart(texts) == Some(true) { Answer::Restart } else { Answer::Later };
+                handle.update_answer(answer);
+            });
+            if let Err(err) = spawned {
+                tracing::warn!(error = %err, "the restart question could not be shown");
+                updates.advisor.answered(Answer::Later, now);
+            }
+        }
+    }
+
+    fn store_checked(&mut self, probe: Probe) {
+        match &probe {
+            Probe::Answer { waiting, queue, offered } => {
+                tracing::info!(waiting, queue = %queue, offered = ?offered, "Store update check")
+            }
+            Probe::NoAnswer(reason) => tracing::info!(reason = %reason, "Store update check: no answer"),
+            Probe::Ineligible(reason) => tracing::info!(reason = %reason, "Store update check: not a Store package, no more checks"),
+        }
+        if let Some(updates) = self.updates.as_mut() {
+            updates.advisor.check_finished(&probe);
+        }
+        self.refresh();
+    }
+
+    fn update_staged(&mut self, version: &str) {
+        tracing::info!(version = %version, "Windows staged a newer version of the app; it applies at the next start");
+        if let Some(updates) = self.updates.as_mut() {
+            updates.advisor.staged();
+        }
+        self.refresh();
+    }
+
+    fn update_answer(&mut self, answer: Answer) {
+        tracing::info!(answer = ?answer, "the restart question was answered");
+        if let Some(updates) = self.updates.as_mut() {
+            updates.advisor.answered(answer, Instant::now());
+        }
+        if answer == Answer::Restart {
+            self.restart_for_update();
+        }
+    }
+
+    /// Restart only while quiet: a recording or upload that began after the question or menu appeared is never cut.
+    fn restart_for_update(&mut self) {
+        if self.updates.is_none() || self.state.is_quitting() {
+            return;
+        }
+        if !store_update::quiet(&self.shown) {
+            tracing::info!(state = ?self.shown.state, "restart for the Store update postponed: recording or uploading");
+            return;
+        }
+        let (app, state) = (self.app.clone(), self.state.clone());
+        let spawned =
+            std::thread::Builder::new().name("update-restart".to_string()).spawn(move || crate::shell::restart_for_update(&app, &state));
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "the restart for the Store update could not start");
         }
     }
 }

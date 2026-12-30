@@ -38,6 +38,13 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    # D145: Store update probes (store.rs), the restart question (dialog.rs).
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "Services_Store",
+    "Win32_UI_Controls",
+    "Win32_System_LibraryLoader",
 ] }
 
 [dev-dependencies]

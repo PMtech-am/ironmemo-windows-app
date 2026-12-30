@@ -11,14 +11,18 @@
 //!   [`convert`] (sample formats, surround-to-stereo fold), [`detect`] (silent-capture and silent-output
 //!   detectors), [`hresult`] (HRESULT to error mapping), [`output`] (which output endpoint "Весь звук ПК"
 //!   records).
+//! - Windows services for the shell (decision D145): [`store`] (does a Microsoft Store update wait for the app to
+//!   close), [`dialog`] (a two-button question), [`os::wait_for_process_exit`] (the restart helper waits for the app).
 
 pub mod apps;
 pub mod classify;
 pub mod compensation;
 pub mod convert;
 pub mod detect;
+pub mod dialog;
 pub mod hresult;
 pub mod output;
+pub mod store;
 #[cfg(windows)]
 mod win;
 
@@ -117,6 +121,64 @@ pub mod os {
         let current = unsafe { ProcessIdToSessionId(std::process::id(), &mut current) }.is_ok().then_some(current);
         crate::remote_session_decision(false, glass, current)
     }
+
+    /// How waiting for another process ended ([`wait_for_process_exit`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ProcessWait {
+        /// The process ended (or had ended already while its id was still held).
+        Exited,
+        /// No process with that id could be opened.
+        NotRunning,
+        /// The id belongs to another program now (or its path could not be read): not waited for.
+        OtherImage,
+        /// Still running when the time ran out.
+        TimedOut,
+    }
+
+    /// Wait at most `cap` for process `pid` to end, but only while it runs the program at `image` (compared without
+    /// regard to case), so a reused process id never keeps the caller waiting for a stranger. The restart helper of
+    /// decision D145 waits this way for the app it restarts.
+    pub fn wait_for_process_exit(pid: u32, image: &std::path::Path, cap: std::time::Duration) -> ProcessWait {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+
+        // SAFETY: plain call; the handle it returns is closed below.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            return ProcessWait::NotRunning;
+        };
+        // An ended process needs no path check (its object outlives it while someone holds a handle).
+        // SAFETY: `handle` was opened with SYNCHRONIZE above; a zero timeout only polls.
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            // SAFETY: `handle` came from OpenProcess above and is closed exactly once on this path.
+            let _ = unsafe { CloseHandle(handle) };
+            return ProcessWait::Exited;
+        }
+        let mut path = vec![0u16; 2048];
+        let mut length = path.len() as u32;
+        // SAFETY: `path` holds `length` UTF-16 units; the call writes at most that many and updates `length`.
+        let read = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length) };
+        let same = read.is_ok()
+            && String::from_utf16_lossy(&path[..(length as usize).min(path.len())]).to_lowercase()
+                == image.to_string_lossy().to_lowercase();
+        let outcome = if !same {
+            ProcessWait::OtherImage
+        } else {
+            let millis = u32::try_from(cap.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: `handle` was opened with SYNCHRONIZE above.
+            match unsafe { WaitForSingleObject(handle, millis) } {
+                WAIT_OBJECT_0 => ProcessWait::Exited,
+                WAIT_TIMEOUT => ProcessWait::TimedOut,
+                _ => ProcessWait::OtherImage,
+            }
+        };
+        // SAFETY: `handle` came from OpenProcess above and is closed exactly once.
+        let _ = unsafe { CloseHandle(handle) };
+        outcome
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +219,39 @@ mod tests {
         let (year, month, day, hour, minute) = os::local_now();
         assert!((2024..=2100).contains(&year), "year {year}");
         assert!((1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && minute < 60);
+    }
+
+    /// The restart helper's wait (D145) on a process this test starts itself: this test binary with a filter that
+    /// matches no test, so it ends at once. The child is only waited for, never killed.
+    #[cfg(windows)]
+    #[test]
+    fn waits_for_a_process_to_end_only_while_it_runs_the_expected_program() {
+        use os::{wait_for_process_exit, ProcessWait};
+        use std::time::{Duration, Instant};
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut child = std::process::Command::new(&exe)
+            .args(["--exact", "d145_no_test_has_this_name"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the test binary starts");
+        let pid = child.id();
+        let started = Instant::now();
+        assert_eq!(wait_for_process_exit(pid, &exe, Duration::from_secs(60)), ProcessWait::Exited);
+        assert!(started.elapsed() < Duration::from_secs(55), "the wait ended with the process, not with the cap");
+        assert!(child.wait().expect("the child is reaped").success());
+
+        // This test process itself runs, so it shows the other outcomes without waiting long.
+        let me = std::process::id();
+        assert_eq!(
+            wait_for_process_exit(me, std::path::Path::new(r"C:\no\such\program.exe"), Duration::from_secs(5)),
+            ProcessWait::OtherImage
+        );
+        let short = Instant::now();
+        assert_eq!(wait_for_process_exit(me, &exe, Duration::from_millis(50)), ProcessWait::TimedOut);
+        assert!(short.elapsed() >= Duration::from_millis(40), "the wait used its time");
+        assert_eq!(wait_for_process_exit(0, &exe, Duration::from_secs(1)), ProcessWait::NotRunning, "process id 0 cannot be opened");
     }
 
     #[cfg(windows)]

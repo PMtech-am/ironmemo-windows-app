@@ -54,6 +54,8 @@ pub struct MenuTexts {
     pub retry: &'static str,
     /// Quit while uploading: the confirmation item.
     pub quit_confirm: &'static str,
+    /// Restart to finish a waiting Store update (D145).
+    pub restart_update: &'static str,
 }
 
 const MENU_RU: MenuTexts = MenuTexts {
@@ -68,6 +70,7 @@ const MENU_RU: MenuTexts = MenuTexts {
     stop: "Стоп",
     retry: "Повторить сейчас",
     quit_confirm: "Выйти и прервать отправку",
+    restart_update: "Перезапустить для обновления",
 };
 
 const MENU_EN: MenuTexts = MenuTexts {
@@ -82,6 +85,7 @@ const MENU_EN: MenuTexts = MenuTexts {
     stop: "Stop",
     retry: "Retry now",
     quit_confirm: "Quit and interrupt the upload",
+    restart_update: "Restart to update",
 };
 
 /// Menu labels in a language.
@@ -89,6 +93,52 @@ pub fn menu(lang: Lang) -> &'static MenuTexts {
     match lang {
         Lang::Ru => &MENU_RU,
         Lang::En => &MENU_EN,
+    }
+}
+
+/// The restart question for a waiting Store update (D145).
+pub struct UpdatePromptTexts {
+    /// Window title.
+    pub title: &'static str,
+    /// The main line.
+    pub instruction: &'static str,
+    /// The explanation.
+    pub content: &'static str,
+    /// First button.
+    pub restart: &'static str,
+    /// Second button.
+    pub later: &'static str,
+    /// The whole text of the Yes / No box used when the two-button box is unavailable.
+    pub fallback: &'static str,
+}
+
+const UPDATE_RU: UpdatePromptTexts = UpdatePromptTexts {
+    title: "IronMemo Recorder",
+    instruction: "Обновление готово к установке",
+    content: "Чтобы установить его, IronMemo закроется и сразу запустится снова. Если программа не запустится сама, откройте \
+              её из меню «Пуск».",
+    restart: "Перезапустить",
+    later: "Позже",
+    fallback: "Обновление IronMemo готово к установке. Чтобы установить его, программа закроется и сразу запустится снова.\n\n\
+               Перезапустить сейчас? «Нет» — напомнить позже.",
+};
+
+const UPDATE_EN: UpdatePromptTexts = UpdatePromptTexts {
+    title: "IronMemo Recorder",
+    instruction: "An update is ready to install",
+    content: "To install it, IronMemo will close and start again right away. If it does not start by itself, open it from \
+              the Start menu.",
+    restart: "Restart",
+    later: "Later",
+    fallback: "An IronMemo update is ready to install. To install it, the app will close and start again right away.\n\n\
+               Restart now? \u{201c}No\u{201d} reminds you later.",
+};
+
+/// The restart question in a language.
+pub fn update_prompt(lang: Lang) -> &'static UpdatePromptTexts {
+    match lang {
+        Lang::Ru => &UPDATE_RU,
+        Lang::En => &UPDATE_EN,
     }
 }
 
@@ -210,6 +260,17 @@ mod tests {
         let mut long = view(TrayState::Recording, Phase::Recording);
         long.source_label = Some("x".repeat(500));
         assert!(tooltip(Lang::En, &long).chars().count() <= TOOLTIP_MAX_CHARS);
+    }
+
+    #[test]
+    fn the_restart_question_names_its_buttons() {
+        let ru = update_prompt(Lang::Ru);
+        assert_eq!((ru.restart, ru.later), ("Перезапустить", "Позже"), "the founder's words (D143 follow-up)");
+        assert_eq!((update_prompt(Lang::En).restart, update_prompt(Lang::En).later), ("Restart", "Later"));
+        for texts in [ru, update_prompt(Lang::En)] {
+            assert!(!texts.content.contains("  ") && !texts.fallback.contains("  "), "line continuations left double spaces");
+        }
+        assert_eq!(menu(Lang::Ru).restart_update, "Перезапустить для обновления");
     }
 
     #[test]

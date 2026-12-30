@@ -24,5 +24,9 @@ fn lock_dll_search_order() {
 fn main() {
     #[cfg(windows)]
     lock_dll_search_order();
+    // D145: the same executable is the helper that restarts the app for a waiting Store update; it runs before Tauri.
+    if let Some(code) = ironmemo_recorder_lib::relaunch::helper_main() {
+        std::process::exit(code);
+    }
     ironmemo_recorder_lib::run();
 }

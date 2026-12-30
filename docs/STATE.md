@@ -1,8 +1,32 @@
 # STATE — IronMemo Windows recorder (single writer: main session)
 
-Updated: 2026-12-29 09:42 local (UTC-05:00).
+Updated: 2026-12-29 21:24 local (UTC-05:00).
 
 ## Last finished stage
+Store restart prompt, 2026-12-29 (decision D145, the follow-up of D143; docs/13 section 8). In the Store package
+only (channel msix, and a StoreContext only after Package::Current().SignatureKind() == Store), after 5 quiet minutes
+(recorder Idle, no upload moving) the app asks the Store 10 min after start and then every 4 h whether an update waits
+for it to close (a Store queue item of this family, kind Update, extended state 10 or 14; or PackageCatalog
+staging/updating of a newer version while it runs; the offered version alone is only logged), each WinRT call bounded
+at 30 s. With evidence it shows a TaskDialog «Перезапустить» / «Позже» (24 h snooze; tray item «Перезапустить для
+обновления» meanwhile), never during a recording or an upload. «Перезапустить» starts the app's own exe as a helper
+(`--relaunch-after-exit <pid> <AUMID>`, handled in main before Tauri) and quits; the helper waits for the exit and
+starts explorer.exe shell:AppsFolder\<AUMID>; a memo in the data folder (store-update-restart.txt) makes the next
+start log whether the update applied and wait 24 h before asking again. New tests 22 (capture-win 5, shell 17),
+negative controls 5/5 (scripts\srp-negative-controls.py), Cargo.lock unchanged (new windows features of capture-win
+only). Not verified: a real Store install (no Partner Center account). An exe from the package folder started by the
+app runs inside the package, so the helper keeps the package in use while it waits and exits right after starting
+explorer.exe; whether the relaunch always applies the update shows only there (docs/13 section 8 says what to look
+at). Docs: QUESTIONS.md (D145), docs/13 section 8, STATUS.md section 7, FINAL-REPORT section 9. Logs and scripts:
+D:\CLAUDE PROJECT\Temp\ironmemo-win\srp-logs\, srp-controls\, srp-research\ and scripts\srp-*.
+Full verification 21:14-21:23 on d6bedf4 plus this round's change
+(D:\CLAUDE PROJECT\Temp\ironmemo-win\verify-srp\summary.log): 42 steps, all exit 0 - workspace 491 passed / 0 failed /
+21 ignored, the shell without the engine 191, clippy x3, round and required tests (the new shell and capture-win
+tests by name), the previous round's memory test and controls, the five negative controls, fmt, freeze, IPC,
+workflow, the MSIX gate and its two control sets, secrets, UI-OK, the network self-test, eol 0, locks unchanged. The
+first run (20:58-21:08, logs in verify-srp\run1\) on the code before the restart memo: 42 of 42 steps exit 0. Not
+re-run: the hardware suites and the root ledger (R5 plays sound; a new yes is needed).
+
 Upload copy streaming, 2026-12-29 (decision D144, founder answer 31, review item LA6). The upload copy, the .opus
 export, compaction_map and the decode for .wav read the segments in two passes, one segment (at most 60 s) in memory
 at a time: the plan pass checks each segment against its stored SHA-256 (D94, the same error) and keeps only the header
@@ -238,7 +262,8 @@ installer hook, side session) -> 7876312 (D23 in STATE and FINAL-REPORT) -> ca78
 -> PR #25 (founder decisions В1-В4, В8): 6fa05e1 -> 3b91630 -> d442840 -> 4d05471 -> c23afbc -> b154bbc -> 53ae764 -> e20cc51 (merge)
 -> git order and review gaps D138-D142: 018ecb0
 -> MSIX deferred update D143: 2f41d97
--> upload copy streaming D144 (this commit).
+-> upload copy streaming D144: d6bedf4
+-> Store restart prompt D145 (this commit).
 After the third root run the folder was absent: the gates leave no trace in
 the profile. Remote origin = https://github.com/PMtech-am/ironmemo-windows-app (account PMtech-am), created
 2026-12-24 at the founder's request and public since then (found on 2026-12-28: GitHub gives 2026-12-24T15:05:20Z for
@@ -266,6 +291,7 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 | git order and review gaps (2026-12-28) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\verify-review-gaps-claude.sh (36 steps, all exit 0, 18:05-18:11) and gs-negative-abort.py (NEGATIVE CONTROL OK); the root ledger was not re-run (R5 plays sound: ask first) |
 | MSIX deferred update (2026-12-28/29) | no ledger of its own; checks: D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\msix-defer-gate-controls.py (GATE CONTROLS OK 15/15), msix-defer-buildcheck-controls.ps1 (BUILD CHECK CONTROLS OK 9/9), msix-defer-build-negative.py (BUILD NEGATIVE CONTROL OK) the Store-channel build (MSIX BUILT) and verify-msix-defer.sh (38 steps, all exit 0, 08:49-08:54); the root ledger was not re-run (R5 plays sound: ask first) |
 | Upload copy streaming (2026-12-29) | no ledger of its own; checks: the before/after hash run (HASHES IDENTICAL 42 of 42; D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\ucs-zz_copy_hashes.rs.txt, ucs-hashes-before.txt, ucs-hash-verify-final.log), tests/upload_copy_memory.rs (PEAK HEAP FLAT), scripts\ucs-negative-controls.py (NEGATIVE CONTROLS OK 3/3) and verify-ucs.sh (40 steps, all exit 0, 09:55-10:03; the first run 09:42-09:50 had one timing failure of an engine test, see the stage paragraph); the root ledger was not re-run (R5 plays sound: ask first) |
+| Store restart prompt (2026-12-29) | no ledger of its own; checks: scripts\srp-negative-controls.py (NEGATIVE CONTROLS OK 5/5) and verify-srp.sh (42 steps, all exit 0, 21:14-21:23; the first run 20:58-21:08 on the code before the restart memo, also 42 of 42); not verified on a real Store install; the root ledger was not re-run (R5 plays sound: ask first) |
 
 ## Next action
 1. Founder: the repository is public since its creation (2026-12-24): keep it public or make it private (on GitHub
@@ -279,9 +305,9 @@ their leaf ledgers are copied to D:\CLAUDE PROJECT\Temp\ironmemo-win\worktree-un
 3. Founder: the Kaspersky exclusion for cargo.exe (answer 9 B; docs/13 section 5.1; builds use toolchain 1.101.0
    meanwhile). Lawyer: the Terms for other markets (answer 3 B) and the wording of the consent sentence (В3).
 4. Viktor: docs/13 section 4, questions 1-24 (issue #7). Unanswered founder questions 6, 8, 11, 12, 25-28 and 42
-   (MinVersion of the Store package, D143). Backlog: docs/13 section 8 (the check of the MSIX deferred update on a real
-   Store install and the idle restart-to-update prompt of D143, the app version in the comment header of the upload
-   copy found with D144, and others).
+   (MinVersion of the Store package, D143). Backlog: docs/13 section 8 (the check of the MSIX deferred update and of
+   the restart prompt of D145 on a real Store install, the app version in the comment header of the upload copy found
+   with D144, and others).
 5. After any later change to code or installers: re-run the affected leaf, then the root ledger through
    D:\CLAUDE PROJECT\Temp\ironmemo-win\scripts\root-run.mjs (it rebuilds the approved PATH and refuses on a
    mismatch). Its log must start with `start HH:MM:SS on <sha>` and end with `ROOT_EXIT=<n> end HH:MM:SS`
@@ -297,9 +323,14 @@ check (QUESTIONS.md; open question 7 keeps the upstream report); D24-D35 audio r
 docs/09-audio-review.md); D36-D41 backend review (QUESTIONS.md, docs/10-backend-review.md); D42-D48 review of the
 backend fixes (G3); D49-D50 code style and the synthetic lockstep; D51-D68 second audio round
 (docs/11-audio-quality-review.md, AUDIO-POLICY.md); D69-D81 fixes from the second opinion G4 (uploads and the account
-D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142; D143 the MSIX package defers a Store update while the app runs, 2026-12-29 (QUESTIONS.md, docs/13 sections 8 and 9); D144 the upload copy, the .opus export and the decode read one segment at a time, 2026-12-29 (QUESTIONS.md, docs/13 section 8, docs/12 LA6).
+D69-D75, audio D76-D81); D82-D125 review round 2026-12-25 (QUESTIONS.md, docs/12-security-and-logic-review.md): icon D82, sound gate D83-D84, audio crate D85-D96, shell security D97-D102, D111, D114, D119, UI D103, D108, D123, CI D110, D112, D113, shell logic D104-D107, D109, D115, D120-D122, engine D116-D118, tests D124-D125; D126-D137 founder-answers round 2026-12-26 (QUESTIONS.md, docs/13-founder-answers.md): answer readings D126-D129, owner-only folders and wide groups D130-D131, release pipeline and GitHub plan limits D132, stalled disk D133, sign-in D134, upload D135, the start-up sign-in request removed D136, the RAM negative control waits 0 s D137; D138-D142 git order and review gaps 2026-12-28 (QUESTIONS.md): the credits warning fails closed D138, no self-updater D139, the server abort off the cancel path D140, a true Cancel confirmation D141, the git and GitHub order D142; D143 the MSIX package defers a Store update while the app runs, 2026-12-29 (QUESTIONS.md, docs/13 sections 8 and 9); D144 the upload copy, the .opus export and the decode read one segment at a time, 2026-12-29 (QUESTIONS.md, docs/13 section 8, docs/12 LA6); D145 the Store package offers a full restart when a deferred update waits and the app is idle, 2026-12-29 (QUESTIONS.md, docs/13 section 8).
 
 ## Key facts
+- Store restart (D145): StoreContext only in channel msix and only for a Store-signed package
+  (Package::Current().SignatureKind() == Store); a developer-signed MSIX never asks the Store. An exe from the package
+  folder started by the app runs inside the package, so the relaunch helper keeps the package in use until it exits
+  (right after starting explorer.exe). windows 0.62 keeps IAsyncOperation in the windows-future crate and does not
+  re-export it: the Store calls poll Status() instead of naming the type, so Cargo.lock stays unchanged.
 - Upload copy (D144): the copy, the .opus export, compaction_map and decode_recording_with read one segment at a time
   in two passes; read_recording keeps the whole recording in memory and is for tests and tools only. The bytes of the
   copy include the app version (the vendor string in its OpusTags).

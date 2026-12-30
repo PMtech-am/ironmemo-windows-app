@@ -804,7 +804,12 @@ impl Harness {
                     tracker.apply(&event);
                 }
                 ReactorMsg::Forget(id) => tracker.forget_recording(&id),
-                ReactorMsg::LanguageChanged | ReactorMsg::Shutdown => {}
+                ReactorMsg::LanguageChanged
+                | ReactorMsg::Shutdown
+                | ReactorMsg::StoreChecked(_)
+                | ReactorMsg::UpdateStaged(_)
+                | ReactorMsg::UpdateAnswer(_)
+                | ReactorMsg::RestartForUpdate => {}
             }
         }
         tracker.view()

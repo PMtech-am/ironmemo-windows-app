@@ -598,6 +598,35 @@ pub fn quit(app: &AppHandle, state: &AppState) {
     app.exit(0);
 }
 
+/// Restart to finish a Store update that waits for the app to close (D145): start the relaunch helper
+/// ([`crate::relaunch`]), then quit as usual. The tray thread calls this only while the app is quiet (no recording, no
+/// upload moving); the recorder is asked once more here, because a recording started a moment ago may not have reached
+/// the tray yet. When the helper cannot start, the app keeps running and the tray keeps its restart item. A memo in
+/// the data folder tells the next start that it follows a restart for an update ([`crate::store_update::after_restart`]).
+pub fn restart_for_update(app: &AppHandle, state: &AppState) {
+    if state.is_quitting() {
+        return;
+    }
+    if recording::status(state).phase != Phase::Idle {
+        tracing::info!("restart for the Store update postponed: a recording started");
+        return;
+    }
+    let memo = state.paths.update_restart_memo();
+    if let Err(err) = crate::store_update::leave_restart_memo(&memo, &crate::os::package_version().unwrap_or_default()) {
+        tracing::debug!(error = %err, "the restart memo could not be written");
+    }
+    match crate::relaunch::spawn_helper() {
+        Ok(()) => {
+            tracing::info!("restarting to finish a Store update");
+            quit(app, state);
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&memo);
+            tracing::warn!(error = %err, "the restart for the Store update could not be arranged; the app keeps running");
+        }
+    }
+}
+
 /// The engine side of quit once `quitting` is set (D90): seal a running recording (after the engine call in progress,
 /// if any), stop the upload worker, then look once more. `recording::start` refuses once `quitting` is set, checked
 /// under the recorder lock, so nothing should have started meanwhile; a recording that started some other way is

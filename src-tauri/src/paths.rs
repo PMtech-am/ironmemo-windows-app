@@ -66,6 +66,12 @@ impl Paths {
     pub fn self_test_dir(&self) -> PathBuf {
         self.data_dir.join("self-test")
     }
+
+    /// Left before a restart for a Store update (D145): the version that restarted and when; the next start reads
+    /// and removes it.
+    pub fn update_restart_memo(&self) -> PathBuf {
+        self.data_dir.join("store-update-restart.txt")
+    }
 }
 
 /// Why a release build is not in the test mode.

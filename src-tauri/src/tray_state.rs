@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use audio_pipeline::ipc::{AppEvent, Phase, RecorderStatus, RecordingInfo, RecordingState, SourceKind, TrayState, WarningCode};
 
 use crate::state::AppState;
+use crate::store_update::{Answer, Probe};
 
 /// Warnings that turn the tray red during a recording (sound is being lost or the recording is at risk).
 pub const CRITICAL_WARNINGS: &[WarningCode] = &[
@@ -275,6 +276,14 @@ pub enum ReactorMsg {
     LanguageChanged,
     /// A recording was deleted.
     Forget(String),
+    /// A Store update check came back (D145).
+    StoreChecked(Probe),
+    /// Windows staged a newer version of the package while the app runs (D145).
+    UpdateStaged(String),
+    /// The person answered the restart question (D145).
+    UpdateAnswer(Answer),
+    /// "Restart to update" from the tray menu or the question (D145); refused unless the app is quiet.
+    RestartForUpdate,
     /// Stop the thread (quit).
     Shutdown,
 }
@@ -310,6 +319,26 @@ impl ReactorHandle {
     /// A recording was deleted.
     pub fn forget(&self, id: &str) {
         self.send(ReactorMsg::Forget(id.to_string()));
+    }
+
+    /// A Store update check came back.
+    pub fn store_checked(&self, probe: Probe) {
+        self.send(ReactorMsg::StoreChecked(probe));
+    }
+
+    /// Windows staged version `version` of the package.
+    pub fn update_staged(&self, version: String) {
+        self.send(ReactorMsg::UpdateStaged(version));
+    }
+
+    /// The restart question was answered.
+    pub fn update_answer(&self, answer: Answer) {
+        self.send(ReactorMsg::UpdateAnswer(answer));
+    }
+
+    /// Restart to finish a waiting update (the tray thread checks the app is quiet first).
+    pub fn restart_for_update(&self) {
+        self.send(ReactorMsg::RestartForUpdate);
     }
 
     /// Stop the tray thread.

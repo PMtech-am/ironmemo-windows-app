@@ -4,6 +4,8 @@
 //! it), so the Win32 calls it needs are declared directly: `SystemParametersInfoW` (user32),
 //! `GetUserDefaultUILanguage`, `GetCurrentProcess` and `CloseHandle` (kernel32), `OpenProcessToken`,
 //! `GetTokenInformation` and `RegGetValueW` (advapi32), and `PlaySoundW` (winmm, for the onboarding microphone clip).
+//! Calls that need WinRT or larger Win32 structures go through `capture_win`, which has the `windows` crate: the
+//! Windows build, the Store update watch and the restart question (D145).
 
 use std::path::Path;
 
@@ -188,6 +190,53 @@ pub fn os_build() -> u32 {
 #[cfg(not(windows))]
 pub fn os_build() -> u32 {
     0
+}
+
+/// Ask the restart question for a waiting Store update (D145); blocks until answered, so it runs on its own thread.
+/// `Some(true)`: restart; `Some(false)`: later (also closing the box); `None`: no box could be shown.
+#[cfg(windows)]
+pub fn ask_restart(texts: &crate::i18n::UpdatePromptTexts) -> Option<bool> {
+    use capture_win::dialog::{ask, Choice, Question};
+    let question = Question {
+        title: texts.title,
+        instruction: texts.instruction,
+        content: texts.content,
+        primary: texts.restart,
+        secondary: texts.later,
+        fallback: texts.fallback,
+    };
+    ask(&question).map(|choice| choice == Choice::Primary)
+}
+
+/// No question outside Windows.
+#[cfg(not(windows))]
+pub fn ask_restart(_texts: &crate::i18n::UpdatePromptTexts) -> Option<bool> {
+    None
+}
+
+/// Call `on_newer(version)` when Windows stages a newer version of the Store package while the app runs (D145). An
+/// error (no package identity, not signed by the Store, no catalog) means nothing is watched.
+#[cfg(windows)]
+pub fn watch_store_staging(on_newer: impl Fn(String) + Send + Sync + 'static) -> Result<(), String> {
+    capture_win::store::watch_staging(on_newer)
+}
+
+/// Nothing to watch outside Windows.
+#[cfg(not(windows))]
+pub fn watch_store_staging(_on_newer: impl Fn(String) + Send + Sync + 'static) -> Result<(), String> {
+    Err("no Microsoft Store outside Windows".to_string())
+}
+
+/// The version of the running package (`1.2.3.0`), read from the package id (D145); `None` without package identity.
+#[cfg(windows)]
+pub fn package_version() -> Option<String> {
+    capture_win::store::current_version()
+}
+
+/// No packages outside Windows.
+#[cfg(not(windows))]
+pub fn package_version() -> Option<String> {
+    None
 }
 
 /// `nsis` | `msi` | `msix` | `dev`: a value baked in by CI (`IRONMEMO_DISTRIBUTION`) wins; debug builds are
