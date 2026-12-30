@@ -449,6 +449,9 @@ impl Outbox for SqliteOutbox {
             let staged = root.join(STAGING_DIR).join(staging_file_name(id));
             let _ = fs::remove_file(staged);
         }
+        // D147 writes a TITLE.txt beside the segments; remove it so the empty folder can be removed below. Any other
+        // file the user put there stays, and so does the folder with it.
+        let _ = fs::remove_file(dir.join("TITLE.txt"));
         // Only an empty folder is removed; anything else the user put there stays.
         let _ = fs::remove_dir(&dir);
         Ok(())
