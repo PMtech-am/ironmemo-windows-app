@@ -17,6 +17,7 @@ ogg = { workspace = true }
 earshot = { workspace = true }
 rubato = { workspace = true }
 hound = { workspace = true }
+mp3lame-encoder = { workspace = true }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

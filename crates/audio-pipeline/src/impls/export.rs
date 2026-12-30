@@ -31,6 +31,7 @@ use crate::impls::util::{
     ms_to_samples, samples_to_ms, sanitize_file_stem, sha256_file, sha256_hex, staging_file_name, unique_path, STAGING_DIR,
 };
 use crate::ipc::{ExportFormat, ExportResult};
+use mp3lame_encoder::{Bitrate, Builder as Mp3Builder, DualPcm, FlushNoGap, Quality as Mp3Quality};
 use crate::{
     Outbox, PipelineError, RecordingInfo, Result, SegmentMeta, SpeechSpan, UploadBackend, UploadOutcome, UploadReceipt, UploadRequest,
     UploadResume, OUTPUT_CHANNELS, PIPELINE_SAMPLE_RATE, SILENCE_COMPACT_KEEP_MS, SILENCE_COMPACT_MIN_MS,
@@ -627,6 +628,72 @@ pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportF
                     Ok(())
                 })?;
                 writer.finalize().map_err(|e| PipelineError::Storage(format!("wav: {e}")))?;
+                // Windows flushes file buffers only through a handle with write access.
+                fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+            fs::rename(&part, &path)?;
+            path
+        }
+        ExportFormat::Mp3 => {
+            // D149 Rev 5: decode Opus segments to interleaved f32 stereo at 48 kHz, split per channel,
+            // convert to i16, feed LAME 3.100 (static, LGPL-3.0; source via public GitHub repo).
+            // 128 kbps CBR, J-Stereo at quality 2 (near-best, modest CPU overhead).
+            let path = unique_path(dir, &stem, "mp3");
+            let part = part_path(&path);
+            let mut encoder = Mp3Builder::new()
+                .ok_or_else(|| PipelineError::Codec("mp3: lame allocation failed".into()))?
+                .with_num_channels(OUTPUT_CHANNELS as u8)
+                .map_err(|e| PipelineError::Codec(format!("mp3: channels: {e:?}")))?
+                .with_sample_rate(PIPELINE_SAMPLE_RATE)
+                .map_err(|e| PipelineError::Codec(format!("mp3: sample rate: {e:?}")))?
+                .with_brate(Bitrate::Kbps128)
+                .map_err(|e| PipelineError::Codec(format!("mp3: bitrate: {e:?}")))?
+                .with_quality(Mp3Quality::NearBest)
+                .map_err(|e| PipelineError::Codec(format!("mp3: quality: {e:?}")))?
+                .build()
+                .map_err(|e| PipelineError::Codec(format!("mp3: build: {e:?}")))?;
+            let result = (|| -> Result<()> {
+                let mut writer = BufWriter::new(File::create(&part)?);
+                let mut left: Vec<i16> = Vec::with_capacity(5_760);
+                let mut right: Vec<i16> = Vec::with_capacity(5_760);
+                let mut mp3_buf: Vec<u8> = Vec::new();
+                decode_recording_with(outbox, recording_id, |block| {
+                    left.clear();
+                    right.clear();
+                    for pair in block.chunks_exact(usize::from(OUTPUT_CHANNELS)) {
+                        left.push((pair[0].clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+                        right.push((pair[1].clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+                    }
+                    let needed = mp3lame_encoder::max_required_buffer_size(left.len());
+                    mp3_buf.clear();
+                    if mp3_buf.capacity() < needed {
+                        mp3_buf.reserve(needed - mp3_buf.capacity());
+                    }
+                    let n = encoder
+                        .encode(DualPcm { left: &left, right: &right }, mp3_buf.spare_capacity_mut())
+                        .map_err(|e| PipelineError::Codec(format!("mp3: encode: {e:?}")))?;
+                    unsafe {
+                        mp3_buf.set_len(n);
+                    }
+                    writer.write_all(&mp3_buf).map_err(|e| PipelineError::Storage(format!("mp3: {e}")))?;
+                    Ok(())
+                })?;
+                // Flush: LAME holds up to 1152 samples per channel in its internal buffer.
+                let flush_needed = mp3lame_encoder::max_required_buffer_size(1152);
+                let mut flush_buf: Vec<u8> = Vec::with_capacity(flush_needed);
+                let n = encoder
+                    .flush::<FlushNoGap>(flush_buf.spare_capacity_mut())
+                    .map_err(|e| PipelineError::Codec(format!("mp3: flush: {e:?}")))?;
+                unsafe {
+                    flush_buf.set_len(n);
+                }
+                writer.write_all(&flush_buf).map_err(|e| PipelineError::Storage(format!("mp3: {e}")))?;
+                writer.flush().map_err(|e| PipelineError::Storage(format!("mp3: {e}")))?;
                 // Windows flushes file buffers only through a handle with write access.
                 fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
                 Ok(())

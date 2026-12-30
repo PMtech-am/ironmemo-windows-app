@@ -575,6 +575,8 @@ pub enum ExportFormat {
     Opus,
     /// 48 kHz 16-bit stereo WAV (decoded).
     Wav,
+    /// 48 kHz stereo MP3, 128 kbps CBR (decoded, re-encoded via LAME 3.100, D149 Rev 5).
+    Mp3,
 }
 
 /// Export a recording into `<recordings dir>/exports`.

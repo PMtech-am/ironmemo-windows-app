@@ -824,21 +824,33 @@ function Saved({ info }: { info: RecordingInfo }) {
             {t.saved.openInWeb}
           </button>
         ) : null}
-        <div className="grid">
-          {uploadable && (
-            <>
-              <button type="button" className="btn" id="expOpus" onClick={() => void exportRecording(m, info.id, 'opus')}>
-                {t.saved.exportOpus}
-              </button>
-              <button type="button" className="btn" id="expWav" onClick={() => void exportRecording(m, info.id, 'wav')}>
-                {t.saved.exportWav}
-              </button>
-            </>
-          )}
-          <button type="button" className="btn" id="openDir" onClick={() => void call('open_recordings_folder', { id: info.id }).catch(m.fail)}>
-            {t.saved.openFolder}
-          </button>
-        </div>
+        {uploadable && (
+          <div className="export-row">
+            <button
+              type="button"
+              className="btn primary export-mp3"
+              id="expMp3"
+              onClick={() => void exportRecording(m, info.id, 'mp3')}
+            >
+              <span className="export-mp3-title">{t.saved.exportMp3}</span>
+              <span className="export-mp3-hint">{t.saved.exportMp3Hint}</span>
+            </button>
+            <details className="other-formats">
+              <summary className="btn other-formats-summary">{t.saved.otherFormats}</summary>
+              <div className="other-formats-body">
+                <button type="button" className="btn" id="expOpus" onClick={() => void exportRecording(m, info.id, 'opus')}>
+                  {t.saved.exportOpus}
+                </button>
+                <button type="button" className="btn" id="expWav" onClick={() => void exportRecording(m, info.id, 'wav')}>
+                  {t.saved.exportWav}
+                </button>
+              </div>
+            </details>
+          </div>
+        )}
+        <button type="button" className="btn" id="openDir" onClick={() => void call('open_recordings_folder', { id: info.id }).catch(m.fail)}>
+          {t.saved.openFolder}
+        </button>
       </div>
       <button type="button" className="btn" id="newRec" onClick={() => m.setSaved(null)}>
         {t.saved.newRecording}

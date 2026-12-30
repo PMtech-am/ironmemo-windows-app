@@ -252,7 +252,8 @@ export interface UploadProgress {
 
 export type ExportFormat =
   | 'opus'
-  | 'wav';
+  | 'wav'
+  | 'mp3';
 
 export interface ExportRequest {
   recordingId: string;
