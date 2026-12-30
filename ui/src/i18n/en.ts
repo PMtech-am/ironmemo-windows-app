@@ -148,6 +148,7 @@ export const en: Dict = {
     exportWav: 'Export .wav',
     exportMp3: 'Export MP3',
     exportMp3Hint: 'for phone and email',
+    exporting: 'Saving the file…',
     otherFormats: 'Other formats',
     openFolder: 'Open folder',
     openInWeb: 'Open in IronMemo',

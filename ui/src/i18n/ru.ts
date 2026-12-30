@@ -156,6 +156,7 @@ export const ru = {
     exportWav: 'Экспорт .wav',
     exportMp3: 'Экспорт MP3',
     exportMp3Hint: 'для телефона и почты',
+    exporting: 'Сохраняем файл…',
     otherFormats: 'Другие форматы',
     openFolder: 'Открыть папку',
     openInWeb: 'Открыть в IronMemo',

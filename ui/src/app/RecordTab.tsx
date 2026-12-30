@@ -698,6 +698,22 @@ function Saved({ info }: { info: RecordingInfo }) {
   const { t } = m;
   const [title, setTitle] = useState(info.title);
   const [confirmLowSpeech, setConfirmLowSpeech] = useState(false);
+  // While an export IPC is in flight the three export buttons are disabled: a second click would
+  // otherwise race with the first and write two copies of the same recording. The ref guards
+  // against double-clicks faster than a re-render.
+  const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
+  const doExport = async (format: ExportFormat) => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    try {
+      await exportRecording(m, info.id, format);
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
+    }
+  };
   const pill = statusPill(t, info, uploadPercent(m, info.id));
   // Stopped by an engine error: the cause in a banner; a recording without audio has nothing to upload or export (D103).
   const error = stopError(info);
@@ -830,19 +846,26 @@ function Saved({ info }: { info: RecordingInfo }) {
               type="button"
               className="btn primary export-mp3"
               id="expMp3"
-              onClick={() => void exportRecording(m, info.id, 'mp3')}
+              disabled={exporting}
+              onClick={() => void doExport('mp3')}
             >
-              <span className="export-mp3-title">{t.saved.exportMp3}</span>
-              <span className="export-mp3-hint">{t.saved.exportMp3Hint}</span>
+              {exporting ? (
+                <span className="export-mp3-title">{t.saved.exporting}</span>
+              ) : (
+                <>
+                  <span className="export-mp3-title">{t.saved.exportMp3}</span>
+                  <span className="export-mp3-hint">{t.saved.exportMp3Hint}</span>
+                </>
+              )}
             </button>
             <details className="other-formats">
               <summary className="btn other-formats-summary">{t.saved.otherFormats}</summary>
               <div className="other-formats-body">
-                <button type="button" className="btn" id="expOpus" onClick={() => void exportRecording(m, info.id, 'opus')}>
-                  {t.saved.exportOpus}
+                <button type="button" className="btn" id="expOpus" disabled={exporting} onClick={() => void doExport('opus')}>
+                  {exporting ? t.saved.exporting : t.saved.exportOpus}
                 </button>
-                <button type="button" className="btn" id="expWav" onClick={() => void exportRecording(m, info.id, 'wav')}>
-                  {t.saved.exportWav}
+                <button type="button" className="btn" id="expWav" disabled={exporting} onClick={() => void doExport('wav')}>
+                  {exporting ? t.saved.exporting : t.saved.exportWav}
                 </button>
               </div>
             </details>

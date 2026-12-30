@@ -1,5 +1,5 @@
 // "История" tab (docs/05 3.4): recordings with status pills, row actions and bookmarks.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RecordingInfo } from '../contract/ipc';
 import { Banner, MoreIcon } from './components';
 import { stoppedByError, uploadErrorText } from './displayRules';
@@ -17,8 +17,24 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
   const [menu, setMenu] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [cancelAsk, setCancelAsk] = useState(false);
+  // While an export IPC is in flight the three export buttons are disabled: a second click would
+  // otherwise race with the first and write two copies of the same recording (30.12 session: two
+  // identical WAVs 3 s apart). The ref guards against double-clicks faster than a re-render.
+  const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
   const pill = statusPill(t, r, uploadPercent(m, r.id));
   const running = r.state === 'recording' || r.state === 'paused';
+  const doExport = async (format: 'mp3' | 'opus' | 'wav') => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    try {
+      await exportRecording(m, r.id, format);
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
+    }
+  };
   // A recording without audio (an engine error before anything was sealed) has nothing to upload or export (D103).
   const uploadable = r.durationMs > 0;
   const canSend = uploadable && (r.state === 'savedLocal' || r.state === 'interrupted' || r.state === 'queued');
@@ -122,8 +138,8 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
             </button>
           )}
           {uploadable && (
-            <button type="button" className="btn" data-exp={r.id} disabled={running} onClick={() => void exportRecording(m, r.id, 'mp3')}>
-              {t.history.export}
+            <button type="button" className="btn" data-exp={r.id} disabled={running || exporting} onClick={() => void doExport('mp3')}>
+              {exporting ? t.saved.exporting : t.history.export}
             </button>
           )}
           <button
@@ -141,13 +157,13 @@ function HistoryItem({ r }: { r: RecordingInfo }) {
       {menu && !confirm && !cancelAsk && (
         <div className="menu" role="menu">
           {uploadable && (
-            <button type="button" role="menuitem" data-exp-opus={r.id} onClick={() => void exportRecording(m, r.id, 'opus')} disabled={running}>
-              {t.saved.exportOpus}
+            <button type="button" role="menuitem" data-exp-opus={r.id} onClick={() => void doExport('opus')} disabled={running || exporting}>
+              {exporting ? t.saved.exporting : t.saved.exportOpus}
             </button>
           )}
           {uploadable && (
-            <button type="button" role="menuitem" onClick={() => void exportRecording(m, r.id, 'wav')} disabled={running}>
-              {t.saved.exportWav}
+            <button type="button" role="menuitem" onClick={() => void doExport('wav')} disabled={running || exporting}>
+              {exporting ? t.saved.exporting : t.saved.exportWav}
             </button>
           )}
           <button type="button" role="menuitem" onClick={() => void call('open_recordings_folder', { id: r.id }).catch(m.fail)}>
