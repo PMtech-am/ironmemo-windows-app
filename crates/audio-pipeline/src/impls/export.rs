@@ -31,7 +31,7 @@ use crate::impls::util::{
     ms_to_samples, samples_to_ms, sanitize_file_stem, sha256_file, sha256_hex, staging_file_name, unique_path, STAGING_DIR,
 };
 use crate::ipc::{ExportFormat, ExportResult};
-use mp3lame_encoder::{Bitrate, Builder as Mp3Builder, DualPcm, FlushNoGap, Quality as Mp3Quality};
+use mp3lame_encoder::{Bitrate, Builder as Mp3Builder, FlushNoGap, MonoPcm, Quality as Mp3Quality};
 use crate::{
     Outbox, PipelineError, RecordingInfo, Result, SegmentMeta, SpeechSpan, UploadBackend, UploadOutcome, UploadReceipt, UploadRequest,
     UploadResume, OUTPUT_CHANNELS, PIPELINE_SAMPLE_RATE, SILENCE_COMPACT_KEEP_MS, SILENCE_COMPACT_MIN_MS,
@@ -574,6 +574,43 @@ pub fn decode_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<Vec<f
     Ok(all)
 }
 
+/// Target peak for the MP3 listening mix (-3 dBFS). The soft headroom keeps the file below true-peak +0 dBFS even after
+/// LAME's filterbank adds a small overshoot.
+const MP3_TARGET_PEAK: f32 = 0.7079;
+/// Mic attenuation while the remote channel is above [`REMOTE_ACTIVE_THRESHOLD`] (-12 dB, same as macOS D90).
+const MP3_MIC_DUCK: f32 = 0.2512;
+/// Mic boost while the remote is quiet (+6 dB). The final peak-normalization step caps the overall gain, so the mic can
+/// never clip the file on its own.
+const MP3_MIC_BOOST: f32 = 2.0;
+/// One-pole coefficient for the remote-channel envelope (~110 ms time constant at 48 kHz: `1 - exp(-1 / (0.110 * 48000))`).
+const REMOTE_ENV_COEFF: f32 = 0.00019;
+/// Remote envelope above this means "the other side is speaking" (-35 dBFS).
+const REMOTE_ACTIVE_THRESHOLD: f32 = 0.0178;
+/// One-pole coefficient for the mic gain crossover (~7 ms, enough to hide the duck/boost switch without clicks).
+const MIC_GAIN_COEFF: f32 = 0.003;
+
+/// Streaming state for the MP3 listening mix. Starts at the "nobody is talking" baseline (mic boosted, remote silent).
+/// Reset identically for the measure and the encode pass so both see the same mix.
+struct MixState {
+    remote_env: f32,
+    mic_gain: f32,
+}
+
+impl MixState {
+    fn new() -> Self {
+        Self { remote_env: 0.0, mic_gain: MP3_MIC_BOOST }
+    }
+
+    /// Update the envelope and the smoothed mic gain, then return one mono sample.
+    #[inline]
+    fn step(&mut self, left: f32, right: f32) -> f32 {
+        self.remote_env += REMOTE_ENV_COEFF * (right.abs() - self.remote_env);
+        let target = if self.remote_env > REMOTE_ACTIVE_THRESHOLD { MP3_MIC_DUCK } else { MP3_MIC_BOOST };
+        self.mic_gain += MIC_GAIN_COEFF * (target - self.mic_gain);
+        left * self.mic_gain + right
+    }
+}
+
 /// Bytes of the WAV header hound writes for 16-bit stereo (RIFF, `fmt ` with PCMWAVEFORMAT, `data` chunk header).
 const WAV_HEADER_BYTES: u64 = 44;
 /// Bytes of one 48 kHz frame in the WAV export (16-bit stereo).
@@ -640,18 +677,34 @@ pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportF
             path
         }
         ExportFormat::Mp3 => {
-            // D149 Rev 5: decode Opus segments to interleaved f32 stereo at 48 kHz, split per channel,
-            // convert to i16, feed LAME 3.100 (static, LGPL-3.0; source via public GitHub repo).
-            // 128 kbps CBR, J-Stereo at quality 2 (near-best, modest CPU overhead).
+            // D154 Rev 5 listening mix: two-pass streaming mono mixdown with mic ducking, peak-normalized to
+            // -3 dBFS, encoded by LAME 3.100 (static, LGPL-3.0; source via public GitHub repo) at mono 48 kHz
+            // 64 kbps CBR, quality 2 (near-best). Pass 1 measures the peak, pass 2 encodes with the makeup
+            // gain. Both passes build the mix with a fresh [`MixState`], so the sample-for-sample mix is
+            // identical in the two passes.
             let path = unique_path(dir, &stem, "mp3");
             let part = part_path(&path);
+            let mut measure = MixState::new();
+            let mut peak: f32 = 1.0e-6;
+            decode_recording_with(outbox, recording_id, |block| {
+                for pair in block.chunks_exact(usize::from(OUTPUT_CHANNELS)) {
+                    let s = measure.step(pair[0], pair[1]);
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+                Ok(())
+            })?;
+            // Cap the makeup gain at +20 dB so a nearly-silent recording does not pump background noise to the roof.
+            let gain = (MP3_TARGET_PEAK / peak).min(10.0);
             let mut encoder = Mp3Builder::new()
                 .ok_or_else(|| PipelineError::Codec("mp3: lame allocation failed".into()))?
-                .with_num_channels(OUTPUT_CHANNELS as u8)
+                .with_num_channels(1)
                 .map_err(|e| PipelineError::Codec(format!("mp3: channels: {e:?}")))?
                 .with_sample_rate(PIPELINE_SAMPLE_RATE)
                 .map_err(|e| PipelineError::Codec(format!("mp3: sample rate: {e:?}")))?
-                .with_brate(Bitrate::Kbps128)
+                .with_brate(Bitrate::Kbps64)
                 .map_err(|e| PipelineError::Codec(format!("mp3: bitrate: {e:?}")))?
                 .with_quality(Mp3Quality::NearBest)
                 .map_err(|e| PipelineError::Codec(format!("mp3: quality: {e:?}")))?
@@ -659,23 +712,22 @@ pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportF
                 .map_err(|e| PipelineError::Codec(format!("mp3: build: {e:?}")))?;
             let result = (|| -> Result<()> {
                 let mut writer = BufWriter::new(File::create(&part)?);
-                let mut left: Vec<i16> = Vec::with_capacity(5_760);
-                let mut right: Vec<i16> = Vec::with_capacity(5_760);
+                let mut mono: Vec<i16> = Vec::with_capacity(5_760);
                 let mut mp3_buf: Vec<u8> = Vec::new();
+                let mut encode = MixState::new();
                 decode_recording_with(outbox, recording_id, |block| {
-                    left.clear();
-                    right.clear();
+                    mono.clear();
                     for pair in block.chunks_exact(usize::from(OUTPUT_CHANNELS)) {
-                        left.push((pair[0].clamp(-1.0, 1.0) * 32_767.0).round() as i16);
-                        right.push((pair[1].clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+                        let s = (encode.step(pair[0], pair[1]) * gain).clamp(-1.0, 1.0);
+                        mono.push((s * 32_767.0).round() as i16);
                     }
-                    let needed = mp3lame_encoder::max_required_buffer_size(left.len());
+                    let needed = mp3lame_encoder::max_required_buffer_size(mono.len());
                     mp3_buf.clear();
                     if mp3_buf.capacity() < needed {
                         mp3_buf.reserve(needed - mp3_buf.capacity());
                     }
                     let n = encoder
-                        .encode(DualPcm { left: &left, right: &right }, mp3_buf.spare_capacity_mut())
+                        .encode(MonoPcm(&mono), mp3_buf.spare_capacity_mut())
                         .map_err(|e| PipelineError::Codec(format!("mp3: encode: {e:?}")))?;
                     unsafe {
                         mp3_buf.set_len(n);
