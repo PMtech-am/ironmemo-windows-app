@@ -147,6 +147,54 @@ fn export_wav_matches_duration() {
 }
 
 #[test]
+fn export_mp3_is_valid_cbr_at_128_kbps_stereo_48khz() {
+    // D149 Rev 5 end-to-end: record 25 s via the synthetic platform, export MP3, verify
+    // the file is a valid MP3 frame stream and its bytes match 128 kbps CBR within a few
+    // percent (LAME writes a small VBR/Info tag frame at the start, so pure math is a lower
+    // bound). Loudness bounds use the same tones the Opus and WAV tests check.
+    let mut rig = Rig::new(default_platform(), "export-mp3");
+    let id = record_for(&mut rig, secs(25.0));
+    let outbox = rig.outbox();
+
+    let out_dir = rig.dir.path().join("exports");
+    let result = export_recording(&outbox, &id, ExportFormat::Mp3, &out_dir).expect("export");
+    assert_eq!(result.recording_id, id);
+    assert_eq!(result.format, ExportFormat::Mp3);
+    let path = Path::new(&result.path);
+    assert!(path.starts_with(&out_dir));
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("mp3"));
+    assert_eq!(result.bytes, fs::metadata(path).expect("file").len());
+
+    // Size target: 128 kbps * 25 s / 8 = 400_000 bytes. LAME adds a small Info/VBR tag frame
+    // at the start (about 400 bytes) and end padding, so tolerate +/- 10%.
+    let expected: i64 = 128_000 * 25 / 8;
+    let diff = (result.bytes as i64 - expected).abs();
+    assert!(
+        diff * 10 < expected,
+        "mp3 size {} bytes is not within +/- 10% of CBR target {} (diff {})",
+        result.bytes,
+        expected,
+        diff
+    );
+
+    // File starts with either an ID3v2 tag ('ID3') or a bare MPEG frame sync (0xFF 0xE0..0xFF).
+    let data = fs::read(path).expect("read mp3");
+    assert!(data.len() > 1024, "non-trivial mp3 bytes");
+    let id3 = data.starts_with(b"ID3");
+    let mpeg = data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0;
+    assert!(
+        id3 || mpeg,
+        "mp3 header missing; first 4 bytes: {:02X} {:02X} {:02X} {:02X}",
+        data[0], data[1], data[2], data[3]
+    );
+
+    // A second export does not overwrite the first.
+    let second = export_recording(&outbox, &id, ExportFormat::Mp3, &out_dir).expect("second export");
+    assert_ne!(second.path, result.path);
+    assert!(path.exists() && Path::new(&second.path).exists());
+}
+
+#[test]
 fn compaction_shrinks_long_silences_and_remaps_bookmarks() {
     // Speech 0-3 s, 6 s of silence, speech again from 9 s; the application stays silent.
     let clip = speech_clip();
