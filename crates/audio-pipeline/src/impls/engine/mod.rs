@@ -798,6 +798,15 @@ impl Engine {
             &id[..8]
         ));
         std::fs::create_dir_all(&dir)?;
+        // D147: write a human-readable TITLE.txt beside the segments so the user can identify
+        // the recording in Explorer (the folder name itself is a machine id for outbox stability).
+        let _ = std::fs::write(
+            dir.join("TITLE.txt"),
+            format!(
+                "{title}\r\n\r\nSource: {label}\r\nStarted: {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\r\n",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            ),
+        );
         let new = NewRecording {
             id: id.clone(),
             created_at_ms,
