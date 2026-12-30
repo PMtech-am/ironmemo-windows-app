@@ -142,6 +142,7 @@ export const en: Dict = {
     titleStopped: 'Recording stopped by an error',
     bookmarks: (n: number) => `${n} ${s(n, 'bookmark', 'bookmarks')}`,
     titleLabel: 'Recording title',
+    titlePlaceholder: 'Name this recording',
     upload: 'Upload to IronMemo',
     exportOpus: 'Export .opus',
     exportWav: 'Export .wav',

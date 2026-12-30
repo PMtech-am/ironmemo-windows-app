@@ -150,6 +150,7 @@ export const ru = {
     titleStopped: 'Запись остановлена из-за ошибки',
     bookmarks: (n: number) => `${n} ${pluralRu(n, 'закладка', 'закладки', 'закладок')}`,
     titleLabel: 'Название записи',
+    titlePlaceholder: 'Назовите эту запись',
     upload: 'Отправить в IronMemo',
     exportOpus: 'Экспорт .opus',
     exportWav: 'Экспорт .wav',

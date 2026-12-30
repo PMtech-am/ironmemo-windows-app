@@ -345,6 +345,23 @@ select.compact {
   gap: 4px;
 }
 
+.title-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.title-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--muted, #6b7280);
+  pointer-events: none;
+}
+
+.title-input {
+  padding-left: 32px;
+}
+
 /* ---- banners, buttons ---- */
 .banner {
   border-radius: var(--r-md);
