@@ -280,3 +280,62 @@ this session of 2026-12-28 names В1-В4 and В8 as closed by PR #25). Verbatim;
 
 ## Open questions for the backend engineer (Victor) — see docs/02 §6
 OAuth PKCE public client / QR device-flow tokens; Bearer on /recordings/api; ogg/opus content_type, limit, max_parts; append-chunk; entitlement fields; source tag + min-version kill-switch; multichannel STT; credit basis after VAD. Answered from the backend code on 2026-12-24 (docs/10-backend-review.md section 5), except the min-version kill-switch (not found in the code read) and multichannel STT (not studied); sign-in stays open (question 13). Raised later for the backend engineer: question 14 (multipart upload for slow links) and question 22 (speech recognition settings, cut timestamps, channels, a quality mode, the session transition of finding C11). The founder-answers round of 2026-12-26 wrote the ready text in docs/13-founder-answers.md section 4: sign-in (QR `login_request` for a desktop client, the SPA redirect, the proxy https header, `/qr-confirm`, guest sessions, JWT lifetimes, throttling and captcha, an A2 desktop client, desktop sign-up consent, `X-IronMemo-Client` on auth calls), multipart (when MinIO checks a presigned URL's expiry and part checksums, the boto3 headers, one live parts upload, abort and Cancel), the upload-session race fix, reading `IRONMEMO_CUT` at convert, per-channel normalisation before the mono mix, ASR routing and parameters, the p538 bitrate, billing by the compacted duration, and the storage host list for question 34. Raised on 2026-12-28 (docs/13 section 4, questions 23-24): cancelling a single-PUT upload (no abort route; does the switch to parts close the PUT session) and charging by the original duration when a person turns pause compaction on (founder decision В2).
+
+## Round D147–D156 (contract revision 7: MP3 listening mix and voice balance, 2026-12-30)
+
+D146 landed Rev 5 MP3 export on Windows. This round carried it to Rev 7 so the Windows build writes the same
+listening-mix MP3 as the macOS build on the same stereo recording (within 0.1 LU of integrated loudness, same
+format, same size). Mac shipped first (`PMtech-am/ironmemo-macos-app` commits `88549d2` contract and `4ccaa6b`
+implementation, D96), Windows followed with D154, D155 and D156.
+
+**D147 — human-readable TITLE.txt beside the segments** (commit `6e1dd77`, fix commit `47445bb`): the engine writes
+`TITLE.txt` into every recording folder so the user can tell folders apart in Explorer (the folder name itself is a
+machine id for outbox stability). `47445bb` removes it alongside the segments when a sub-5 s recording is discarded,
+so the "segment files and folder removed" integration test keeps passing.
+
+**D151 — static LAME via `mp3lame-encoder = "0.3"` crate** (commit `86ac3bf`). AUDIO-POLICY earlier said "only dynamic
+LAME"; this round took the static crate because the source is public (Gnome's `rust-lame-encoder`), the build pulls
+it from crates.io by hash (`Cargo.lock`), and the installer bundles `NOTICE`, `REBUILDING.md` and `LICENSES/` next to
+the exe. LGPL-2.0 §6(a) / LGPL-3.0 §4(d)(1) compliance: anyone can rebuild LAME from the recorded source and swap it
+into the same executable position, since the LAME object file can be relinked against our static build.
+
+**D154 — first Rev 5 Windows mix with mic ducking** (commit `d34a345`): two-pass streaming mono mixdown with mic
+ducking, peak-normalized to -3 dBFS, encoded by LAME at mono 48 kHz 64 kbit/s CBR. On her 2026-12-30 16:11 Telegram
+recording this gave I = -20.3 LUFS, TP = -0.9 dBFS, LRA = 9.6 LU (the user's voice was 7 LU below the far end in the
+MP3). The two-pass peak-normalization gave a stable but too-wide dynamic range on recordings with large
+inter-channel level differences — Mac later refused this as its D90 shipping target.
+
+**D155 — align Windows to the Mac D90 contract** (commit `bb1ec96`): port `ironmemo-macos-app/crates/audio-pipeline/
+src/mixdown.rs` (Mac D90) word-for-word into `impls/mixdown.rs`, replace the D154 chain with BS.1770 integrated
+loudness (`Loudness`) + a look-ahead peak limiter (`Limiter`, ceiling -2 dBFS) + LAME at mono 16 kHz 48 kbit/s CBR.
+Measured on the same TG 16:11: I = -20.3 LUFS, TP = -0.9 dBFS, LRA = 9.6 LU. The alignment left the voice balance
+still open: on this recording the microphone was 8.7 LU below the far end, so one normalizing gain pushed the far
+end into the limiter and left her quiet in the output. The Mac side pulled the acceptance boundary accordingly
+(I = -19.3 ± 0.3 LUFS, TP < 0 dBTP is the right measurement window for real conference calls, narrower was its
+tabletop test).
+
+**D156 — voice balance of the listening mix** (commits `666affb` and this one, contract revision 7, Mac side
+`88549d2` contract and `4ccaa6b` implementation). Each side's speech level is measured once per recording:
+20 ms K-weighted frames; a per-channel floor that drops at once to a quieter frame and rises 1 dB/s (frames at or
+below -90 dB leave it alone); speech runs ≥100 ms gated by BS.1770's relative gate at -10 LU; 0.5 dB histogram so
+memory is flat. The microphone's leak frames (the duck rule from D90) do not count. The balance gain is the
+difference, within ±12 dB, and only when both sides spoke for ≥10 s (dead band 1 dB). Under its leak the microphone
+still stays 12 dB below the recording, so raising the user never raises the echo. On TG 16:11: balance gain
++9.08 dB, I = -19.4 LUFS, TP = -0.8 dBFS, LRA = 5.5 LU, voices 0.13 dB apart in the output (vs Mac's +0.15 dB;
+absolute parity across the two OS within 0.05 dB).
+
+Pub functions (`mp3_listening_mix_plan`, `mp3_listening_mix`) in `impls/export.rs` carry the three passes and feed
+LAME; `ExportFormat::Mp3` is a thin shell around them. The 9 unit + integration tests from Mac are ported with the
+same names and signals (the deterministic xorshift64 Noise) — mixdown has 15 tests, export has 1 balance test. The
+`reexport_mp3` example prints the Mac-matching plan line (`microphone <X> LUFS over <Y> s, system <X> LUFS over <Y>
+s; microphone balance <±Z> dB; mix loudness <L> LUFS`) so paired measurements across the two OSes read the same.
+
+Freeze gate (`scripts/gates/check-freeze.mjs`) stays green across the whole round: the 4 frozen paths
+(`crates/audio-pipeline/src/lib.rs`, `src/ipc.rs`, `src-tauri/capabilities`, `ui/src/contract`) are the public
+contract — Rev 7 lives entirely inside `impls/mixdown.rs` and `impls/export.rs`, so the freeze SHA (`cde7a5d`) is
+unchanged. Windows revision numbers are internal to this repo; Mac bumped its contract to Rev 7 because its
+`AUDIO-POLICY.md` §10 names the mix rule, which is a frozen path there.
+
+**Deferred with reasons** (open on the Mac side too): D149b (SettingsDto.localCopy for Rev 7; the modal already
+works with the default), D150 (Mac-authored first-run banner texts are ready in memory, waiting for UI), D152
+(clipping → "Saved" card Rev 7 RecordingInfo).

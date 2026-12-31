@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::impls::mixdown::{normalizing_gain, Limiter, Loudness, MonoMix, VoiceBalance, MP3_CODING_LOSS_LU, TARGET_LUFS};
+use crate::impls::mixdown::{normalizing_gain, Limiter, Loudness, MonoMix, SpeechLevel, VoiceBalance, MP3_CODING_LOSS_LU, TARGET_LUFS};
 use crate::impls::oggopus::{packet_samples, OggOpusWriter, OpusHead, OpusTags};
 use crate::impls::opus::LibopusDecoder;
 use crate::impls::resample::RubatoResampler;
@@ -580,30 +580,19 @@ pub fn decode_recording(outbox: &dyn Outbox, recording_id: &str) -> Result<Vec<f
     Ok(all)
 }
 
-/// Encode one chunk of 16 kHz mono f32 samples through `encoder` and write the LAME output into `writer`.
-/// `mono_i16` and `mp3_buf` are scratch vectors the caller reuses between calls.
-fn mp3_encode_chunk(
-    encoder: &mut Mp3Encoder,
-    samples: &[f32],
-    mono_i16: &mut Vec<i16>,
-    mp3_buf: &mut Vec<u8>,
-    writer: &mut BufWriter<File>,
-) -> Result<()> {
-    if samples.is_empty() {
+/// Encode one chunk of 16 kHz mono i16 samples through `encoder` and write the LAME output into `writer`.
+/// `mp3_buf` is a scratch vector the caller reuses between calls.
+fn mp3_encode_pcm(encoder: &mut Mp3Encoder, pcm: &[i16], mp3_buf: &mut Vec<u8>, writer: &mut BufWriter<File>) -> Result<()> {
+    if pcm.is_empty() {
         return Ok(());
     }
-    mono_i16.clear();
-    mono_i16.reserve(samples.len());
-    for &s in samples {
-        mono_i16.push((s.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
-    }
-    let needed = mp3lame_encoder::max_required_buffer_size(mono_i16.len());
+    let needed = mp3lame_encoder::max_required_buffer_size(pcm.len());
     if mp3_buf.capacity() < needed {
         mp3_buf.reserve(needed - mp3_buf.capacity());
     }
     mp3_buf.clear();
     let n = encoder
-        .encode(MonoPcm(mono_i16), mp3_buf.spare_capacity_mut())
+        .encode(MonoPcm(pcm), mp3_buf.spare_capacity_mut())
         .map_err(|e| PipelineError::Codec(format!("mp3: encode: {e:?}")))?;
     // SAFETY: `encode` just filled the first `n` bytes of the spare capacity.
     unsafe {
@@ -611,6 +600,155 @@ fn mp3_encode_chunk(
     }
     writer.write_all(mp3_buf).map_err(|e| PipelineError::Storage(format!("mp3: {e}")))?;
     Ok(())
+}
+
+/// What `mp3_listening_mix_plan` found about a stereo recording (contract revision 7, QUESTIONS.md D156): the gain
+/// [`MonoMix::balanced`] applies to the microphone, the integrated loudness of the mix with that gain, and each
+/// side's speech level and the seconds it rests on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixPlan {
+    /// The microphone's balance gain in dB ([`VoiceBalance::mic_gain_db`]); 0 for none.
+    pub mic_gain_db: f64,
+    /// The integrated loudness (LUFS, ITU-R BS.1770) of the mix with that gain, before the normalizing gain, or
+    /// `None` for silence.
+    pub loudness: Option<f64>,
+    /// The speech level (LUFS) and seconds of speech of the microphone without its leak, `None` for mono or none.
+    pub mic_speech: Option<SpeechLevel>,
+    /// The same for the system audio.
+    pub sys_speech: Option<SpeechLevel>,
+}
+
+/// Passes before the MP3 encode (contract revision 7, QUESTIONS.md D156, macOS D96 `listening_mix_plan`): the
+/// stereo input is resampled to [`MP3_MIX_RATE`] first, pass 1 measures each side's speech ([`VoiceBalance`]) and
+/// the loudness of the mix without a balance, and pass 1.5 (only when the balance gain is non-zero) re-measures the
+/// loudness of the balanced mix. `decode` hands interleaved f32 blocks at `source_rate` to its argument and may be
+/// called more than once.
+pub fn mp3_listening_mix_plan(
+    source_rate: u32,
+    channels: u16,
+    mut decode: impl FnMut(&mut dyn FnMut(&[f32]) -> Result<()>) -> Result<()>,
+) -> Result<MixPlan> {
+    let mut rs_buf: Vec<f32> = Vec::with_capacity(1_920 * usize::from(channels));
+    let mut mono_buf: Vec<f32> = Vec::with_capacity(1_920);
+    let (mic_gain_db, mic_speech, sys_speech, unbalanced_loudness) = {
+        let mut resampler = RubatoResampler::new(source_rate, MP3_MIX_RATE, channels)?;
+        let mut balance = VoiceBalance::new(MP3_MIX_RATE, channels);
+        let mut mix = MonoMix::balanced(MP3_MIX_RATE, channels, 0.0);
+        let mut loudness = Loudness::new(MP3_MIX_RATE);
+        decode(&mut |block| {
+            rs_buf.clear();
+            resampler.process(block, &mut rs_buf)?;
+            balance.push(&rs_buf);
+            mono_buf.clear();
+            mix.push(&rs_buf, &mut mono_buf);
+            loudness.push(&mono_buf);
+            Ok(())
+        })?;
+        rs_buf.clear();
+        resampler.flush(&mut rs_buf)?;
+        balance.push(&rs_buf);
+        mono_buf.clear();
+        mix.push(&rs_buf, &mut mono_buf);
+        loudness.push(&mono_buf);
+        mono_buf.clear();
+        mix.finish(&mut mono_buf);
+        loudness.push(&mono_buf);
+        let (mic_s, sys_s) = balance.levels();
+        (balance.mic_gain_db(), mic_s, sys_s, loudness.integrated())
+    };
+    let loudness = if mic_gain_db == 0.0 {
+        unbalanced_loudness
+    } else {
+        let mut resampler = RubatoResampler::new(source_rate, MP3_MIX_RATE, channels)?;
+        let mut mix = MonoMix::balanced(MP3_MIX_RATE, channels, mic_gain_db);
+        let mut loudness = Loudness::new(MP3_MIX_RATE);
+        decode(&mut |block| {
+            rs_buf.clear();
+            resampler.process(block, &mut rs_buf)?;
+            mono_buf.clear();
+            mix.push(&rs_buf, &mut mono_buf);
+            loudness.push(&mono_buf);
+            Ok(())
+        })?;
+        rs_buf.clear();
+        resampler.flush(&mut rs_buf)?;
+        mono_buf.clear();
+        mix.push(&rs_buf, &mut mono_buf);
+        loudness.push(&mono_buf);
+        mono_buf.clear();
+        mix.finish(&mut mono_buf);
+        loudness.push(&mono_buf);
+        loudness.integrated()
+    };
+    Ok(MixPlan { mic_gain_db, loudness, mic_speech, sys_speech })
+}
+
+/// Pass 2 of the MP3 export (contract revision 7, QUESTIONS.md D156, macOS D96 `listening_mix`): the stereo input
+/// is resampled to [`MP3_MIX_RATE`], [`MonoMix::balanced`] applies `plan.mic_gain_db` and sums to mono, the mix is
+/// brought to `target_lufs` and limited to [`mixdown::CEILING_DBFS`], and 16-bit mono PCM is handed to `sink` block
+/// by block. Returns the PCM frames handed over.
+pub fn mp3_listening_mix(
+    plan: &MixPlan,
+    source_rate: u32,
+    channels: u16,
+    target_lufs: f64,
+    mut decode: impl FnMut(&mut dyn FnMut(&[f32]) -> Result<()>) -> Result<()>,
+    mut sink: impl FnMut(&[i16]) -> Result<()>,
+) -> Result<u64> {
+    let gain = normalizing_gain(plan.loudness, target_lufs);
+    let mut resampler = RubatoResampler::new(source_rate, MP3_MIX_RATE, channels)?;
+    let mut mix = MonoMix::balanced(MP3_MIX_RATE, channels, plan.mic_gain_db);
+    let mut limiter = Limiter::new(MP3_MIX_RATE);
+    let mut rs_buf: Vec<f32> = Vec::with_capacity(1_920 * usize::from(channels));
+    let mut mono_buf: Vec<f32> = Vec::with_capacity(1_920);
+    let mut scaled: Vec<f32> = Vec::with_capacity(1_920);
+    let mut limited: Vec<f32> = Vec::with_capacity(1_920);
+    let mut pcm: Vec<i16> = Vec::with_capacity(1_920);
+    let mut frames = 0u64;
+    decode(&mut |block| {
+        rs_buf.clear();
+        resampler.process(block, &mut rs_buf)?;
+        mono_buf.clear();
+        mix.push(&rs_buf, &mut mono_buf);
+        scaled.clear();
+        scaled.extend(mono_buf.iter().map(|&s| s * gain));
+        limited.clear();
+        limiter.process(&scaled, &mut limited);
+        if !limited.is_empty() {
+            pcm.clear();
+            pcm.extend(limited.drain(..).map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16));
+            frames += pcm.len() as u64;
+            sink(&pcm)?;
+        }
+        Ok(())
+    })?;
+    rs_buf.clear();
+    resampler.flush(&mut rs_buf)?;
+    mono_buf.clear();
+    mix.push(&rs_buf, &mut mono_buf);
+    mix.finish(&mut mono_buf);
+    scaled.clear();
+    scaled.extend(mono_buf.iter().map(|&s| s * gain));
+    limited.clear();
+    limiter.process(&scaled, &mut limited);
+    limiter.finish(&mut limited);
+    if !limited.is_empty() {
+        pcm.clear();
+        pcm.extend(limited.drain(..).map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16));
+        frames += pcm.len() as u64;
+        sink(&pcm)?;
+    }
+    Ok(frames)
+}
+
+/// The integrated loudness of the listening mix of `decode` as it will be written - balanced, before the normalizing
+/// gain. Convenience wrapper over [`mp3_listening_mix_plan`].
+pub fn mp3_listening_mix_loudness(
+    source_rate: u32,
+    channels: u16,
+    decode: impl FnMut(&mut dyn FnMut(&[f32]) -> Result<()>) -> Result<()>,
+) -> Result<Option<f64>> {
+    Ok(mp3_listening_mix_plan(source_rate, channels, decode)?.loudness)
 }
 
 /// Bytes of the WAV header hound writes for 16-bit stereo (RIFF, `fmt ` with PCMWAVEFORMAT, `data` chunk header).
@@ -679,81 +817,15 @@ pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportF
             path
         }
         ExportFormat::Mp3 => {
-            // D156 Rev 7 listening mix (QUESTIONS.md D156 / macOS D96). Windows runs the Mac D96 chain at 16 kHz:
-            // the 48 kHz stereo decoded recording is resampled to 16 kHz stereo first (so every number — speech
-            // detector, K-weighting, limiter — matches the Mac side sample-for-sample), then
-            //   pass 1: [`VoiceBalance`] + [`MonoMix`] with gain 0 + [`Loudness`] → speech levels and the unbalanced
-            //           integrated loudness;
-            //   pass 1.5 (only when the balance is non-zero): [`MonoMix::balanced`] + [`Loudness`] for the balanced
-            //           loudness;
-            //   pass 2: [`MonoMix::balanced`] with the final gain, × normalizing gain, [`Limiter`], LAME 3.100 CBR
-            //           mono 16 kHz 48 kb/s (static LAME, LGPL-3.0; source via public GitHub repo, bundled
-            //           NOTICE / REBUILDING / LICENSES).
+            // D156 Rev 7 listening mix (QUESTIONS.md D156 / macOS D96). The whole chain lives in
+            // [`mp3_listening_mix_plan`] and [`mp3_listening_mix`]; this branch only wires LAME to them and holds
+            // the `.part` file. See those functions for the three passes and the macOS counterpart.
             let path = unique_path(dir, &stem, "mp3");
             let part = part_path(&path);
-
-            // Stereo 48 → 16 kHz for the whole chain. Reusing the same resampler across passes would carry filter
-            // state from pass 1 into the encode pass, so each pass builds a fresh one.
-            let mk_resampler = || RubatoResampler::new(PIPELINE_SAMPLE_RATE, MP3_MIX_RATE, OUTPUT_CHANNELS);
-
-            // Pass 1: speech levels of each side + loudness of the unbalanced mix.
-            let (mic_gain_db, unbalanced_loudness) = {
-                let mut resampler = mk_resampler()?;
-                let mut balance = VoiceBalance::new(MP3_MIX_RATE, OUTPUT_CHANNELS);
-                let mut mix = MonoMix::balanced(MP3_MIX_RATE, OUTPUT_CHANNELS, 0.0);
-                let mut loudness = Loudness::new(MP3_MIX_RATE);
-                let mut rs_buf: Vec<f32> = Vec::with_capacity(1_920 * usize::from(OUTPUT_CHANNELS));
-                let mut mono_buf: Vec<f32> = Vec::with_capacity(1_920);
-                decode_recording_with(outbox, recording_id, |block| {
-                    rs_buf.clear();
-                    resampler.process(block, &mut rs_buf)?;
-                    balance.push(&rs_buf);
-                    mono_buf.clear();
-                    mix.push(&rs_buf, &mut mono_buf);
-                    loudness.push(&mono_buf);
-                    Ok(())
-                })?;
-                rs_buf.clear();
-                resampler.flush(&mut rs_buf)?;
-                balance.push(&rs_buf);
-                mono_buf.clear();
-                mix.push(&rs_buf, &mut mono_buf);
-                loudness.push(&mono_buf);
-                mono_buf.clear();
-                mix.finish(&mut mono_buf);
-                loudness.push(&mono_buf);
-                (balance.mic_gain_db(), loudness.integrated())
-            };
-
-            // Pass 1.5 when the balance is non-zero: re-measure loudness of the balanced mix.
-            let loudness = if mic_gain_db == 0.0 {
-                unbalanced_loudness
-            } else {
-                let mut resampler = mk_resampler()?;
-                let mut mix = MonoMix::balanced(MP3_MIX_RATE, OUTPUT_CHANNELS, mic_gain_db);
-                let mut loudness = Loudness::new(MP3_MIX_RATE);
-                let mut rs_buf: Vec<f32> = Vec::with_capacity(1_920 * usize::from(OUTPUT_CHANNELS));
-                let mut mono_buf: Vec<f32> = Vec::with_capacity(1_920);
-                decode_recording_with(outbox, recording_id, |block| {
-                    rs_buf.clear();
-                    resampler.process(block, &mut rs_buf)?;
-                    mono_buf.clear();
-                    mix.push(&rs_buf, &mut mono_buf);
-                    loudness.push(&mono_buf);
-                    Ok(())
-                })?;
-                rs_buf.clear();
-                resampler.flush(&mut rs_buf)?;
-                mono_buf.clear();
-                mix.push(&rs_buf, &mut mono_buf);
-                loudness.push(&mono_buf);
-                mono_buf.clear();
-                mix.finish(&mut mono_buf);
-                loudness.push(&mono_buf);
-                loudness.integrated()
-            };
-            let gain = normalizing_gain(loudness, TARGET_LUFS + MP3_CODING_LOSS_LU);
-
+            let plan = mp3_listening_mix_plan(PIPELINE_SAMPLE_RATE, OUTPUT_CHANNELS, |handler| {
+                decode_recording_with(outbox, recording_id, handler)?;
+                Ok(())
+            })?;
             let mut encoder = Mp3Builder::new()
                 .ok_or_else(|| PipelineError::Codec("mp3: lame allocation failed".into()))?
                 .with_num_channels(1)
@@ -768,38 +840,18 @@ pub fn export_recording(outbox: &dyn Outbox, recording_id: &str, format: ExportF
                 .map_err(|e| PipelineError::Codec(format!("mp3: build: {e:?}")))?;
             let result = (|| -> Result<()> {
                 let mut writer = BufWriter::new(File::create(&part)?);
-                let mut resampler = mk_resampler()?;
-                let mut mix = MonoMix::balanced(MP3_MIX_RATE, OUTPUT_CHANNELS, mic_gain_db);
-                let mut limiter = Limiter::new(MP3_MIX_RATE);
-                let mut rs_buf: Vec<f32> = Vec::with_capacity(1_920 * usize::from(OUTPUT_CHANNELS));
-                let mut mono_buf: Vec<f32> = Vec::with_capacity(1_920);
-                let mut scaled: Vec<f32> = Vec::with_capacity(1_920);
-                let mut limited: Vec<f32> = Vec::with_capacity(1_920);
-                let mut mono_i16: Vec<i16> = Vec::with_capacity(1_920);
                 let mut mp3_buf: Vec<u8> = Vec::new();
-                decode_recording_with(outbox, recording_id, |block| {
-                    rs_buf.clear();
-                    resampler.process(block, &mut rs_buf)?;
-                    mono_buf.clear();
-                    mix.push(&rs_buf, &mut mono_buf);
-                    scaled.clear();
-                    scaled.extend(mono_buf.iter().map(|&s| s * gain));
-                    limited.clear();
-                    limiter.process(&scaled, &mut limited);
-                    mp3_encode_chunk(&mut encoder, &limited, &mut mono_i16, &mut mp3_buf, &mut writer)
-                })?;
-                // Drain the tails of the resampler, the mix and the limiter, then LAME's own buffer.
-                rs_buf.clear();
-                resampler.flush(&mut rs_buf)?;
-                mono_buf.clear();
-                mix.push(&rs_buf, &mut mono_buf);
-                mix.finish(&mut mono_buf);
-                scaled.clear();
-                scaled.extend(mono_buf.iter().map(|&s| s * gain));
-                limited.clear();
-                limiter.process(&scaled, &mut limited);
-                limiter.finish(&mut limited);
-                mp3_encode_chunk(&mut encoder, &limited, &mut mono_i16, &mut mp3_buf, &mut writer)?;
+                mp3_listening_mix(
+                    &plan,
+                    PIPELINE_SAMPLE_RATE,
+                    OUTPUT_CHANNELS,
+                    TARGET_LUFS + MP3_CODING_LOSS_LU,
+                    |handler| {
+                        decode_recording_with(outbox, recording_id, handler)?;
+                        Ok(())
+                    },
+                    |pcm| mp3_encode_pcm(&mut encoder, pcm, &mut mp3_buf, &mut writer),
+                )?;
                 // LAME holds up to 1152 samples per channel in its internal buffer; flush them.
                 let flush_needed = mp3lame_encoder::max_required_buffer_size(1152);
                 let mut flush_buf: Vec<u8> = Vec::with_capacity(flush_needed);
@@ -1091,5 +1143,79 @@ mod tests {
         assert_eq!(sha256_from_start(&mut file).expect("hash"), (18, sha256_hex(b"OggS written bytes")));
         drop(file);
         fs::rename(&part, dir.path().join("rec-upload.opus")).expect("renamed once closed");
+    }
+
+    /// D156: a stereo recording (48 kHz source) whose user talks 9 dB under the other side (400 Hz from the
+    /// microphone, 500 Hz from the system audio, in turns of 5 s, over a floor of quiet noise) leaves the listening
+    /// mix with both voices equally loud and the whole at the target: the plan raises the microphone by the gap and
+    /// measures the balanced mix. Ported from the macOS test of the same name (ironmemo-macos-app D96).
+    #[test]
+    fn the_listening_mix_balances_a_quiet_microphone() {
+        use crate::impls::mixdown::{db_to_gain, Loudness};
+        const SRC_RATE: u32 = PIPELINE_SAMPLE_RATE;
+        const CHANNELS: u16 = OUTPUT_CHANNELS;
+        const TURNS: usize = 4;
+        let rate = SRC_RATE as usize;
+        let (turn, burst, period) = (rate * 5, rate * 3 / 10, rate / 2);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut floor = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * db_to_gain(-70.0) * 3f64.sqrt()
+        };
+        let tone = |freq: f64, rms_dbfs: f64, i: usize| {
+            db_to_gain(rms_dbfs) * 2f64.sqrt() * (2.0 * std::f64::consts::PI * freq * i as f64 / rate as f64).sin()
+        };
+        let mut pcm = Vec::with_capacity(TURNS * 2 * turn * 2);
+        for i in 0..TURNS * 2 * turn {
+            let (user_turn, talking) = ((i / turn) % 2 == 0, i % turn % period >= period - burst);
+            let mic = if user_turn && talking { tone(400.0, -35.0, i) } else { 0.0 };
+            let sys = if !user_turn && talking { tone(500.0, -26.0, i) } else { 0.0 };
+            pcm.push((mic + floor()) as f32);
+            pcm.push((sys + floor()) as f32);
+        }
+
+        let plan = mp3_listening_mix_plan(SRC_RATE, CHANNELS, |handler| handler(&pcm)).expect("plan");
+        assert!((plan.mic_gain_db - 9.0).abs() < 0.5, "{plan:?}");
+        for (side, speech) in [("microphone", plan.mic_speech), ("system audio", plan.sys_speech)] {
+            assert!(speech.is_some_and(|(_, secs)| (secs - 12.0).abs() < 0.2), "{side}: {speech:?}");
+        }
+        let mut mix_i16: Vec<i16> = Vec::new();
+        mp3_listening_mix(&plan, SRC_RATE, CHANNELS, TARGET_LUFS, |handler| handler(&pcm), |pcm_batch| {
+            mix_i16.extend_from_slice(pcm_batch);
+            Ok(())
+        })
+        .expect("mix");
+        let mix: Vec<f32> = mix_i16.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+
+        // The mix is at MP3_MIX_RATE (16 kHz); the turn/burst/period above are at the 48 kHz source rate.
+        let mix_rate = MP3_MIX_RATE as usize;
+        let (m_turn, m_burst, m_period) = (mix_rate * 5, mix_rate * 3 / 10, mix_rate / 2);
+        let voice_rms_dbfs = |side: usize| -> f32 {
+            let middles = (0..TURNS).flat_map(|k| (0..10usize).map(move |j| (2 * k + side) * m_turn + j * m_period + m_period - m_burst));
+            let mut picked: Vec<f32> = Vec::new();
+            for b in middles {
+                let (from, to) = (b + mix_rate * 6 / 100, b + mix_rate * 24 / 100);
+                if to <= mix.len() {
+                    picked.extend_from_slice(&mix[from..to]);
+                }
+            }
+            if picked.is_empty() {
+                return f32::NEG_INFINITY;
+            }
+            let ms = picked.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / picked.len() as f64;
+            if ms > 0.0 { (10.0 * ms.log10()) as f32 } else { f32::NEG_INFINITY }
+        };
+        let (user, other) = (voice_rms_dbfs(0), voice_rms_dbfs(1));
+        assert!((user - other).abs() < 1.0, "the user at {user:.2} dBFS, the other side at {other:.2} dBFS");
+
+        let mut meter = Loudness::new(MP3_MIX_RATE);
+        meter.push(&mix);
+        let loudness = meter.integrated().expect("loud enough");
+        assert!((loudness - TARGET_LUFS).abs() < 0.1, "the mix at {loudness:.2} LUFS");
+
+        let loudness_again = mp3_listening_mix_loudness(SRC_RATE, CHANNELS, |handler| handler(&pcm)).expect("loudness");
+        assert_eq!(loudness_again, plan.loudness, "the loudness of the balanced mix");
     }
 }
